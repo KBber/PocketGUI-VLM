@@ -1,0 +1,26 @@
+# Large model weights & native binaries
+*.gguf
+*.bin
+*.so
+*.dll
+adb.exe
+android_arm64_bin/
+
+# Privacy-sensitive screenshots, UI trees & raw logs (Rule 7)
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.xml
+eval_logs/
+logs/
+data/
+images/
+
+# Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+.ipynb_checkpoints/
