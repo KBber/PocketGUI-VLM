@@ -1,7 +1,12 @@
 # PocketGUI-VLM
 
+[![Hugging Face Model](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-PocketGUI--VLM--3B--GGUF-yellow)](https://huggingface.co/asas2026/PocketGUI-VLM-3B-GGUF)
+[![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](https://huggingface.co/Qwen/Qwen2.5-VL-3B-Instruct)
+
 > **面向 Android 端侧的隐私感知多模态 GUI 视觉操作智能体（On-Device Phone-Use Agent）**  
 > 基于 `Qwen2.5-VL-3B-Instruct` 两阶段后训练（QLoRA SFT + GRPO）与 `llama.cpp` 混合精度量化，在 **小米 13（骁龙 8 Gen 2 / `1080×2400` / 免 Root）** 实现完全离线的端侧视觉定位与真机点击闭环。
+>
+> **端侧量化模型下载（Hugging Face）**：[asas2026/PocketGUI-VLM-3B-GGUF](https://huggingface.co/asas2026/PocketGUI-VLM-3B-GGUF)（`pocketgui-3b-q4_k_m.gguf` 1.80 GiB + `mmproj-f16.gguf` 1.25 GiB + `SHA256SUMS.txt`）
 
 ---
 
@@ -79,9 +84,17 @@ PocketGUI-VLM/
 
 ### 1. 真机端侧点击原型（Windows + ADB）
 
-1. 将编译好的 `android_arm64_bin/` 与量化模型（`pocketgui-3b-q4_k_m.gguf`、`mmproj-f16.gguf`）推送至手机 `/data/local/tmp/pocketgui/`；
-2. 手机开启 **USB 调试** 与 **USB 调试（安全设置）**；
-3. 在项目目录运行：
+1. 从 Hugging Face 下载量化模型（[asas2026/PocketGUI-VLM-3B-GGUF](https://huggingface.co/asas2026/PocketGUI-VLM-3B-GGUF)）：
+
+```python
+from huggingface_hub import hf_hub_download
+for fn in ("pocketgui-3b-q4_k_m.gguf", "mmproj-f16.gguf"):
+    hf_hub_download(repo_id="asas2026/PocketGUI-VLM-3B-GGUF", filename=fn, local_dir=".")
+```
+
+2. 将编译好的 `android_arm64_bin/` 与量化模型（`pocketgui-3b-q4_k_m.gguf`、`mmproj-f16.gguf`）推送至手机 `/data/local/tmp/pocketgui/`；
+3. 手机开启 **USB 调试** 与 **USB 调试（安全设置）**；
+4. 在项目目录运行：
 
 ```bash
 python demo_auto_tap.py
