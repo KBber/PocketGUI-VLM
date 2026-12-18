@@ -41,22 +41,43 @@ COMMON_CMAKE_FLAGS=(
   -DCMAKE_CXX_FLAGS="-march=armv8.2-a+dotprod"
 )
 
-# 3. Build CPU arm64-v8a llama-server + llama-mtmd-cli
-echo ">>> [3/5] Building Android arm64-v8a CPU llama-server + llama-mtmd-cli..."
-cmake -S llama.cpp -B build-android-cpu "${COMMON_CMAKE_FLAGS[@]}" -DGGML_VULKAN=OFF
-cmake --build build-android-cpu --target llama-server llama-mtmd-cli -j"$(nproc)"
+# 3. Build CPU arm64-v8a llama-server + llama-mtmd-cli (skip if already in Drive)
+if [ -f "$DRIVE_RELEASE/android_arm64_server_cpu.tar.gz" ]; then
+  echo ">>> [3/5] CPU package already exists in Drive, skipping."
+else
+  echo ">>> [3/5] Building Android arm64-v8a CPU llama-server + llama-mtmd-cli..."
+  cmake -S llama.cpp -B build-android-cpu "${COMMON_CMAKE_FLAGS[@]}" -DGGML_VULKAN=OFF
+  cmake --build build-android-cpu --target llama-server llama-mtmd-cli -j"$(nproc)"
 
-rm -rf bin_cpu && mkdir -p bin_cpu
-cp build-android-cpu/bin/llama-server build-android-cpu/bin/llama-mtmd-cli bin_cpu/
-find build-android-cpu -name "*.so" -exec cp {} bin_cpu/ \;
-echo "$COMMIT" > bin_cpu/LLAMA_CPP_COMMIT.txt
-tar -czf "$DRIVE_RELEASE/android_arm64_server_cpu.tar.gz" bin_cpu
-ls -lh "$DRIVE_RELEASE/android_arm64_server_cpu.tar.gz"
+  rm -rf bin_cpu && mkdir -p bin_cpu
+  cp build-android-cpu/bin/llama-server build-android-cpu/bin/llama-mtmd-cli bin_cpu/
+  find build-android-cpu -name "*.so" -exec cp {} bin_cpu/ \;
+  echo "$COMMIT" > bin_cpu/LLAMA_CPP_COMMIT.txt
+  tar -czf "$DRIVE_RELEASE/android_arm64_server_cpu.tar.gz" bin_cpu
+  ls -lh "$DRIVE_RELEASE/android_arm64_server_cpu.tar.gz"
+fi
 
 # 4. Build Vulkan GPU (Adreno 740) arm64-v8a llama-server + llama-mtmd-cli
 echo ">>> [4/5] Building Android arm64-v8a Vulkan GPU llama-server + llama-mtmd-cli..."
-if cmake -S llama.cpp -B build-android-vulkan "${COMMON_CMAKE_FLAGS[@]}" \
+if [ ! -d "$WORKDIR/Vulkan-Headers" ]; then
+  git clone --depth 1 https://github.com/KhronosGroup/Vulkan-Headers "$WORKDIR/Vulkan-Headers"
+fi
+VK_INC="$WORKDIR/Vulkan-Headers/include"
+rm -rf build-android-vulkan
+if cmake -S llama.cpp -B build-android-vulkan \
+    -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+    -DANDROID_ABI=arm64-v8a \
+    -DANDROID_PLATFORM=android-28 \
+    -DGGML_OPENMP=OFF \
+    -DBUILD_SHARED_LIBS=ON \
+    -DLLAMA_CURL=OFF \
+    -DLLAMA_OPENSSL=OFF \
+    -DLLAMA_BUILD_TESTS=OFF \
+    -DLLAMA_BUILD_EXAMPLES=OFF \
+    -DCMAKE_C_FLAGS="-march=armv8.2-a+dotprod -I$VK_INC" \
+    -DCMAKE_CXX_FLAGS="-march=armv8.2-a+dotprod -I$VK_INC" \
     -DGGML_VULKAN=ON \
+    -DVulkan_INCLUDE_DIR="$VK_INC" \
     -DVulkan_GLSLC_EXECUTABLE="$GLSLC" \
   && cmake --build build-android-vulkan --target llama-server llama-mtmd-cli -j"$(nproc)"; then
   rm -rf bin_vulkan && mkdir -p bin_vulkan
