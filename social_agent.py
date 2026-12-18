@@ -141,9 +141,22 @@ def find_save_button(
     )
 
 
+def _keyword_matches(raw_blob: str, norm_blob: str, kw: str) -> bool:
+    kw_s = kw.strip()
+    if not kw_s:
+        return False
+    # For short ASCII-only keywords (e.g. "AI", "ML", "VR"), avoid matching inside unrelated words like "Gmail"
+    if kw_s.isascii() and kw_s.isalpha() and len(kw_s) <= 3:
+        pat = rf"(?<![A-Za-z]){re.escape(kw_s)}(?![A-Za-z])"
+        return re.search(pat, raw_blob, re.IGNORECASE) is not None
+    nk = norm(kw_s)
+    return bool(nk) and (nk in norm_blob)
+
+
 def judge_content_keywords(page_texts: Sequence[str], keywords: Sequence[str]) -> Tuple[bool, str]:
-    blob = norm(" ".join(page_texts))
-    matched = [kw for kw in keywords if norm(kw) and norm(kw) in blob]
+    raw_blob = " ".join(page_texts)
+    norm_blob = norm(raw_blob)
+    matched = [kw for kw in keywords if _keyword_matches(raw_blob, norm_blob, kw)]
     if matched:
         return True, f"keyword_match:{','.join(matched)}"
     return False, "no_keyword_match"

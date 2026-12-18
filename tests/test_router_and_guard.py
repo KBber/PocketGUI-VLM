@@ -78,6 +78,12 @@ class TestSocialMediaAndRouterTiers(unittest.TestCase):
         self.assertTrue(ok)
         self.assertIn("AI", reason)
 
+        # Short ASCII keyword "AI" must NOT false-match inside "Gmail"
+        ok_gmail, _ = judge_content_keywords(["Gmail", "YouTube", "Spotify"], ["AI"])
+        self.assertFalse(ok_gmail)
+        ok_zh_ai, _ = judge_content_keywords(["端侧AI大模型部署"], ["AI"])
+        self.assertTrue(ok_zh_ai)
+
         dec = find_save_button(nodes, 1080, 2400)
         self.assertEqual(dec.layer, "tree_rule")
         self.assertEqual(dec.point, (980, 1510))
