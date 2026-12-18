@@ -3,8 +3,12 @@
 *.bin
 *.so
 *.dll
+*.tar.gz
 adb.exe
 android_arm64_bin/
+bin_cpu/
+bin_vulkan/
+bin_opencl/
 
 # Privacy-sensitive screenshots, UI trees & raw logs (Rule 7)
 *.png
