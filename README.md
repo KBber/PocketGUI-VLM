@@ -1,5 +1,11 @@
 # PocketGUI-VLM
 
+**端侧界面定位 · Mobile GUI grounding**
+
+Windows 在仓库根目录运行 [`tools/start.cmd`](tools/start.cmd)，用 Python 编译检查脚本，不连接设备。
+
+从 [`demo_auto_tap.py`](demo_auto_tap.py) 开始。先离线检查入口。真机点击前核对设备、分辨率和目标应用并征得授权。 [协作与版本规范](AGENTS.md)
+
 [![Hugging Face Model](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-PocketGUI--VLM--3B--GGUF-yellow)](https://huggingface.co/asas2026/PocketGUI-VLM-3B-GGUF)
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](https://huggingface.co/Qwen/Qwen2.5-VL-3B-Instruct)
 
