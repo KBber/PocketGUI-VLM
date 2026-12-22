@@ -327,3 +327,19 @@ python eval/eval_t1.py --analyze \
   - 新增 `eval/bench_ui_backend.py`（交替顺序、每次 `uiautomator dump` 后等待 `a11y_bridge.ping()` 恢复、调用 `compare_trees(xml_u, xml_a)` 与下游一致性检查）。
   - 小米 13 桌面 5 轮交替实测（`eval_logs/c05_home.json`）：`a11y` **`5/5`、`P50=73.8 ms / P90=92.8 ms`** vs `uiautomator` **`5/5`、`P50=2347.6 ms / P90=2716.2 ms`**，`rebind_p50=5.1 ms`，`recall_all_mean=1.0`、`recall_actionable_mean=1.0`，`foreground_package / find_save_button / parse_feed_item` 均 **`5/5`** 一致。
 - 下一位：待项目负责人确认 C04 脱敏推送策略；同时在 C02 中继续排查 `a11y_service.xml` 去掉 `typeWindowContentChanged` 与 HyperOS 后台「无限制」。
+
+### 2026-12-22 22:55 +08:00｜Antigravity｜C02 事件对照 + C06 独立判据重复基准 + C08 OpenCL 纯文本诊断｜已验证
+
+- **C02 对照实验（排除 `typeWindowContentChanged`）**：
+  - 将 `android/a11y_bridge/res/xml/a11y_service.xml` 改为仅 `typeWindowStateChanged|typeWindowsChanged` 并重打包安装；桌面 `status` 仍 `connected: true`，但切到抖音后 `status`/`selfcheck` 仍返回 `connected: false`（已还原 `a11y_service.xml` 并重装）。
+  - 至此 4 项假设已全部排除（`prefetch`/`fresh`、Android Doze 白名单、抖音暂停/播放态、`typeWindowContentChanged` 高频事件），高度指向 **HyperOS 3.0 针对第三方前台时对非系统无障碍进程的专属限制**。
+- **C06 可重复成功率基准（`eval/bench_c06_tasks.py`，`eval_logs/c06_report.json`）**：
+  - 从冷桌面初态执行，独立判据核验（系统版本对 `getprop`、深色模式对 `cmd uimode night`）：
+    - `查看系统版本`（n=4）：**`4/4` (100%)**，`wrong_completions = 0`，`P50 = 30.8 s` / `P90 = 31.1 s`，全部 4 步到达 `OS版本 3.0.310.0.WMCCNXM.C11`；
+    - `深色模式双向切换`（n=4，2 关 2 开）：**`4/4` (100%)**，`wrong_completions = 0`，`P50 = 26.1 s` / `P90 = 28.9 s`，已恢复原模式。
+- **C08 OpenCL 纯文本诊断（小米 13 Adreno 740，`bin_opencl/llama-server -ngl 99 -c 512 -np 1`，不挂 `mmproj`）**：
+  - `1+1等于几？只回答数字。` → `'2'`（`1129 ms`，prompt `951.6 ms`，decode `141.7 ms`）；
+  - `用一句话介绍小米手机。` → 语义正常中英混杂（`2972 ms`，prompt `620.6 ms`，decode `2336.5 ms`）；
+  - `只输出JSON: {"ok": true}` → `'{"ok": true}'`（`1400 ms`，prompt `677.1 ms`，decode `688.4 ms`）。
+  - **结论**：Adreno 740 OpenCL 纯文本推理**零乱码、完全健康**；此前异常仅出现在 `mmproj` 视觉提示或 `Q4_K_M` 图像路径。服务已清理退出。
+- 下一位：C04 已本地脱敏完毕待项目负责人终端 `git push -u origin t6-ui-router`；C07 需扩充独立标注负例 ≥150 条后再测 `--use-llm`；C02 可由手机端人工开启「应用信息 → 省电策略 → 无限制」后复测。
