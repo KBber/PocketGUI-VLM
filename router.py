@@ -5,6 +5,7 @@ import time
 from dataclasses import dataclass
 from typing import Callable, Optional, Sequence, Tuple
 
+from ui_model import build as build_elements, rank_elements, score_element
 from ui_tree import Node, candidates, match, snap, to_pixel
 
 
@@ -69,17 +70,28 @@ def decide(
     t0 = time.perf_counter()
     cands = candidates(nodes, width, height)
     n_cands = len(cands)
-    hits = match(target, cands) if target else []
+    hits = []
 
-    # L1: Unique rule match
-    if "tree_rule" not in skip_layers and len(hits) == 1:
-        return Decision(
-            layer="tree_rule",
-            point=hits[0].center,
-            node=hits[0],
-            candidate_count=n_cands,
-            latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
-        )
+    # L1: High-confidence unique Element match (score >= 0.90, margin >= 0.05; substring 0.55 never auto-executes)
+    if target:
+        elems = build_elements(nodes, width, height)
+        ranked = rank_elements(elems, [target], k=max(limit, 12))
+        scored = [(e, score_element(e, [target])) for e in ranked]
+        if (
+            "tree_rule" not in skip_layers
+            and scored
+            and scored[0][1] >= 1.0
+            and (len(scored) == 1 or scored[0][1] - scored[1][1] >= 0.05)
+        ):
+            best_el = scored[0][0]
+            return Decision(
+                layer="tree_rule",
+                point=best_el.center,
+                node=best_el.node,
+                candidate_count=n_cands,
+                latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+            )
+        hits = match(target, cands)
 
     # L2: Pure-text candidate selection (only if llm_select callback is provided)
     pool = (hits or [

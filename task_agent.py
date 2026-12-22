@@ -10,7 +10,8 @@ from typing import Callable, Optional, Sequence
 
 from agent_step import guard
 from router import decide
-from ui_tree import Node, candidates, foreground_package, norm, signature
+from ui_model import interactive_fingerprint, static_texts
+from ui_tree import Node, candidates, foreground_package, norm
 
 
 @dataclass(frozen=True)
@@ -184,12 +185,23 @@ def run_task(
             return finish("proposed", "dry_run")
 
         # A model call or animation can invalidate the selection before dispatch.
+        # Compare interactive elements (ignoring ticking static text like download %), plus target stability.
         fresh = observe()
         if fresh and (foreground_package(fresh) != pkg or _has_foreign_overlay(fresh, task.packages)):
             return finish("unexpected_package")
-        if not fresh or signature(fresh) != signature(nodes):
+        if not fresh or interactive_fingerprint(fresh, width, height) != interactive_fingerprint(nodes, width, height):
             result.trace.append({"event": "stale_target"})
             continue
+        if not route.launch_package:
+            fresh_local = [n for n in fresh if n.attr.get("package") == pkg]
+            fresh_controls = candidates(fresh_local, width, height)
+            target_still_valid = any(
+                n.bounds == decision.node.bounds and any(norm(s) == norm(route.label) for s in n.labels())
+                for n in fresh_controls
+            )
+            if not target_still_valid:
+                result.trace.append({"event": "stale_target"})
+                continue
         if time.monotonic() >= deadline:
             return finish("timeout")
         tried.add(route)
@@ -230,37 +242,45 @@ DETAILS = ("详细信息与规格", "全部参数", "Detailed info and specs", "
 GOALS = {"打开设置": "settings", "查看手机信息": "about", "查看系统版本": "version"}
 
 
+SETTINGS_ROOT_TITLES = ("设置", "Settings")
+
+
 def _settings_state(nodes: Sequence[Node]) -> Observation:
     if foreground_package(nodes) == HOME:
         return Observation("home", frozenset({"home"}))
-    facts = {"settings"}
-    titles = {
-        norm(n.attr.get(key, ""))
-        for n in nodes if not n.actionable and not _has_actionable_ancestor(n)
-        for key in ("text", "content-desc")
+    titles = {norm(text) for _, text in static_texts(nodes)}
+    if any(norm(label) in titles for label in ABOUT + DETAILS):
+        facts = {"settings", "about"}
+        # Require a version value in the named field or its own row. A menu title
+        # or an unrelated number (storage, battery, device model) is not evidence.
+        for node in nodes:
+            for key in ("text", "content-desc"):
+                text = node.attr.get(key, "").strip()
+                m = re.fullmatch(
+                    r"(Android\s*版本|Android version|系统版本|MIUI\s*版本|OS\s*版本|OS version)[：:,，\s]*(.*)",
+                    text, re.IGNORECASE,
+                )
+                if not m:
+                    continue
+                values = [m[2]]
+                if not m[2] and node.parent and len(node.parent.children) == 2:
+                    values = [s.attr.get("text", "") for s in node.parent.children if s is not node]
+                for value in values:
+                    if re.fullmatch(r"(?:Android\s+)?\d{1,2}(?:\.\d+)*(?:[. -][A-Za-z0-9._-]+)?", value.strip()):
+                        facts.add("version")
+                        return Observation("about", frozenset(facts), f"{m[1]} {value.strip()}")
+        return Observation("about", frozenset(facts))
+
+    actionable_labels = {
+        norm(lbl) for n in nodes if n.actionable for lbl in n.labels()
     }
-    if not any(norm(label) in titles for label in ABOUT + DETAILS):
-        return Observation("settings", frozenset(facts))
-    facts.add("about")
-    # Require a version value in the named field or its own row. A menu title
-    # or an unrelated number (storage, battery, device model) is not evidence.
-    for node in nodes:
-        for key in ("text", "content-desc"):
-            text = node.attr.get(key, "").strip()
-            match = re.fullmatch(
-                r"(Android\s*版本|Android version|系统版本|MIUI\s*版本|OS\s*版本|OS version)[：:,，\s]*(.*)",
-                text, re.IGNORECASE,
-            )
-            if not match:
-                continue
-            values = [match[2]]
-            if not match[2] and node.parent and len(node.parent.children) == 2:
-                values = [s.attr.get("text", "") for s in node.parent.children if s is not node]
-            for value in values:
-                if re.fullmatch(r"(?:Android\s+)?\d{1,2}(?:\.\d+)*(?:[. -][A-Za-z0-9._-]+)?", value.strip()):
-                    facts.add("version")
-                    return Observation("about", frozenset(facts), f"{match[1]} {value.strip()}")
-    return Observation("about", frozenset(facts))
+    is_settings_root = (
+        any(norm(t) in titles for t in SETTINGS_ROOT_TITLES)
+        or any(norm(lbl) in actionable_labels for lbl in ABOUT + DETAILS)
+    )
+    if is_settings_root:
+        return Observation("settings", frozenset({"settings"}))
+    return Observation("unknown", frozenset())
 
 
 def settings_task(instruction: str) -> Task:

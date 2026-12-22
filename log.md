@@ -146,3 +146,13 @@ python eval/eval_t1.py --analyze \
   - McNemar 配对检验（`SFT_160` vs `B02_GRPO_160`）：均命中 213、仅 SFT 3、仅 B02_GRPO 5、均未命中 79，`p = 0.726562`、`chi2 = 0.125`（正向微涨但未达统计显著）。
 - 产物：Drive `/content/drive/MyDrive/pocketgui_vlm/outputs/grpo_b02_20261222_074636/` 与 `/content/drive/MyDrive/pocketgui_vlm/eval/b02_20261222_074636/{sft_160.jsonl,b02_grpo_160.jsonl,b02_grpo_64.jsonl,report.md,meta.json}`。
 - 结论与交接（B03）：固定冻结 ViT 与 `beta=0.01` 下，新奖励 GRPO 相比 SFT 增益有限且未显著；暂停在 Colab 盲目追加 GRPO 算力。下一步转向 **主线 A（M1 `Element` 语义层 + 真机 E0 对照轻量文本模型 + 端侧 GBNF 直出 `<answer>` 提速）**。下一位：Codex / Antigravity（按项目负责人选择推进 M1 或 E0 对照）。
+
+### 2026-12-22 17:07 +08:00｜Antigravity｜M1（Element 语义层 + R02/R03/R06 修复）｜离线已验证
+
+- 改动（分支 `t6-ui-router`）：
+  - 新增 `ui_model.py`：实现 `Element` 语义视图（跨帧 `key`、角色、自身/同行标签、三态开关状态）、`static_texts`、`score_element` 可解释排序、`rank_elements`、`compact_elements` 及抗静态文本抖动的 `interactive_fingerprint`；
+  - `router.py` 接入 `Element` 排序，L1 仅允许自身精确唯一匹配（`score >= 1.0` 且领先 `>= 0.05`），子串命中（`0.55`）不再直通 L1（修 `R06`）；
+  - `task_agent.py` 改用 `static_texts` + 设置首页证据判定（非设置页返回 `unknown`，修 `R02`），派发前复核改用 `interactive_fingerprint` + 目标稳定性校验（动态进度条/时钟不再阻塞点击，修 `R03`）；
+  - 新增 `tests/test_m1_ui_model.py`（6 项单测与回归）。
+- 证据：`python -X utf8 -m unittest discover -s tests` **61 项全部通过**；`python -X utf8 eval/compare_a02.py --out eval_logs/a02_m1_verify` 显示 A02 正常导航 **5/5**、故障恢复由 4/7 升至 **5/7**、应停即停 **5/5**、错误完成 **0/10**；Sonnet 12 条原版缺陷回归已转绿 **10/12**（仅余 M3 项 `R04` 滑动与 `R05` 吞点击重试）。产物：`eval_logs/a02_m1_verify/report.md`。
+- 下一位：推进 M2/M3（`TaskSpec` + 滑动/返回/中文输入 + 故障恢复）或将 `t6-ui-router` 推送至 GitHub 同步。
