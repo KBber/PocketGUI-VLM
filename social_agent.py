@@ -88,6 +88,25 @@ def tap_point(x: int, y: int, dry_run: bool = False) -> None:
         adb("shell", "input", "tap", str(x), str(y))
 
 
+def dump_xml_safe(
+    pkg: Optional[str],
+    width: int,
+    height: int,
+    dry_run: bool = False,
+) -> Optional[str]:
+    """Dump UI XML; on Douyin/Kuaishou if playing animations block uiautomator idle, tap center once to pause and retry."""
+    xml = dump_xml(retries=1)
+    if xml:
+        return xml
+    if not dry_run and pkg in ("com.ss.android.ugc.aweme", "com.smile.gifmaker"):
+        tap_point(int(width * 0.5), int(height * 0.5), dry_run=False)
+        time.sleep(0.5)
+        xml = dump_xml(retries=2)
+        if xml:
+            return xml
+    return dump_xml(retries=1)
+
+
 def find_adb_keyboard_ime() -> Optional[str]:
     """Return the ADBKeyBoard IME id if installed (e.g. 'com.android.adbkeyboard/.AdbIME')."""
     try:
@@ -210,7 +229,41 @@ def perform_search(
 
     print(f"[Search] 输入「{query}」({mode}) -> 发送回车键")
     adb("shell", "input", "keyevent", "66", timeout=8)
-    time.sleep(2.5)
+    time.sleep(2.2)
+
+    # Douyin/Kuaishou search results page is often a 2-column grid (with a center gap at x=0.5*W)
+    # and may auto-play previews (blocking uiautomator idle), lacking the right-side save button
+    # until entering a full-screen video player.
+    if pkg in ("com.ss.android.ugc.aweme", "com.smile.gifmaker"):
+        res_xml = dump_xml(retries=1)
+        need_enter = True
+        tap_xy: Tuple[int, int] = (int(width * 0.27), int(height * 0.42))
+        if res_xml:
+            res_nodes = parse(res_xml)
+            if foreground_package(res_nodes) == pkg:
+                if find_save_button(res_nodes, width, height).point is not None:
+                    need_enter = False
+                else:
+                    # Pick the first clickable non-live/non-ad video card in the search results
+                    card_hits = [
+                        c for c in candidates(res_nodes, width, height)
+                        if c.attr.get("package") == pkg
+                        and c.bounds[1] >= int(height * 0.16)
+                        and c.bounds[3] <= int(height * 0.92)
+                        and int(width * 0.30) <= (c.bounds[2] - c.bounds[0]) <= int(width * 0.96)
+                        and (c.bounds[3] - c.bounds[1]) >= int(height * 0.14)
+                        and c.labels()
+                        and not any(m in " ".join(c.labels()) for m in ("直播", "广告", "立即下载"))
+                    ]
+                    if card_hits:
+                        best_card = min(card_hits, key=lambda c: (c.bounds[1], c.bounds[0]))
+                        tap_xy = best_card.center
+        if need_enter:
+            print(f"[Search] 抖音搜索结果页自动点进全屏视频流 -> {tap_xy}")
+            tap_point(tap_xy[0], tap_xy[1], dry_run=False)
+            time.sleep(1.5)
+            return True, f"searched:{mode}:enter_video"
+
     return True, f"searched:{mode}:enter"
 
 
@@ -279,7 +332,7 @@ def save_current_item(
     adapter = get_adapter(pkg)
 
     def observe_button() -> Optional[Node]:
-        nodes = parse(dump_xml() or "")
+        nodes = parse(dump_xml_safe(pkg, width, height, dry_run=dry_run) or "")
         if foreground_package(nodes) != pkg or not adapter.is_detail_page(nodes, width, height):
             return None
         current = adapter.parse_feed_item(nodes, width, height)
@@ -466,7 +519,7 @@ def main() -> None:
     with log_path.open("w", encoding="utf-8") as wf:
         for idx in range(1, args.max_videos + 1):
             t_step0 = time.perf_counter()
-            xml = dump_xml()
+            xml = dump_xml_safe(target_pkg, width, height, dry_run=args.dry_run)
             if not xml:
                 print(f"[{idx}/{args.max_videos}] 无法确认当前页面，停止操作。")
                 break

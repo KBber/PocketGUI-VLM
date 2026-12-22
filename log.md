@@ -233,3 +233,19 @@ python eval/eval_t1.py --analyze \
   - **B站首页瀑布流**（`--app B站 --keywords "AI,RTX,教程,开箱,物理" --max-videos 2 --list-only`，15 s，`2.4 s`/步，日志 `logs/social_agent_20261222_175117.jsonl`）：提取 5 张双列卡并输出 2 条干净候选（含 `@UP主`）；同时实测发现 B站搜索结果页（`BiliMainSearchActivity`）因持续播放动态预览动画会阻塞 Android `uiautomator dump` 空闲等待（首页瀑布流与视频详情页均正常）。
   - **抖音真机 Feed + 直播过滤 + 收藏态核验**（27 s，`2.6–2.8 s`/步，日志 `logs/social_agent_20261222_175211.jsonl`）：准确识别右侧 `未选中，收藏95，按钮`（`tree_rule`, `state=unsaved`）；3 连刷中第 1 条命中 `Gemini,反重力` 入清单，第 2 条含关键词 `Claude` 的直播间被 `skip_live` 精准拦截，第 3 条无关视频正常跳过。
 - 下一位：推送 `t6-ui-router` 至 GitHub 并更新 `README.md`，或测试系统任务（如 `新建便签`）与正式 E0 模型对比。
+
+### 2026-12-22 18:02 +08:00｜Antigravity｜M4 抖音主力阵地深度打磨（搜索自动进全屏流 + 播放动画暂停兜底 + 真实收藏与幂等复核）｜已验证
+
+- 真机根因发现（小米 13 抖音 `com.ss.android.ugc.aweme`）：
+  1. 抖音搜索结果页为双列布局（左右列间隙在 `x ≈ 0.5*W`），且默认仅展示封面卡不含右侧收藏按钮；
+  2. 抖音播放中带章节/进度条动画的视频会偶发触发 Android `uiautomator dump` 的 `ERROR: could not get idle state.`，点击屏幕中央暂停一次即可让 `uiautomator dump` 在 < 1 s 内恢复正常（245 节点完整）。
+- 改动（分支 `t6-ui-router`）：
+  - `social_agent.py`：
+    - `perform_search()` 在抖音/快手提交搜索后，自动定位首张非直播/非广告视频卡（兜底左列 `(0.27*W, 0.42*H)`，避开双列中缝）点进全屏视频流；
+    - 新增 `dump_xml_safe()`：当抖音/快手首次 `uiautomator dump` 受动画阻塞时，自动轻点中央暂停并重试，彻底消除播放态卡死。
+- 实测证据（小米 13，73/73 单测全绿）：
+  - **搜索到视频流 4 连刷**：`--app 抖音 --search "端侧大模型" --keywords "大模型,端侧,AI,部署,模型" --max-videos 4 --list-only`（日志 `logs/social_agent_20261222_175901.jsonl`），`2.5–4.3 s`/步命中 4 条候选；
+  - **真实收藏 + 幂等防误取消双测**（对同一条 `@<sample-author>` 端侧大模型视频）：
+    - PASS 1（日志 `logs/social_agent_20261222_180159.jsonl`）：`act=saved`、`layer=tree_rule`（`8661 ms`，由 `未选中，收藏25，按钮` 点击后复核为已收藏，`已验证收藏 1 条`）；
+    - PASS 2（日志 `logs/social_agent_20261222_180208.jsonl`）：`act=already_saved`、`layer=tree_rule`（`2685 ms`，识别已收藏状态拒绝重复点击，零误取消）。
+- 下一位：推送 `t6-ui-router` 至 GitHub 并更新 `README.md`，或继续测试抖音长序列（如 10–20 条）刷流与端侧语义筛选（`--use-llm`）。
