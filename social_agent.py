@@ -88,17 +88,26 @@ def tap_point(x: int, y: int, dry_run: bool = False) -> None:
         adb("shell", "input", "tap", str(x), str(y))
 
 
+def find_adb_keyboard_ime() -> Optional[str]:
+    """Return the ADBKeyBoard IME id if installed (e.g. 'com.android.adbkeyboard/.AdbIME')."""
+    try:
+        out = adb("shell", "ime", "list", "-a", "-s", timeout=8).decode("utf-8", "replace")
+        for line in out.splitlines():
+            s = line.strip()
+            if "adbkeyboard" in s.lower():
+                return s
+    except Exception:
+        pass
+    return None
+
+
 def has_adb_keyboard() -> bool:
     """Check whether ADBKeyBoard IME is installed on the connected device."""
-    try:
-        out = adb("shell", "ime", "list", "-s", timeout=8).decode("utf-8", "replace")
-        return "adbkeyboard" in out.lower()
-    except Exception:
-        return False
+    return find_adb_keyboard_ime() is not None
 
 
 def input_search_text(query: str, dry_run: bool = False) -> Tuple[bool, str]:
-    """Input ASCII text natively or Chinese text via ADBKeyBoard (ADB_INPUT_B64)."""
+    """Input ASCII text natively or Chinese text via ADBKeyBoard (with automatic IME restore)."""
     q = query.strip()
     if not q:
         return False, "empty_query"
@@ -109,9 +118,31 @@ def input_search_text(query: str, dry_run: bool = False) -> Tuple[bool, str]:
         safe = q.replace(" ", "%s")
         adb("shell", "input", "text", safe, timeout=8)
         return True, "ascii_input"
-    if has_adb_keyboard():
-        b64 = base64.b64encode(q.encode("utf-8")).decode("ascii")
-        adb("shell", "am", "broadcast", "-a", "ADB_INPUT_B64", "--es", "msg", b64, timeout=8)
+    adb_ime = find_adb_keyboard_ime()
+    if adb_ime:
+        orig_ime = ""
+        try:
+            orig_ime = adb("shell", "settings", "get", "secure", "default_input_method", timeout=5).decode("utf-8", "replace").strip()
+        except Exception:
+            pass
+        switched = False
+        try:
+            if orig_ime != adb_ime:
+                adb("shell", "ime", "enable", adb_ime, timeout=8)
+                adb("shell", "ime", "set", adb_ime, timeout=8)
+                switched = True
+                time.sleep(0.4)
+            b64 = base64.b64encode(q.encode("utf-8")).decode("ascii")
+            adb("shell", "am", "broadcast", "-a", "ADB_CLEAR_TEXT", timeout=8)
+            time.sleep(0.15)
+            adb("shell", "am", "broadcast", "-a", "ADB_INPUT_B64", "--es", "msg", b64, timeout=8)
+            time.sleep(0.3)
+        finally:
+            if switched and orig_ime and orig_ime != "null":
+                try:
+                    adb("shell", "ime", "set", orig_ime, timeout=8)
+                except Exception:
+                    pass
         return True, "adb_keyboard_b64"
     return False, "chinese_input_requires_adbkeyboard"
 

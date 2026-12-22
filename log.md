@@ -213,3 +213,13 @@ python eval/eval_t1.py --analyze \
   - **详情页闭环**：`python -X utf8 social_agent.py --app 小红书 --keywords "Claude,港科广" --max-videos 3`（28 s，日志 `logs/social_agent_20261222_172543.jsonl`）：自动点进 2 篇命中笔记 → `tree_rule` 定位底部收藏按钮 → 因无“未收藏”明确态安全跳过（`save_state_unknown`）→ 按返回键回到瀑布流去重继续；
   - **自动搜索闭环**：`python -X utf8 social_agent.py --app 小红书 --search "Claude" --max-videos 3 --list-only`（36 s，日志 `logs/social_agent_20261222_172853.jsonl`）：自动打开小红书 → 点击搜索 `(1005, 182)` → 输入 `Claude` → 点击搜索提交 `(951, 192)` → 在 `2.5–2.9 s`/步内输出 3 条候选清单。
 - 下一位：推送 `t6-ui-router` 至 GitHub 并更新 `README.md`；若需免手动中文搜索，可在手机安装 `ADBKeyBoard.apk`。
+
+### 2026-12-22 17:35 +08:00｜Antigravity｜M4 中文自动搜索（ADBKeyBoard 自动切回输入法）小米 13 双端实测｜已验证
+
+- 环境与改动（分支 `t6-ui-router`）：
+  - 在小米 13（Android 16 / HyperOS 3.0）通过 `adb install -r --bypass-low-target-sdk-block` 安装 `ADBKeyboard.apk`；
+  - `social_agent.py`：`find_adb_keyboard_ime()` + `input_search_text()` 在输入中文前自动记录原默认输入法、临时切换至 `ADBKeyBoard`、执行 `ADB_CLEAR_TEXT` + `ADB_INPUT_B64`，并在 `finally` 块无条件恢复用户原输入法（不影响日常打字）。
+- 实测证据（72/72 单测全绿）：
+  - **小红书中文搜索**：`python -X utf8 social_agent.py --app 小红书 --search "大模型" --max-videos 2 --list-only`（34 s，日志 `logs/social_agent_20261222_173359.jsonl`）：`searched:adb_keyboard_b64:button`，成功提取搜索结果瀑布流并输出候选清单；结束后默认输入法自动恢复为 `com.tencent.wetype/.plugin.hld.WxHldService`；
+  - **抖音中文搜索**：`python -X utf8 social_agent.py --app 抖音 --search "大模型" --max-videos 2 --list-only`（45 s，日志 `logs/social_agent_20261222_173505.jsonl`）：`searched:adb_keyboard_b64:enter`，成功检索并输出 2 条命中视频候选；结束后默认输入法同样恢复为 `com.tencent.wetype/.plugin.hld.WxHldService`。
+- 下一位：推送 `t6-ui-router` 至 GitHub 并更新 `README.md`，或开展正式 E0 / A03 评测。
