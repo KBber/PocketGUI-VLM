@@ -123,3 +123,14 @@ python eval/eval_t1.py --analyze \
   - `train_b02_grpo.jsonl`：1,028 条 / 1,006 张独立截图（供 B02 小规模新奖励 GRPO 训练）。
 - 评测脚本同步：已将 Codex B00 升级版 `eval/eval_t1.py`（含 HF 计时同步、生成 token 数、P50/P90 时延与配对校验）原地更新至 Drive `pocketgui_vlm/eval/eval_t1.py`（ID: `1pX2mb1K1HSjE4gTE5JsiTiZnkwGf-en6`）。
 - 下一位：项目负责人在 Colab 按 `log.md`「B01 Colab 入口」运行旧 SFT vs 旧 GRPO（`VAL_JSONL=/content/data/eval_gui.jsonl` 历史复算）并追加 GPU、版本、峰值显存、耗时与报告路径。
+
+### 2026-12-22 15:42 +08:00｜Antigravity + 项目负责人｜B01｜已验证
+
+- 命令：`USE_HF=1 HF_HUB_ENABLE_HF_TRANSFER=1 python3 /content/drive/MyDrive/pocketgui_vlm/scripts/run_b01.py`（底层调用 B00 版 `eval/eval_t1.py --backend hf --mode finetuned --dtype bfloat16 --max-pixels 301056 --max-new-tokens 160`）。
+- 环境：Colab `NVIDIA L4 (22.0 GB)`、`bfloat16`、推理显存稳定 ~7.4 GB、`torch 2.14.1+cu130`、`transformers 5.24.1`、`ms-swift 4.6.2`；样本：400 条锁定集 `eval_gui.jsonl`（`max_visual_tokens=364 <= 384`）；两阶段总耗时 `1827.4 s`。
+- 结果：
+  - `SFT`：JSON 100.00%、缺 `point` 0、动作 100.00%、命中 **71.50%（286/400）**、平均耗时 2254.2 ms、P50 2240.5 ms、P90 2428.7 ms、平均生成 49.1 tok；
+  - `GRPO_old`：JSON 100.00%、缺 `point` 0、动作 100.00%、命中 **71.25%（285/400）**、平均耗时 2218.5 ms、P50 2207.8 ms、P90 2386.4 ms、平均生成 49.2 tok；
+  - McNemar 配对检验：均命中 277、仅 SFT 命中 9、仅 GRPO_old 命中 8、均未命中 106，`p = 1.0`、`chi2 = 0.0`（无显著差异）。历史 71.50% / 71.25% 经修复评分复核确认真实。
+- 产物：Drive `/content/drive/MyDrive/pocketgui_vlm/eval/b01_20261222_070912/{sft.jsonl,grpo.jsonl,report.md,meta.json}`；本地副本 `eval_logs/b01_20261222_070912/{report.md,meta.json}`。
+- 下一位：Antigravity 交付 `scripts/run_b02.py`，项目负责人复用当前 L4 会话运行 B02（新奖励小规模 GRPO + 300 条零泄漏验证集 `val_b02_unseen_sft.jsonl` 对照）。
