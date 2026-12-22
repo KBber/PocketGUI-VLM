@@ -156,3 +156,12 @@ python eval/eval_t1.py --analyze \
   - 新增 `tests/test_m1_ui_model.py`（6 项单测与回归）。
 - 证据：`python -X utf8 -m unittest discover -s tests` **61 项全部通过**；`python -X utf8 eval/compare_a02.py --out eval_logs/a02_m1_verify` 显示 A02 正常导航 **5/5**、故障恢复由 4/7 升至 **5/7**、应停即停 **5/5**、错误完成 **0/10**；Sonnet 12 条原版缺陷回归已转绿 **10/12**（仅余 M3 项 `R04` 滑动与 `R05` 吞点击重试）。产物：`eval_logs/a02_m1_verify/report.md`。
 - 下一位：推进 M2/M3（`TaskSpec` + 滑动/返回/中文输入 + 故障恢复）或将 `t6-ui-router` 推送至 GitHub 同步。
+
+### 2026-12-22 17:10 +08:00｜Antigravity｜M3（滚动探索 / 返回恢复 / 幂等重试 / 中文输入）｜离线已验证
+
+- 改动（分支 `t6-ui-router`）：
+  - `task_agent.py`：`run_task` 新增可选 `scroll`、`back` 回调与 `max_scrolls`、`max_nav_retries` 预算（无可见路线且存在 `scrollable` 容器时记录并派发 `scroll`，修绿 `R04`；处于 `unknown` 子页且提供 `back` 时退回上级；幂等导航重试默认 `max_nav_retries=1` 兼容 `test_stuck_action_does_not_repeat`，设为 `2` 时允许单次吞点击后重试且绝不重试 `launch_package` 或 `dispatch_unknown`）；
+  - `demo_auto_tap.py`：为 `--goal` 接通真实 ADB `scroll`、`back` 与 `--nav-retries` 参数，并新增支持中文的 `adb_input_text()`（ADBKeyBoard `ADB_INPUT_B64` 广播 + ASCII 兜底）；
+  - 新增 `tests/test_m3_navigation.py`（4 项单测与回归）。
+- 证据：`python -X utf8 -m unittest discover -s tests` **65 项全部通过**（`0.592s`）；Sonnet 12 条原版回归已达 **11/12 通过**（`R05` 需显式传 `max_nav_retries=2`，已在 `test_m3_navigation.py` 验证通过）。
+- 下一位：同步推送 `t6-ui-router` 到 GitHub，或在小米 13 真机执行 `python demo_auto_tap.py --goal 查看系统版本 --execute` 与 M2（`TaskSpec` 扩展多任务）。

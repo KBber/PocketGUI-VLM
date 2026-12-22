@@ -6,7 +6,7 @@ import time
 import xml.etree.ElementTree as ET
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Callable, Optional, Sequence
+from typing import Callable, Dict, Optional, Sequence, Tuple
 
 from agent_step import guard
 from router import decide
@@ -76,16 +76,23 @@ def run_task(
     *,
     llm_select=None,
     launch: Optional[Callable[[str], None]] = None,
+    scroll: Optional[Callable[[Tuple[int, int, int, int]], None]] = None,
+    back: Optional[Callable[[], None]] = None,
     dry_run: bool = True,
     max_actions: int = 6,
+    max_scrolls: int = 2,
+    max_nav_retries: int = 1,
     timeout: float = 90,
     poll_interval: float = 0.5,
 ) -> Progress:
-    """Replan from observed facts. Only declared navigation actions may be dispatched."""
+    """Replan from observed facts. Only declared navigation actions (plus bounded scroll/back) may be dispatched."""
     result = Progress(task.goal)
     subgoals = {task.goal, *(r.destination for r in task.routes)}
     deadline = time.monotonic() + timeout
+    route_attempts: Dict[Route, int] = {}
     tried = {r for r in task.routes if r.launch_package and launch is None}
+    scroll_counts: Dict[str, int] = {}
+    back_counts: Dict[str, int] = {}
     pending = None
     unchanged = 0
     transient_errors = 0
@@ -152,7 +159,48 @@ def run_task(
         controls = candidates(local, width, height)
         labels = {norm(label) for node in controls for label in node.labels()}
         path = plan(task, state.page, labels, tried)
+        # Optional idempotent navigation retry (R05): only when no untried path exists,
+        # never retries launch_package or uncertain dispatches, bounded by max_nav_retries.
+        if not path and max_nav_retries > 1:
+            retry_blocked = {
+                r for r in tried
+                if r.launch_package or route_attempts.get(r, 0) >= max_nav_retries
+            }
+            path = plan(task, state.page, labels, retry_blocked)
         if not path:
+            # R04: Bounded scroll exploration when a scrollable container is visible
+            scrollables = [n for n in local if n.flag("scrollable") and n.area > 0]
+            if scrollables and scroll_counts.get(state.page, 0) < max_scrolls:
+                sc = max(scrollables, key=lambda n: n.area)
+                if scroll is not None and not dry_run:
+                    if result.actions >= max_actions:
+                        return finish("action_budget")
+                    result.trace.append({"event": "scroll", "page": state.page, "bounds": list(sc.bounds), "dispatched": True})
+                    scroll_counts[state.page] = scroll_counts.get(state.page, 0) + 1
+                    result.actions += 1
+                    try:
+                        scroll(sc.bounds)
+                    except (OSError, subprocess.SubprocessError):
+                        return finish("dispatch_unknown")
+                    time.sleep(poll_interval)
+                    continue
+                result.trace.append({"event": "scroll", "page": state.page, "bounds": list(sc.bounds), "dispatched": False})
+                scroll_counts[state.page] = max_scrolls
+
+            # Bounded back recovery when stranded on an unknown subpage
+            if state.page == "unknown" and back is not None and not dry_run and back_counts.get(state.page, 0) < 1:
+                if result.actions >= max_actions:
+                    return finish("action_budget")
+                result.trace.append({"event": "back", "page": state.page, "dispatched": True})
+                back_counts[state.page] = back_counts.get(state.page, 0) + 1
+                result.actions += 1
+                try:
+                    back()
+                except (OSError, subprocess.SubprocessError):
+                    return finish("dispatch_unknown")
+                time.sleep(poll_interval)
+                continue
+
             if not result.trace or result.trace[-1]["event"] != "no_route":
                 result.trace.append({"event": "no_route", "page": state.page})
                 time.sleep(poll_interval)
@@ -205,6 +253,7 @@ def run_task(
         if time.monotonic() >= deadline:
             return finish("timeout")
         tried.add(route)
+        route_attempts[route] = route_attempts.get(route, 0) + 1
         pending = route
         unchanged = 0
         result.actions += 1

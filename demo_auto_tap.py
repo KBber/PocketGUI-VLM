@@ -170,6 +170,19 @@ def infer_on_phone(adb: str, instruction: str, threads: int = 4, max_tokens: int
     return out, ui_xml
 
 
+def adb_input_text(text: str, use_adb_keyboard: bool = True, timeout: int = 8) -> None:
+    """Input text on Android (supports Chinese via ADBKeyBoard ADB_INPUT_B64 broadcast, ASCII fallback)."""
+    import base64
+    from ui_tree import adb
+
+    if use_adb_keyboard or not text.isascii():
+        b64 = base64.b64encode(text.encode("utf-8")).decode("ascii")
+        adb("shell", "am", "broadcast", "-a", "ADB_INPUT_B64", "--es", "msg", b64, timeout=timeout)
+    else:
+        safe = text.replace(" ", "%s")
+        adb("shell", "input", "text", safe, timeout=timeout)
+
+
 def run_goal(args, width: int, height: int) -> int:
     from dataclasses import asdict
     from llm_client import chat
@@ -179,12 +192,22 @@ def run_goal(args, width: int, height: int) -> int:
     def select(prompt, grammar):
         return chat([{"role": "user", "content": prompt}], grammar=grammar, max_tokens=16, timeout=10)[0]
 
+    def do_scroll(bounds):
+        x1, y1, x2, y2 = bounds
+        cx = (x1 + x2) // 2
+        sy = int(y1 + (y2 - y1) * 0.78)
+        ey = int(y1 + (y2 - y1) * 0.22)
+        adb("shell", "input", "swipe", str(cx), str(sy), str(cx), str(ey), "320", timeout=8)
+
     result = run_task(
         settings_task(args.goal),
         read=lambda: parse(dump_xml(retries=1) or ""),
         tap=lambda x, y: adb("shell", "input", "tap", str(x), str(y), timeout=5),
         launch=lambda pkg: adb("shell", "am", "start", "-a", "android.settings.SETTINGS", "-p", pkg, timeout=5),
+        scroll=do_scroll,
+        back=lambda: adb("shell", "input", "keyevent", "4", timeout=5),
         width=width, height=height, dry_run=not args.execute,
+        max_nav_retries=getattr(args, "nav_retries", 1),
         llm_select=select if args.use_llm else None,
     )
     print(json.dumps(asdict(result), ensure_ascii=False, indent=2))
@@ -198,6 +221,7 @@ def main():
     parser.add_argument("--goal", choices=GOALS, help="从当前页面规划，默认只预览下一步")
     parser.add_argument("--execute", action="store_true", help="执行目标导航并验证结果")
     parser.add_argument("--use-llm", action="store_true", help="使用本地模型消歧同名候选")
+    parser.add_argument("--nav-retries", type=int, default=1, help="幂等导航点击最大尝试次数（默认 1，设为 2 可从单次吞点击恢复）")
     args = parser.parse_args()
     if not args.goal and (args.execute or args.use_llm):
         parser.error("--execute 和 --use-llm 仅适用于 --goal")
