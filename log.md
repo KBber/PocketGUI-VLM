@@ -173,3 +173,12 @@ python eval/eval_t1.py --analyze \
   - `task_agent.py`：`DETAILS` 补齐 HyperOS 真实入口 `"全部参数与信息"`；版本字段值支持读取包裹子容器的 `s.labels()` 并截取 `|` 前的主版本号。
 - 实测证据：`python -X utf8 -m unittest discover -s tests` 65 项全绿（`0.595s`）；冷复位 `com.android.settings` 回桌面后运行 `python -X utf8 demo_auto_tap.py --goal 查看系统版本 --execute --nav-retries 2`（耗时 47 s），返回 `status="ok"`、`reason="goal_verified"`、`actions=4`、`verified=["settings","about","version"]`、`value="OS版本 3.0.310.0.WMCCNXM.C11"`，全程 0 次 VLM 调用，单步 L1 路由 `0.06–0.10 ms`，M3 滚动探索在「我的设备」页自动触发并露出「全部参数与信息」。
 - 下一位：推送 `t6-ui-router` 至 GitHub 同步，或继续扩展多任务（深色模式 / 计时器 / 便签 / 自媒体任务）与 A03 真机 10 次重复基准。
+
+### 2026-12-22 17:18 +08:00｜Antigravity｜M2 多任务扩展（深色模式 + 便签 + 自然语言编译）｜离线已验证
+
+- 改动（分支 `t6-ui-router`）：
+  - `task_agent.py`：`Route` 增加 `input_text` 与 `idempotent` 标记（开关/保存类非幂等动作绝不因 `max_nav_retries` 重复派发）；新增 `dark_mode_task(enable, shell)`（独立 `cmd uimode night` + UI 开关双核验）、`note_task(body)`（确定性字面正文 + 列表页落盘核验）与自然语言任务编译器 `compile_goal()`；
+  - `demo_auto_tap.py`：新增 `--instruction` 自然语言入口，接入独立 `shell` 核验、通用包启动与中文 `adb_input_text()`；
+  - 新增 `tests/test_m2_multitask.py`（4 项多任务回放与非幂等防重放测试）。
+- 证据：`python -X utf8 -m unittest discover -s tests` **69 项全部通过**；`eval/compare_a02.py` 保持 A02 正常导航 5/5、故障恢复 5/7、应停即停 5/5、错误完成 0/10。
+- 下一位：推送 `t6-ui-router` 至 GitHub 同步，并在小米 13 真机验证 `--instruction "打开深色模式" --execute` 与更多 A03 任务。

@@ -20,6 +20,8 @@ class Route:
     destination: str
     label: str
     launch_package: str = ""
+    input_text: str = ""
+    idempotent: bool = True
 
 
 @dataclass(frozen=True)
@@ -78,6 +80,7 @@ def run_task(
     launch: Optional[Callable[[str], None]] = None,
     scroll: Optional[Callable[[Tuple[int, int, int, int]], None]] = None,
     back: Optional[Callable[[], None]] = None,
+    input_text: Optional[Callable[[str], None]] = None,
     dry_run: bool = True,
     max_actions: int = 6,
     max_scrolls: int = 2,
@@ -160,11 +163,11 @@ def run_task(
         labels = {norm(label) for node in controls for label in node.labels()}
         path = plan(task, state.page, labels, tried)
         # Optional idempotent navigation retry (R05): only when no untried path exists,
-        # never retries launch_package or uncertain dispatches, bounded by max_nav_retries.
+        # never retries launch_package, non-idempotent routes (toggles/saves), or uncertain dispatches.
         if not path and max_nav_retries > 1:
             retry_blocked = {
                 r for r in tried
-                if r.launch_package or route_attempts.get(r, 0) >= max_nav_retries
+                if r.launch_package or not r.idempotent or route_attempts.get(r, 0) >= max_nav_retries
             }
             path = plan(task, state.page, labels, retry_blocked)
         if not path:
@@ -224,9 +227,12 @@ def run_task(
             if decision.node is None or decision.point is None:
                 tried.add(route)
                 continue
-            verdict = guard({"action": "click"}, decision.node, pkg, task.packages)
+            step_meta = {"action": "type", "text": route.input_text} if route.input_text else {"action": "click"}
+            verdict = guard(step_meta, decision.node, pkg, task.packages)
             if verdict != "allow":
                 return finish("guard_" + verdict)
+            if route.input_text and input_text is None:
+                return finish("guard_block")
         if time.monotonic() >= deadline:
             return finish("timeout")
         if dry_run:
@@ -260,6 +266,9 @@ def run_task(
         try:
             if route.launch_package:
                 launch(route.launch_package)
+            elif route.input_text:
+                tap(*decision.point)
+                input_text(route.input_text)
             else:
                 tap(*decision.point)
         except (OSError, subprocess.SubprocessError):
@@ -286,9 +295,18 @@ def _has_actionable_ancestor(node: Node) -> bool:
 
 HOME = "com.miui.home"
 SETTINGS = "com.android.settings"
+NOTES = "com.miui.notes"
 ABOUT = ("我的设备", "关于手机", "About phone", "My device")
 DETAILS = ("详细信息与规格", "全部参数与信息", "全部参数", "Detailed info and specs", "All specs")
-GOALS = {"打开设置": "settings", "查看手机信息": "about", "查看系统版本": "version"}
+DISPLAY = ("显示与亮度", "显示", "Display & brightness", "Display")
+DARK_MODE_LABELS = ("深色模式", "Dark mode")
+GOALS = {
+    "打开设置": "settings",
+    "查看手机信息": "about",
+    "查看系统版本": "version",
+    "打开深色模式": "dark_on",
+    "关闭深色模式": "dark_off",
+}
 
 
 SETTINGS_ROOT_TITLES = ("设置", "Settings")
@@ -337,7 +355,11 @@ def _settings_state(nodes: Sequence[Node]) -> Observation:
     return Observation("unknown", frozenset())
 
 
-def settings_task(instruction: str) -> Task:
+def settings_task(instruction: str, shell: Optional[Callable[[str], str]] = None) -> Task:
+    if instruction == "打开深色模式":
+        return dark_mode_task(enable=True, shell=shell)
+    if instruction == "关闭深色模式":
+        return dark_mode_task(enable=False, shell=shell)
     routes = (
         *(Route("home", "settings", label) for label in ("设置", "Settings")),
         Route("home", "settings", "启动系统设置", launch_package=SETTINGS),
@@ -345,3 +367,115 @@ def settings_task(instruction: str) -> Task:
         *(Route(source, "version", label) for source in ("settings", "about") for label in DETAILS),
     )
     return Task(GOALS[instruction], frozenset({HOME, SETTINGS}), routes, _settings_state)
+
+
+def dark_mode_task(enable: bool = True, shell: Optional[Callable[[str], str]] = None) -> Task:
+    """Toggle system dark mode with independent verification via `cmd uimode night` or UI toggle state."""
+    goal = "dark_on" if enable else "dark_off"
+    want_night = "yes" if enable else "no"
+
+    def _observe(nodes: Sequence[Node]) -> Observation:
+        facts = set()
+        if shell is not None:
+            try:
+                out = shell("cmd uimode night").strip().lower()
+                if f"night mode: {want_night}" in out:
+                    facts.add(goal)
+            except Exception:
+                pass
+
+        if foreground_package(nodes) == HOME:
+            facts.add("home")
+            return Observation("home", frozenset(facts), f"night_mode={want_night}" if goal in facts else "")
+
+        titles = {norm(t) for _, t in static_texts(nodes)}
+        actionable_labels = {norm(lbl) for n in nodes if n.actionable for lbl in n.labels()}
+
+        # Check UI toggle state on Display page when shell is unavailable
+        for n in nodes:
+            if not n.actionable:
+                continue
+            labels = n.labels()
+            if any(norm(d) in {norm(l) for l in labels} for d in DARK_MODE_LABELS):
+                if n.flag("checkable") or n.attr.get("selected") == "true":
+                    is_on = n.flag("checked") or n.flag("selected")
+                    if is_on == enable:
+                        facts.add(goal)
+
+        if any(norm(d) in titles for d in DISPLAY) or any(norm(d) in actionable_labels for d in DARK_MODE_LABELS):
+            facts.update({"settings", "display"})
+            return Observation("display", frozenset(facts), f"night_mode={want_night}" if goal in facts else "")
+
+        if any(norm(t) in titles for t in SETTINGS_ROOT_TITLES) or any(norm(d) in actionable_labels for d in DISPLAY):
+            facts.add("settings")
+            return Observation("settings", frozenset(facts), f"night_mode={want_night}" if goal in facts else "")
+
+        return Observation("unknown", frozenset(facts))
+
+    routes = (
+        *(Route("home", "settings", label) for label in ("设置", "Settings")),
+        Route("home", "settings", "启动系统设置", launch_package=SETTINGS),
+        *(Route("settings", "display", label) for label in DISPLAY),
+        *(Route("display", goal, label, idempotent=False) for label in DARK_MODE_LABELS),
+    )
+    return Task(goal, frozenset({HOME, SETTINGS}), routes, _observe)
+
+
+def note_task(body: str) -> Task:
+    """Create a note in MIUI Notes with deterministic literal body and post-save list verification."""
+    body_n = norm(body)
+
+    def _observe(nodes: Sequence[Node]) -> Observation:
+        if foreground_package(nodes) == HOME:
+            return Observation("home", frozenset({"home"}))
+
+        has_edit = any(n.attr.get("class", "").endswith("EditText") for n in nodes)
+        all_texts = [
+            n.attr.get(k, "").strip()
+            for n in nodes
+            for k in ("text", "content-desc")
+            if n.attr.get(k, "").strip()
+        ]
+        body_present = any(body_n and body_n in norm(t) for t in all_texts)
+
+        if has_edit:
+            facts = {"notes", "editor"}
+            if body_present:
+                facts.add("typed")
+                return Observation("typed", frozenset(facts), body)
+            return Observation("editor", frozenset(facts))
+
+        facts = {"notes"}
+        if body_present:
+            facts.add("saved")
+            return Observation("notes", frozenset(facts), body)
+        return Observation("notes", frozenset(facts))
+
+    routes = (
+        *(Route("home", "notes", label) for label in ("笔记", "便签", "Notes")),
+        Route("home", "notes", "启动笔记", launch_package=NOTES),
+        *(Route("notes", "editor", label) for label in ("新建笔记", "新建便签", "新建", "添加")),
+        *(Route("editor", "typed", label, input_text=body, idempotent=False) for label in ("正文", "开始书写", "输入正文", "笔记内容")),
+        *(Route("typed", "saved", label, idempotent=False) for label in ("完成", "保存", "返回")),
+    )
+    return Task("saved", frozenset({HOME, NOTES}), routes, _observe)
+
+
+def compile_goal(instruction: str, shell: Optional[Callable[[str], str]] = None) -> Optional[Task]:
+    """Compile a natural language Chinese/English instruction into a verified TaskSpec."""
+    text = instruction.strip()
+    if text in GOALS:
+        return settings_task(text, shell=shell)
+    if re.fullmatch(r"(查看|看看?|查一下?).*(系统|安卓|Android|OS)\s*版本", text, re.IGNORECASE):
+        return settings_task("查看系统版本", shell=shell)
+    if re.fullmatch(r"(查看|看看?|打开).*(手机信息|我的设备|关于手机)", text):
+        return settings_task("查看手机信息", shell=shell)
+    if re.fullmatch(r"(打开|进入)设置", text):
+        return settings_task("打开设置", shell=shell)
+    m_dark = re.fullmatch(r"((?P<off>关闭|关掉)|打开|开启)深色模式", text)
+    if m_dark:
+        return dark_mode_task(enable=not bool(m_dark.group("off")), shell=shell)
+    m_note = re.fullmatch(r"(新建|创建)(一条)?(便签|笔记)[，,:：\s]*(内容(是|为)?)?[：:\s]*(?P<body>.+)", text)
+    if m_note and m_note.group("body").strip():
+        return note_task(m_note.group("body").strip())
+    return None

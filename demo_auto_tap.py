@@ -186,11 +186,20 @@ def adb_input_text(text: str, use_adb_keyboard: bool = True, timeout: int = 8) -
 def run_goal(args, width: int, height: int) -> int:
     from dataclasses import asdict
     from llm_client import chat
-    from task_agent import run_task, settings_task
+    from task_agent import SETTINGS, compile_goal, run_task
     from ui_tree import adb, dump_xml, parse
 
     def select(prompt, grammar):
         return chat([{"role": "user", "content": prompt}], grammar=grammar, max_tokens=16, timeout=10)[0]
+
+    def do_shell(cmd: str) -> str:
+        return adb("shell", *cmd.split(), timeout=5).decode("utf-8", "replace")
+
+    def do_launch(pkg: str) -> None:
+        if pkg == SETTINGS:
+            adb("shell", "am", "start", "-a", "android.settings.SETTINGS", "-p", pkg, timeout=5)
+        else:
+            adb("shell", "monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1", timeout=8)
 
     def do_scroll(bounds):
         x1, y1, x2, y2 = bounds
@@ -199,13 +208,20 @@ def run_goal(args, width: int, height: int) -> int:
         ey = int(y1 + (y2 - y1) * 0.22)
         adb("shell", "input", "swipe", str(cx), str(sy), str(cx), str(ey), "320", timeout=8)
 
+    raw_goal = args.instruction or args.goal
+    task = compile_goal(raw_goal, shell=do_shell if args.execute else None)
+    if task is None:
+        print(json.dumps({"status": "unsupported", "instruction": raw_goal}, ensure_ascii=False, indent=2))
+        return 2
+
     result = run_task(
-        settings_task(args.goal),
+        task,
         read=lambda: parse(dump_xml(retries=1) or ""),
         tap=lambda x, y: adb("shell", "input", "tap", str(x), str(y), timeout=5),
-        launch=lambda pkg: adb("shell", "am", "start", "-a", "android.settings.SETTINGS", "-p", pkg, timeout=5),
+        launch=do_launch,
         scroll=do_scroll,
         back=lambda: adb("shell", "input", "keyevent", "4", timeout=5),
+        input_text=adb_input_text,
         width=width, height=height, dry_run=not args.execute,
         max_nav_retries=getattr(args, "nav_retries", 1),
         llm_select=select if args.use_llm else None,
@@ -217,14 +233,15 @@ def run_goal(args, width: int, height: int) -> int:
 def main():
     from task_agent import GOALS
 
-    parser = argparse.ArgumentParser(description="PocketGUI 单步点击与目标导航")
-    parser.add_argument("--goal", choices=GOALS, help="从当前页面规划，默认只预览下一步")
+    parser = argparse.ArgumentParser(description="PocketGUI 单步点击与多任务目标导航")
+    parser.add_argument("--goal", choices=GOALS, help="从当前页面规划预置目标，默认只预览下一步")
+    parser.add_argument("--instruction", default="", help="自然语言任务指令（如：打开深色模式 / 查看安卓版本 / 新建便签：周五交报告）")
     parser.add_argument("--execute", action="store_true", help="执行目标导航并验证结果")
     parser.add_argument("--use-llm", action="store_true", help="使用本地模型消歧同名候选")
     parser.add_argument("--nav-retries", type=int, default=1, help="幂等导航点击最大尝试次数（默认 1，设为 2 可从单次吞点击恢复）")
     args = parser.parse_args()
-    if not args.goal and (args.execute or args.use_llm):
-        parser.error("--execute 和 --use-llm 仅适用于 --goal")
+    if not (args.goal or args.instruction) and (args.execute or args.use_llm):
+        parser.error("--execute 和 --use-llm 仅适用于 --goal 或 --instruction")
     adb = find_adb()
     devices = run_adb(adb, "devices")
     if "\tdevice" not in devices:
@@ -233,7 +250,7 @@ def main():
         sys.exit(1)
 
     width, height = get_screen_size(adb)
-    if args.goal:
+    if args.goal or args.instruction:
         return run_goal(args, width, height)
     print(f"已连接手机 | 屏幕分辨率: {width}x{height} | 已启用 Hybrid 控件中心吸附")
     print("提示：请保持手机屏幕常亮。输入 q 退出。\n")
