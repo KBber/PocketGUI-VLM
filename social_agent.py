@@ -20,6 +20,7 @@ Examples:
 """
 
 import argparse
+import base64
 import json
 import random
 import re
@@ -85,6 +86,101 @@ def human_swipe_next(width: int, height: int, dry_run: bool = False) -> Tuple[in
 def tap_point(x: int, y: int, dry_run: bool = False) -> None:
     if not dry_run:
         adb("shell", "input", "tap", str(x), str(y))
+
+
+def has_adb_keyboard() -> bool:
+    """Check whether ADBKeyBoard IME is installed on the connected device."""
+    try:
+        out = adb("shell", "ime", "list", "-s", timeout=8).decode("utf-8", "replace")
+        return "adbkeyboard" in out.lower()
+    except Exception:
+        return False
+
+
+def input_search_text(query: str, dry_run: bool = False) -> Tuple[bool, str]:
+    """Input ASCII text natively or Chinese text via ADBKeyBoard (ADB_INPUT_B64)."""
+    q = query.strip()
+    if not q:
+        return False, "empty_query"
+    if dry_run:
+        return True, "dry_run_input"
+    if q.isascii():
+        # Escape spaces for `adb shell input text`
+        safe = q.replace(" ", "%s")
+        adb("shell", "input", "text", safe, timeout=8)
+        return True, "ascii_input"
+    if has_adb_keyboard():
+        b64 = base64.b64encode(q.encode("utf-8")).decode("ascii")
+        adb("shell", "am", "broadcast", "-a", "ADB_INPUT_B64", "--es", "msg", b64, timeout=8)
+        return True, "adb_keyboard_b64"
+    return False, "chinese_input_requires_adbkeyboard"
+
+
+def perform_search(
+    query: str,
+    pkg: str,
+    width: int,
+    height: int,
+    dry_run: bool = False,
+) -> Tuple[bool, str]:
+    """Open the in-app search bar, type query, and submit search (safe & reversible)."""
+    xml = dump_xml()
+    if not xml:
+        return False, "dump_failed"
+    nodes = parse(xml)
+    if foreground_package(nodes) != pkg:
+        return False, f"wrong_package:{foreground_package(nodes)}"
+    adapter = get_adapter(pkg)
+
+    # Step 1: If not already on search input page, tap the top-bar search icon
+    edit_box = adapter.find_search_input(nodes, width, height)
+    if edit_box is None:
+        entry = adapter.find_search_entry(nodes, width, height)
+        if entry is None:
+            return False, "search_entry_not_found"
+        verdict = guard({"action": "click", "reversible": True}, entry, pkg, allowed_pkgs={pkg})
+        if verdict != "allow":
+            return False, f"guard_{verdict}"
+        print(f"[Search] 点击搜索入口 -> {entry.center} (dry_run={dry_run})")
+        if dry_run:
+            return True, "dry_run_search"
+        tap_point(*entry.center, dry_run=False)
+        time.sleep(1.4)
+        nodes = parse(dump_xml() or "")
+        if foreground_package(nodes) != pkg:
+            return False, "left_app_after_search_entry"
+        edit_box = adapter.find_search_input(nodes, width, height)
+
+    if edit_box is None:
+        return False, "search_input_not_found"
+
+    # Step 2: Focus EditText if needed, then type query
+    if not edit_box.flag("focused") and not dry_run:
+        tap_point(*edit_box.center, dry_run=False)
+        time.sleep(0.5)
+
+    ok_in, mode = input_search_text(query, dry_run=dry_run)
+    if not ok_in:
+        return False, mode
+    if dry_run:
+        return True, "dry_run_search"
+
+    time.sleep(0.6)
+    # Step 3: Tap '搜索' submit button if present, else press Enter
+    nodes2 = parse(dump_xml() or "")
+    submit = adapter.find_search_submit(nodes2, width, height)
+    if submit is not None:
+        verdict = guard({"action": "click", "reversible": True}, submit, pkg, allowed_pkgs={pkg})
+        if verdict == "allow":
+            print(f"[Search] 输入「{query}」({mode}) -> 点击搜索按钮 {submit.center}")
+            tap_point(*submit.center, dry_run=False)
+            time.sleep(2.5)
+            return True, f"searched:{mode}:button"
+
+    print(f"[Search] 输入「{query}」({mode}) -> 发送回车键")
+    adb("shell", "input", "keyevent", "66", timeout=8)
+    time.sleep(2.5)
+    return True, f"searched:{mode}:enter"
 
 
 def _save_control(node: Node) -> bool:
@@ -267,6 +363,7 @@ def open_app_if_requested(app_name: str, width: int, height: int, dry_run: bool)
 def main() -> None:
     p = argparse.ArgumentParser(description="PocketGUI-VLM Multi-Step Social Media Agent (T6 + T7)")
     p.add_argument("--app", default="", choices=APP_PACKAGE_MAP, help="Optional app to open first")
+    p.add_argument("--search", default="", help="Optional in-app search query before browsing (ASCII native; Chinese via ADBKeyBoard)")
     p.add_argument("--keywords", default="", help="Comma-separated interest keywords (instant local match)")
     p.add_argument("--topic", default="", help="Natural language interest topic (used with --use-llm)")
     p.add_argument("--use-llm", action="store_true", help="Use persistent llama-server for pure-text L2 judgment")
@@ -282,8 +379,10 @@ def main() -> None:
     args = p.parse_args()
 
     keywords = [k.strip() for k in args.keywords.split(",") if k.strip()]
+    if not keywords and args.search.strip() and not (args.use_llm and args.topic):
+        keywords = [args.search.strip()]
     if not keywords and not (args.use_llm and args.topic):
-        raise SystemExit("请至少提供 --keywords（如 'AI,大模型'）或 --use-llm --topic '...'。")
+        raise SystemExit("请至少提供 --keywords（如 'AI,大模型'）、--search 或 --use-llm --topic '...'。")
 
     if args.use_llm or args.enable_vision:
         ok, msg = health(args.base_url)
@@ -296,6 +395,18 @@ def main() -> None:
     if args.app and not open_app_if_requested(args.app, width, height, dry_run=args.dry_run):
         return
     target_pkg = APP_PACKAGE_MAP.get(args.app)
+
+    if args.search.strip():
+        cur_pkg = target_pkg or foreground_package(parse(dump_xml() or ""))
+        ok_s, msg_s = perform_search(args.search.strip(), cur_pkg, width, height, dry_run=args.dry_run)
+        if not ok_s:
+            hint = (
+                "\n提示：当前设备未安装 ADBKeyBoard，中文搜索需先安装 ADBKeyBoard.apk，或改用英文关键词（如 --search Claude）。"
+                if msg_s == "chinese_input_requires_adbkeyboard"
+                else ""
+            )
+            raise SystemExit(f"[Search] 自动搜索失败 ({msg_s})，停止执行。{hint}")
+        print(f"[Search] 搜索完成: query={args.search.strip()!r} ({msg_s})")
 
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     log_path = Path(args.log) if args.log else (ROOT / "logs" / f"social_agent_{ts}.jsonl")
@@ -482,7 +593,12 @@ def main() -> None:
                 if not args.dry_run:
                     time.sleep(0.9)
 
-    print(f"\n共检查 {inspected} 次，已验证收藏 {saved_count} 条 | 日志: {log_path}")
+    print(f"\n共检查 {inspected} 次，命中候选 {len(curated)} 条，已验证收藏 {saved_count} 条 | 日志: {log_path}")
+    if curated:
+        print("候选清单:")
+        for i, c in enumerate(curated, 1):
+            auth = f" @{c['author']}" if c.get("author") else ""
+            print(f"  {i}. {c['title'][:60]}{auth} ({c['reason']})")
 
 
 if __name__ == "__main__":

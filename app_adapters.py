@@ -143,6 +143,52 @@ class BaseAppAdapter:
             return min(hits, key=lambda c: c.area)
         return None
 
+    def find_search_entry(self, nodes: Sequence[Node], width: int, height: int) -> Optional[Node]:
+        """Locate the top-bar search entry icon/button ('搜索'), excluding camera/voice search."""
+        cands = candidates(nodes, width, height)
+        exact: List[Node] = []
+        fuzzy: List[Node] = []
+        for c in cands:
+            if c.bounds[1] >= height * 0.22:
+                continue
+            if "EditText" in c.attr.get("class", ""):
+                continue
+            labels = c.labels()
+            if any(bad in lbl for lbl in labels for bad in ("拍照搜索", "语音搜索", "扫一扫", "识图")):
+                continue
+            if any(lbl == "搜索" for lbl in labels):
+                exact.append(c)
+            elif any("搜索" in lbl for lbl in labels):
+                fuzzy.append(c)
+        pool = exact or fuzzy
+        return min(pool, key=lambda c: c.area) if pool else None
+
+    def find_search_input(self, nodes: Sequence[Node], width: int, height: int) -> Optional[Node]:
+        """Locate the top EditText search box on a search page."""
+        hits = [
+            n for n in nodes
+            if n.flag("enabled")
+            and n.area > 0
+            and n.bounds[1] < height * 0.25
+            and "EditText" in n.attr.get("class", "")
+        ]
+        if not hits:
+            return None
+        focused = [n for n in hits if n.flag("focused")]
+        return focused[0] if focused else min(hits, key=lambda n: n.bounds[1])
+
+    def find_search_submit(self, nodes: Sequence[Node], width: int, height: int) -> Optional[Node]:
+        """Locate the top-right '搜索' submit button next to the search EditText."""
+        cands = candidates(nodes, width, height)
+        hits = [
+            c for c in cands
+            if c.bounds[1] < height * 0.22
+            and c.center[0] >= width * 0.65
+            and "EditText" not in c.attr.get("class", "")
+            and any(lbl == "搜索" for lbl in c.labels())
+        ]
+        return min(hits, key=lambda c: c.area) if hits else None
+
 
 class DouyinFeedAdapter(BaseAppAdapter):
     """Geometry + semantics adapter for Douyin (com.ss.android.ugc.aweme) & Kuaishou."""

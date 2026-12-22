@@ -55,6 +55,27 @@ class TestXiaohongshuRealAdapter(unittest.TestCase):
         self.assertEqual(dec.layer, "tree_rule")
         self.assertEqual(save_state(dec.node), "unknown")
 
+    def test_search_controls_xhs_and_douyin(self):
+        xhs_home = """<hierarchy rotation="0">
+          <node package="com.xingin.xhs" class="android.widget.ImageView" enabled="true" clickable="true" text="" content-desc="搜索" bounds="[955,132][1055,232]"/>
+        </hierarchy>"""
+        xhs_search = """<hierarchy rotation="0">
+          <node package="com.xingin.xhs" class="android.widget.EditText" enabled="true" clickable="true" focused="true" text="搜索, " content-desc="" bounds="[166,132][776,253]"/>
+          <node package="com.xingin.xhs" class="android.widget.ImageView" enabled="true" clickable="true" text="" content-desc="拍照搜索" bounds="[798,165][853,220]"/>
+          <node package="com.xingin.xhs" class="android.widget.Button" enabled="true" clickable="true" text="搜索" content-desc="" bounds="[910,132][992,253]"/>
+        </hierarchy>"""
+        adapter = XiaohongshuGridAdapter()
+        entry = adapter.find_search_entry(parse(xhs_home), 1080, 2400)
+        self.assertIsNotNone(entry)
+        self.assertEqual(entry.center, (1005, 182))
+
+        s_nodes = parse(xhs_search)
+        edit = adapter.find_search_input(s_nodes, 1080, 2400)
+        submit = adapter.find_search_submit(s_nodes, 1080, 2400)
+        self.assertIsNotNone(edit)
+        self.assertIsNotNone(submit)
+        self.assertEqual(submit.center, (951, 192))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -202,3 +202,14 @@ python eval/eval_t1.py --analyze \
   - 新增 `tests/test_xhs_grid_adapter.py`（基于小米 13 真实小红书 XML 结构）。
 - 证据：`python -X utf8 -m unittest discover -s tests` **71 项全绿**（`0.610s`）；小米 13 真机运行 `python -X utf8 social_agent.py --app 小红书 --keywords "AI,Claude,马斯克,港科广,大模型" --max-videos 2 --list-only`（`15 s`），成功跳过同屏直播卡，在 `2.4–2.7 s`/步内去重提取并命中两条笔记。产物：`logs/social_agent_20261222_172243.jsonl`。
 - 下一位：推送 `t6-ui-router` 至 GitHub 同步，或继续在小红书/抖音上接入 `--use-llm` 与自动搜索闭环。
+
+### 2026-12-22 17:29 +08:00｜Antigravity｜M4 小红书真机「点进详情→核验→返回」闭环 + `--search` 自动搜索｜已验证
+
+- 改动（分支 `t6-ui-router`）：
+  - `app_adapters.py`：在 `BaseAppAdapter` 新增版本无关的顶部搜索控件定位方法 `find_search_entry`（排除拍照/语音搜索）、`find_search_input`（顶部 `EditText`）与 `find_search_submit`（右侧 `搜索` 按钮），兼容小红书与抖音实测 UI 树；
+  - `social_agent.py`：新增 `--search` 自动搜帖/搜视频入口与 `perform_search()`（自动检测 `ADBKeyBoard`：英文/ASCII 原生 `input text`，中文优先走 `ADB_INPUT_B64`，未安装时明确提示不乱输入），并在结束时打印结构化候选清单；
+  - `tests/test_xhs_grid_adapter.py`：补充搜索入口/输入框/提交按钮单测。
+- 实测证据（小米 13 `fuxi` / HyperOS 3.0，72/72 单测全绿）：
+  - **详情页闭环**：`python -X utf8 social_agent.py --app 小红书 --keywords "Claude,港科广" --max-videos 3`（28 s，日志 `logs/social_agent_20261222_172543.jsonl`）：自动点进 2 篇命中笔记 → `tree_rule` 定位底部收藏按钮 → 因无“未收藏”明确态安全跳过（`save_state_unknown`）→ 按返回键回到瀑布流去重继续；
+  - **自动搜索闭环**：`python -X utf8 social_agent.py --app 小红书 --search "Claude" --max-videos 3 --list-only`（36 s，日志 `logs/social_agent_20261222_172853.jsonl`）：自动打开小红书 → 点击搜索 `(1005, 182)` → 输入 `Claude` → 点击搜索提交 `(951, 192)` → 在 `2.5–2.9 s`/步内输出 3 条候选清单。
+- 下一位：推送 `t6-ui-router` 至 GitHub 并更新 `README.md`；若需免手动中文搜索，可在手机安装 `ADBKeyBoard.apk`。
