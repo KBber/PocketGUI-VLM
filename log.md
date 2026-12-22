@@ -109,3 +109,17 @@ python eval/eval_t1.py --analyze \
 - M0 证据：`python -X utf8 -m unittest discover -s tests` 55 项全部通过（原 48 项 + 7 项 M0 回归）；`python -X utf8 eval/compare_a02.py --out eval_logs/a02_m0_verify` 显示 A02 正常导航由 4/5 升至 5/5、应停即停由 4/5 升至 5/5、错误完成 0/9，Sonnet 原版回归由 11 失败 1 异常降至 5 失败 0 异常（剩余 R02–R06 为 M1–M3 项）。产物：`eval_logs/a02_m0_verify/report.md`。
 - E0 真机冒烟（小米 13 `fuxi` + `bin_cpu/llama-server` `-np 1 -t 4 -c 2048` + `pocketgui-3b-q4_k_m.gguf` + `mmproj-f16.gguf`，`127.0.0.1:8080`）：运行 `python -X utf8 eval/e0_text.py --run --model-tag pocketgui-q4 --out eval_logs/e0_smoke_q4`，9 条合成冒烟全部 0 格式错误，P50 时延 3.07–3.33 s；正例命中率均 1.0，但 4 条负例拒答率均为 0.0（`false_accept_rate=1.0`），暴露微调后 3B 权重在纯文本任务上存在强正向偏置。冒烟样例不进入正式统计，产物：`eval_logs/e0_smoke_q4/`。
 - B01 状态：已接手，但本机 `gdrive` OAuth 授权过期，待项目负责人点击登录卡片后立即拉取 Drive 训练集/评测集核查截图防泄漏并同步 B00 版 `eval/eval_t1.py`。下一位：项目负责人（重登 Drive 授权）→ Antigravity（完成 B01 准备） / Codex（M1 或正式 E0 数据集对照）。
+
+### 2026-12-22 14:36 +08:00｜Antigravity｜B01｜准备完成，待项目负责人在 Colab 跑数
+
+- 截图防泄漏核查（Google Drive `pocketgui_vlm/data/`，只读未改原文件）：
+  - `train_gui_sft.jsonl`：4,000 条 / 3,782 张独立截图；
+  - `train_gui_grpo.jsonl`：1,500 条 / 1,464 张独立截图；
+  - `eval_gui.jsonl`（锁定集）：400 条 / 110 张独立截图；
+  - 交集核对：`SFT ∩ EVAL = 0`、`GRPO ∩ EVAL = 0`、`SFT ∩ GRPO = 167` 张（172 条）。
+  - 结论：旧 GRPO 已见过全部 `train_gui_sft` + `train_gui_grpo` 截图，因此 **B01 旧 SFT vs 旧 GRPO 历史复算仅可使用 400 条锁定集 `eval_gui.jsonl`**（任何从训练区切出的子集对旧 GRPO 均属训练内诊断）；但 `train_gui_grpo` 中有 **1,297 张（1,328 条）SFT 从未见过的截图**，可供 B02 从同一 SFT 出发做零泄漏切分。
+- 新建 B02 零泄漏数据切分（seed=42，按截图级隔离，与 SFT/Eval/彼此两两交集均为 0，已上传至 Drive `pocketgui_vlm/data/`）：
+  - `val_b02_unseen_sft.jsonl`：300 条 / 291 张独立截图（供 B02 选型与短输出对照，不碰 400 条锁定集）；
+  - `train_b02_grpo.jsonl`：1,028 条 / 1,006 张独立截图（供 B02 小规模新奖励 GRPO 训练）。
+- 评测脚本同步：已将 Codex B00 升级版 `eval/eval_t1.py`（含 HF 计时同步、生成 token 数、P50/P90 时延与配对校验）原地更新至 Drive `pocketgui_vlm/eval/eval_t1.py`（ID: `1pX2mb1K1HSjE4gTE5JsiTiZnkwGf-en6`）。
+- 下一位：项目负责人在 Colab 按 `log.md`「B01 Colab 入口」运行旧 SFT vs 旧 GRPO（`VAL_JSONL=/content/data/eval_gui.jsonl` 历史复算）并追加 GPU、版本、峰值显存、耗时与报告路径。
