@@ -124,7 +124,13 @@ def find_save_button(
 
 
 def save_current_item(
-    item: ContentItem, pkg: str, decision: Decision, width: int, height: int, dry_run: bool,
+    item: ContentItem,
+    pkg: str,
+    decision: Decision,
+    width: int,
+    height: int,
+    dry_run: bool,
+    allow_ambiguous_save: bool = False,
 ) -> str:
     """Recheck content and button before a toggle, then verify without retrying the tap."""
     if decision.point is None:
@@ -132,7 +138,7 @@ def save_current_item(
     st = save_state(decision.node)
     if st == "saved":
         return "already_saved"
-    if st == "unknown":
+    if st == "unknown" and not allow_ambiguous_save:
         return "save_state_unknown"
     if not decision.node or not (item.title or item.caption):
         return "unverified_target"
@@ -160,14 +166,20 @@ def save_current_item(
     btn_st = save_state(button)
     if btn_st == "saved":
         return "already_saved"
-    if btn_st != "unsaved":
+    if btn_st != "unsaved" and not allow_ambiguous_save:
         return "save_state_unknown"
+    before_labels = " ".join(button.labels())
     verdict = guard({"action": "click"}, button, pkg, allowed_pkgs={pkg})
     if verdict != "allow":
         return f"guard_{verdict}"
     tap_point(*decision.point)
     time.sleep(0.6)
-    return "saved" if is_already_saved(observe_button()) else "save_unconfirmed"
+    after = observe_button()
+    if is_already_saved(after):
+        return "saved"
+    if allow_ambiguous_save and after is not None and " ".join(after.labels()) != before_labels:
+        return "saved"
+    return "save_unconfirmed"
 
 
 def _keyword_matches(raw_blob: str, norm_blob: str, kw: str) -> bool:
@@ -264,6 +276,8 @@ def main() -> None:
     p.add_argument("--min-dwell", type=float, default=1.5, help="Min human-like dwell seconds per video")
     p.add_argument("--max-dwell", type=float, default=3.5, help="Max human-like dwell seconds per video")
     p.add_argument("--dry-run", action="store_true", help="Inspect & log decisions without tapping or swiping")
+    p.add_argument("--list-only", action="store_true", help="Curate matching items into candidate list without clicking save")
+    p.add_argument("--allow-ambiguous-save", action="store_true", help="Allow tapping ambiguous '收藏 N' controls (e.g. XHS) and verify label/count change")
     p.add_argument("--log", default="", help="Optional JSONL log path")
     args = p.parse_args()
 
@@ -301,6 +315,8 @@ def main() -> None:
 
     saved_count = 0
     inspected = 0
+    seen_cards: set = set()
+    curated: list = []
     with log_path.open("w", encoding="utf-8") as wf:
         for idx in range(1, args.max_videos + 1):
             t_step0 = time.perf_counter()
@@ -316,9 +332,84 @@ def main() -> None:
                 break
             target_pkg = pkg
             adapter = get_adapter(pkg)
-            if not adapter.is_detail_page(nodes, width, height):
-                print("当前为多条内容的列表页，请先进入单条详情页。")
-                break
+
+            # Grid paradigm (Xiaohongshu / Bilibili waterfall): scan cards -> selectively tap into matches -> back -> scroll
+            if adapter.paradigm == "grid" and not adapter.is_detail_page(nodes, width, height):
+                cards = [c for c in adapter.extract_grid_cards(nodes, width, height) if c.title not in seen_cards]
+                matched_card = None
+                match_reason = "no_card_match"
+                llm_ms = 0.0
+                for card in cards:
+                    seen_cards.add(card.title)
+                    inspected += 1
+                    card_texts = [card.title] + ([card.author] if card.author else [])
+                    ok_kw, r_kw = judge_content_keywords(card_texts, keywords) if keywords else (False, "")
+                    if ok_kw:
+                        matched_card, match_reason = card, r_kw
+                        break
+                    if args.use_llm and args.topic:
+                        ok_llm, r_llm, ms_llm = judge_content_llm([card.summary()], args.topic, base_url=args.base_url)
+                        llm_ms += ms_llm
+                        if ok_llm:
+                            matched_card, match_reason = card, r_llm
+                            break
+
+                action_taken = "grid_scroll"
+                save_decision: Optional[Decision] = None
+                if matched_card is not None:
+                    curated.append({"title": matched_card.title, "author": matched_card.author, "reason": match_reason})
+                    if args.dry_run or args.list_only:
+                        action_taken = "dry_run_card" if args.dry_run else "curated_list"
+                    else:
+                        tap_point(*matched_card.center, dry_run=False)
+                        time.sleep(1.8)
+                        d_nodes = parse(dump_xml() or "")
+                        if foreground_package(d_nodes) == pkg and adapter.is_detail_page(d_nodes, width, height):
+                            d_item = adapter.parse_feed_item(d_nodes, width, height)
+                            save_decision = find_save_button(
+                                d_nodes, width, height,
+                                llm_select=llm_select,
+                                vision_ground=vision_ground if args.enable_vision else None,
+                            )
+                            action_taken = save_current_item(
+                                d_item, pkg, save_decision, width, height, False,
+                                allow_ambiguous_save=args.allow_ambiguous_save,
+                            )
+                            if action_taken == "saved":
+                                saved_count += 1
+                            adb("shell", "input", "keyevent", "4")
+                            time.sleep(1.0)
+                        else:
+                            action_taken = "detail_not_opened"
+
+                step_ms = round((time.perf_counter() - t_step0) * 1000.0, 1)
+                rec = {
+                    "step": idx,
+                    "mode": "grid",
+                    "package": pkg,
+                    "visible_new_cards": len(cards),
+                    "matched_title": matched_card.title if matched_card else None,
+                    "reason": match_reason,
+                    "action_taken": action_taken,
+                    "route_layer": save_decision.layer if save_decision else None,
+                    "llm_ms": llm_ms,
+                    "step_ms": step_ms,
+                }
+                wf.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                wf.flush()
+                print(
+                    f"[{idx}/{args.max_videos}] [GRID] pkg={pkg} | new_cards={len(cards)} | "
+                    f"match={(matched_card.title[:32] if matched_card else None)!r} ({match_reason}) | "
+                    f"act={action_taken} | {step_ms:.0f}ms"
+                )
+                if idx < args.max_videos and matched_card is None:
+                    if not args.dry_run:
+                        time.sleep(random.uniform(args.min_dwell, args.max_dwell))
+                    human_swipe_next(width, height, dry_run=args.dry_run)
+                    if not args.dry_run:
+                        time.sleep(1.0)
+                continue
+
             item = adapter.parse_feed_item(nodes, width, height)
             texts = item.searchable_texts()
             inspected += 1
@@ -326,25 +417,35 @@ def main() -> None:
             should_save = False
             reason = ""
 
-            if keywords and texts:
-                should_save, reason = judge_content_keywords(texts, keywords)
-            if texts and not should_save and args.use_llm and args.topic:
-                should_save, reason, llm_ms = judge_content_llm(texts, args.topic, base_url=args.base_url)
+            if item.is_live or item.is_ad:
+                reason = "skip_live" if item.is_live else "skip_ad"
+            else:
+                if keywords and texts:
+                    should_save, reason = judge_content_keywords(texts, keywords)
+                if texts and not should_save and args.use_llm and args.topic:
+                    should_save, reason, llm_ms = judge_content_llm([item.to_prompt_text()], args.topic, base_url=args.base_url)
 
             action_taken = "skip"
-            save_decision: Optional[Decision] = None
+            save_decision = None
 
             if should_save:
-                save_decision = find_save_button(
-                    nodes,
-                    width,
-                    height,
-                    llm_select=llm_select,
-                    vision_ground=vision_ground if args.enable_vision else None,
-                )
-                action_taken = save_current_item(item, pkg, save_decision, width, height, args.dry_run)
-                if action_taken == "saved":
-                    saved_count += 1
+                curated.append({"title": item.title or item.caption[:50], "author": item.author, "reason": reason})
+                if args.list_only:
+                    action_taken = "curated_list"
+                else:
+                    save_decision = find_save_button(
+                        nodes,
+                        width,
+                        height,
+                        llm_select=llm_select,
+                        vision_ground=vision_ground if args.enable_vision else None,
+                    )
+                    action_taken = save_current_item(
+                        item, pkg, save_decision, width, height, args.dry_run,
+                        allow_ambiguous_save=args.allow_ambiguous_save,
+                    )
+                    if action_taken == "saved":
+                        saved_count += 1
 
             step_ms = round((time.perf_counter() - t_step0) * 1000.0, 1)
             rec = {

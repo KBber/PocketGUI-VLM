@@ -239,21 +239,52 @@ class XiaohongshuGridAdapter(BaseAppAdapter):
         return False
 
     def extract_grid_cards(self, nodes: Sequence[Node], width: int, height: int) -> List[GridCard]:
-        """Extract visible 2-column note cards from Xiaohongshu discovery/search waterfall grid."""
-        cands = candidates(nodes, width, height)
+        """
+        Extract visible 2-column note cards from Xiaohongshu discovery/search waterfall grid.
+        Supports both real Xiaomi 13 XHS (`clk=false`, `desc='笔记 ... 来自...'`) and clickable card containers.
+        Automatically skips live-stream ('直播') and ad cards.
+        """
         cards: List[GridCard] = []
         seen_titles = set()
 
+        # Pass 1: Real Xiaohongshu waterfall cards carry structured content-desc ('笔记 ...' / '视频 ...')
+        for n in nodes:
+            if n.attr.get("package") == "com.android.systemui":
+                continue
+            x1, y1, x2, y2 = n.bounds
+            cw, ch = x2 - x1, y2 - y1
+            if not (width * 0.30 <= cw <= width * 0.56 and ch >= height * 0.14):
+                continue
+            if y1 < height * 0.08 or y2 > height * 0.96:
+                continue
+            desc = n.attr.get("content-desc", "").strip()
+            if not desc:
+                continue
+            if desc.startswith("直播") or any(m in desc for m in _LIVE_MARKERS + _AD_MARKERS):
+                continue
+            if desc.startswith(("笔记", "视频")):
+                body = desc[2:].strip()
+                author = ""
+                if " 来自" in body:
+                    body, tail = body.rsplit(" 来自", 1)
+                    author = tail.split()[0].strip()
+                title = body.strip()
+                if title and title not in seen_titles:
+                    seen_titles.add(title)
+                    cards.append(GridCard(len(cards), title, author, n.center, n.bounds, n))
+
+        if cards:
+            return sorted(cards, key=lambda c: (c.bounds[1], c.bounds[0]))
+
+        # Pass 2: Fallback for clickable card containers (e.g. Bilibili or older XHS layouts)
+        cands = candidates(nodes, width, height)
         for c in cands:
             x1, y1, x2, y2 = c.bounds
             cw, ch = x2 - x1, y2 - y1
-            # 2-column card geometry: ~35%-55% screen width, tall enough to be a note card, inside feed area
             if not (width * 0.30 <= cw <= width * 0.56 and ch >= height * 0.14):
                 continue
             if y1 < height * 0.10 or y2 > height * 0.93:
                 continue
-
-            # Collect all descendant text inside the card (including clickable author/like children)
             raw_texts: List[str] = []
             queue = [c]
             while queue:
@@ -263,27 +294,16 @@ class XiaohongshuGridAdapter(BaseAppAdapter):
                     if v and v not in raw_texts and not _is_chrome_noise(v):
                         raw_texts.append(v)
                 queue.extend(cur.children)
-
             if not raw_texts:
                 continue
-
-            # Longest meaningful text is typically the note title; shorter trailing text is author
+            if any(m in " ".join(raw_texts) for m in _LIVE_MARKERS + _AD_MARKERS):
+                continue
             title = raw_texts[0]
             author = raw_texts[1] if len(raw_texts) >= 2 and len(raw_texts[1]) <= 24 else ""
             if title in seen_titles:
                 continue
             seen_titles.add(title)
-
-            cards.append(
-                GridCard(
-                    index=len(cards),
-                    title=title,
-                    author=author,
-                    center=c.center,
-                    bounds=c.bounds,
-                    node=c,
-                )
-            )
+            cards.append(GridCard(len(cards), title, author, c.center, c.bounds, c))
         return cards
 
     def parse_feed_item(self, nodes: Sequence[Node], width: int, height: int) -> ContentItem:
@@ -291,10 +311,12 @@ class XiaohongshuGridAdapter(BaseAppAdapter):
         texts: List[str] = []
         author = ""
         is_ad = False
+        _xhs_noise = ("猜你想搜", "不喜欢", "评论框", "说点什么", "图片,第", "共 ", "双指左划")
 
         for n in nodes:
             if n.attr.get("package") == "com.android.systemui":
                 continue
+            rid = n.attr.get("resource-id", "").split("/")[-1]
             x1, y1, x2, y2 = n.bounds
             t = n.attr.get("text", "").strip()
             d = n.attr.get("content-desc", "").strip()
@@ -303,6 +325,11 @@ class XiaohongshuGridAdapter(BaseAppAdapter):
                 continue
             if any(m in val for m in _AD_MARKERS):
                 is_ad = True
+            if rid == "nickNameTV" and t:
+                author = t
+                continue
+            if any(val.startswith(p) or p in val for p in _xhs_noise):
+                continue
             # Top author header bar (y between 4% and 14%)
             if not author and height * 0.04 <= y1 <= height * 0.14 and x1 < width * 0.65 and not _is_chrome_noise(val):
                 author = val

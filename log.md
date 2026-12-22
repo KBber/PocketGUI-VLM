@@ -190,3 +190,15 @@ python eval/eval_t1.py --analyze \
   - TEST 1（冷桌面 `--instruction "关闭深色模式" --execute --nav-retries 2`）：`status="ok"`、`reason="goal_verified"`、`actions=4`（桌面→设置→自动滚动→显示与亮度→浅色模式，L1 单步 `0.06–0.10 ms`），独立校验 `cmd uimode night` = `Night mode: no`；
   - TEST 2（中途 `display` 页直接接手 `--instruction "打开深色模式" --execute --nav-retries 2`）：自动跳过前 3 步，`status="ok"`、`actions=1`（L1 `0.10 ms`），独立校验 `cmd uimode night` = `Night mode: yes`。
 - 下一位：推送 `t6-ui-router` 至 GitHub 同步，或继续扩展更多系统/自媒体真机任务与 A03 重复基准。
+
+### 2026-12-22 17:23 +08:00｜Antigravity｜M4 自媒体双范式适配（小红书真机瀑布流 + 抖音广告/直播过滤）｜已验证
+
+- 真机采集发现（小米 13 小红书 `com.xingin.xhs`）：
+  - 瀑布流卡片容器 `clickable="false"`，但 `content-desc` 自带结构化摘要（`笔记 ... 来自... N赞` / `直播 ...`）；
+  - 详情页作者为 `rid=nickNameTV`，底部收藏按钮暴露为 `clk=true, sel=false, desc='收藏 N'`（不含“未收藏”字样，印证 Sonnet R10 提醒）。
+- 改动（分支 `t6-ui-router`）：
+  - `app_adapters.py`：`XiaohongshuGridAdapter` 支持真实双列 `content-desc` 卡片提取、自动过滤 `直播`/广告，详情页识别 `nickNameTV` 并剔除“猜你想搜/评论框”噪声；
+  - `social_agent.py`：打通 **Grid 双列瀑布流闭环**（扫描新卡 → 去重 → 命中后点进详情页 → 复核并安全收藏或入候选清单 → 自动按返回键继续下滑），新增 `--list-only`（默认安全清单）与 `--allow-ambiguous-save`（显式授权后核验标签/计数变化）；Feed 流接通 `is_live`/`is_ad` 自动跳过与精简 `item.to_prompt_text()`；
+  - 新增 `tests/test_xhs_grid_adapter.py`（基于小米 13 真实小红书 XML 结构）。
+- 证据：`python -X utf8 -m unittest discover -s tests` **71 项全绿**（`0.610s`）；小米 13 真机运行 `python -X utf8 social_agent.py --app 小红书 --keywords "AI,Claude,马斯克,港科广,大模型" --max-videos 2 --list-only`（`15 s`），成功跳过同屏直播卡，在 `2.4–2.7 s`/步内去重提取并命中两条笔记。产物：`logs/social_agent_20261222_172243.jsonl`。
+- 下一位：推送 `t6-ui-router` 至 GitHub 同步，或继续在小红书/抖音上接入 `--use-llm` 与自动搜索闭环。
