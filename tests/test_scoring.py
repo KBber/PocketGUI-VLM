@@ -4,6 +4,7 @@ import importlib.util
 import json
 import math
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -13,7 +14,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scoring import is_hit, is_missing_point, parse_answer, score
-from eval.eval_t1 import mcnemar_test, parse_base_native_output
+from eval.eval_t1 import mcnemar_test, parse_base_native_output, summarize_jsonl
 
 
 class TestParseAnswer(unittest.TestCase):
@@ -155,6 +156,27 @@ class TestEvalHelpers(unittest.TestCase):
         self.assertEqual(res["both_miss"], 1)
         self.assertEqual(res["exact_p_value"], 1.0)
         self.assertEqual(len(res["diff_samples"]), 2)
+
+    def test_mcnemar_rejects_different_instructions(self):
+        with self.assertRaisesRegex(ValueError, "Unpaired"):
+            mcnemar_test([{"index": 0, "instruction": "打开"}], [{"index": 0, "instruction": "关闭"}])
+
+    def test_speed_report_includes_failures_and_handles_legacy_logs(self):
+        rows = [
+            {"latency_ms": i, "hit": i < 9, "generated_tokens": i * 2}
+            for i in range(1, 11)
+        ]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "eval.jsonl"
+            path.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+            summary = summarize_jsonl(str(path))
+            self.assertEqual(summary["hit_pct"], 80)
+            self.assertEqual(summary["p50_latency_ms"], 5.5)
+            self.assertEqual(summary["p90_latency_ms"], 9)
+            self.assertEqual(summary["avg_generated_tokens"], 11)
+            del rows[0]["generated_tokens"]
+            path.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+            self.assertIsNone(summarize_jsonl(str(path))["avg_generated_tokens"])
 
 
 if __name__ == "__main__":

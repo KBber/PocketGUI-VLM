@@ -38,6 +38,7 @@ import json
 import math
 import os
 import re
+import statistics
 import subprocess
 import sys
 import time
@@ -214,9 +215,13 @@ def run_hf_eval(args: argparse.Namespace) -> None:
                 if visual_tokens > 384:
                     over_budget_count += 1
 
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
             t0 = time.perf_counter()
             with torch.no_grad():
                 out_ids = model.generate(**inputs, max_new_tokens=args.max_new_tokens, do_sample=False)
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
             latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
             gen_ids = out_ids[:, inputs.input_ids.shape[1]:]
@@ -242,6 +247,7 @@ def run_hf_eval(args: argparse.Namespace) -> None:
                 "hit": hit,
                 "missing_point": miss_pt,
                 "latency_ms": latency_ms,
+                "generated_tokens": int(gen_ids.shape[1]),
                 "image_grid_thw": grid_thw,
                 "visual_tokens": visual_tokens,
                 "resized_size": [resized_w, resized_h] if resized_w else None,
@@ -402,7 +408,10 @@ def summarize_jsonl(path: str) -> Dict[str, Any]:
     )
     hits = sum(1 for r in rows if r.get("hit"))
     missing_pt = sum(1 for r in rows if r.get("missing_point"))
-    avg_lat = sum(float(r.get("latency_ms", 0.0)) for r in rows) / n
+    latencies = sorted(float(r["latency_ms"]) for r in rows)
+    if not all(math.isfinite(value) and value >= 0 for value in latencies):
+        raise ValueError(f"Invalid latency in {path}")
+    tokens = [r["generated_tokens"] for r in rows if r.get("generated_tokens") is not None]
     vtoks = [r["visual_tokens"] for r in rows if r.get("visual_tokens") is not None]
     return {
         "n": n,
@@ -411,7 +420,10 @@ def summarize_jsonl(path: str) -> Dict[str, Any]:
         "hit_pct": round(hits / n * 100.0, 2),
         "hits": hits,
         "missing_point_count": missing_pt,
-        "avg_latency_ms": round(avg_lat, 1),
+        "avg_latency_ms": round(statistics.mean(latencies), 1),
+        "p50_latency_ms": round(statistics.median(latencies), 1),
+        "p90_latency_ms": round(latencies[math.ceil(0.9 * n) - 1], 1),
+        "avg_generated_tokens": round(statistics.mean(tokens), 1) if len(tokens) == n else None,
         "max_visual_tokens": max(vtoks) if vtoks else None,
         "rows": rows,
     }
@@ -425,6 +437,8 @@ def mcnemar_test(rows_a: List[dict], rows_b: List[dict]) -> Dict[str, Any]:
     n11 = n10 = n01 = n00 = 0
     diff_samples = []
     for a, b in zip(rows_a, rows_b):
+        if any(a.get(key) != b.get(key) for key in ("index", "image", "instruction", "gt")):
+            raise ValueError(f"Unpaired evaluation samples at index {a.get('index')}")
         ha, hb = bool(a.get("hit")), bool(b.get("hit"))
         if ha and hb:
             n11 += 1
@@ -482,17 +496,21 @@ def run_analysis(args: argparse.Namespace) -> None:
     lines = [
         "# T1 消融评测与 McNemar 配对检验报告",
         "",
-        "| 阶段 | 样本量 (n) | JSON 合规率 (%) | 缺 `point` 条数 | 动作准确率 (%) | Point-in-BBox 命中率 (%) | 命中条数 | 平均耗时 (ms) | 最大 Visual Tokens |",
-        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+        "HF 计时覆盖 generate，GGUF 计时覆盖 CLI 或服务请求。仅在同设备、同后端、同缓存条件下比较速度。P50 取中位数，P90 取最近秩。",
+        "",
+        "| 阶段 | 样本量 (n) | JSON 合规率 (%) | 缺 `point` 条数 | 动作准确率 (%) | Point-in-BBox 命中率 (%) | 命中条数 | 平均耗时 (ms) | P50 (ms) | P90 (ms) | 平均生成 token | 最大 Visual Tokens |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for spec in args.stage or []:
         name, path = spec.split("=", 1)
         s = summarize_jsonl(path)
         vtok = str(s["max_visual_tokens"]) if s["max_visual_tokens"] is not None else "—"
+        generated = s["avg_generated_tokens"] if s["avg_generated_tokens"] is not None else "—"
         lines.append(
             f"| {name} | {s['n']} | {s['valid_json_pct']:.2f} | {s['missing_point_count']} | "
             f"{s['action_acc_pct']:.2f} | {s['hit_pct']:.2f} | {s['hits']}/{s['n']} | "
-            f"{s['avg_latency_ms']:.1f} | {vtok} |"
+            f"{s['avg_latency_ms']:.1f} | {s['p50_latency_ms']:.1f} | {s['p90_latency_ms']:.1f} | "
+            f"{generated} | {vtok} |"
         )
 
     if args.compare_a and args.compare_b:

@@ -2,6 +2,7 @@
 
 import sys
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -10,7 +11,8 @@ if str(ROOT) not in sys.path:
 
 from agent_step import check, guard, run_step
 from router import Decision, decide, select_grammar, select_prompt
-from social_agent import find_save_button, is_already_saved, judge_content_keywords
+from app_adapters import get_adapter
+from social_agent import find_save_button, is_already_saved, judge_content_keywords, save_current_item
 from ui_tree import candidates, extract_page_texts, foreground_package, parse, signature, snap, to_pixel
 
 MOCK_DOUYIN_XML = """<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
@@ -111,6 +113,49 @@ class TestSocialMediaAndRouterTiers(unittest.TestCase):
         s1 = signature(parse(MOCK_DOUYIN_XML))
         s2 = signature(parse(MOCK_DOUYIN_SAVED_XML))
         self.assertNotEqual(s1, s2)
+
+    def test_l2_distinguishes_unlabelled_switches_by_row(self):
+        rows = "".join(
+            f'<node bounds="[0,{y}][500,{y+80}]">'
+            f'<node text="{title}" bounds="[0,{y}][300,{y+80}]"/>'
+            f'<node enabled="true" checkable="true" bounds="[300,{y}][500,{y+80}]"/>'
+            '</node>'
+            for y, title in [(0, "闹钟"), (100, "通知")]
+        )
+        nodes = parse(f"<hierarchy>{rows}</hierarchy>")
+        prompts = []
+        decision = decide("选择通知开关", "通知", nodes, 500, 800,
+                          llm_select=lambda p, g: prompts.append(p) or '{"id":1}')
+        self.assertIn("通知", prompts[0])
+        self.assertIn("闹钟", prompts[0])
+        self.assertEqual(decision.point, (400, 140))
+        for invalid in ('{"id":true}', '{"id":0.5}', '{"id":"0"}', '{"id":0,"extra":1}'):
+            decision = decide("选择通知开关", "通知", nodes, 500, 800, llm_select=lambda p, g: invalid)
+            self.assertEqual(decision.layer, "fail")
+
+    def test_save_ignores_caption_and_folder(self):
+        for label in ("收藏夹", "这是一条值得收藏的内容"):
+            nodes = parse(MOCK_DOUYIN_XML.replace("未收藏，按钮", label))
+            self.assertEqual(find_save_button(nodes, 1080, 2400).layer, "fail")
+
+    def test_save_requires_same_content_and_observed_transition(self):
+        nodes = parse(MOCK_DOUYIN_XML)
+        pkg = foreground_package(nodes)
+        item = get_adapter(pkg).parse_feed_item(nodes, 1080, 2400)
+        decision = find_save_button(nodes, 1080, 2400)
+        changed = MOCK_DOUYIN_XML.replace("小米13", "其他内容")
+        cases = [
+            ([changed], "stale_target", 0),
+            ([MOCK_DOUYIN_SAVED_XML], "already_saved", 0),
+            ([MOCK_DOUYIN_XML, MOCK_DOUYIN_XML], "save_unconfirmed", 1),
+            ([MOCK_DOUYIN_XML, MOCK_DOUYIN_SAVED_XML], "saved", 1),
+            ([MOCK_DOUYIN_XML, MOCK_DOUYIN_SAVED_XML.replace("小米13", "其他内容")], "save_unconfirmed", 1),
+        ]
+        for observations, expected, taps in cases:
+            with self.subTest(expected=expected), patch("social_agent.dump_xml", side_effect=observations), \
+                    patch("social_agent.tap_point") as tap, patch("social_agent.time.sleep"):
+                self.assertEqual(save_current_item(item, pkg, decision, 1080, 2400, False), expected)
+                self.assertEqual(tap.call_count, taps)
 
 
 class TestAgentStepT7(unittest.TestCase):

@@ -5,6 +5,8 @@ PocketGUI-VLM 真机自动点击演示脚本（含 Hybrid 无障碍树中心吸�
 
 运行方式（在 D:\\pocketgui_test\\ 的 PowerShell 中）：
     python demo_auto_tap.py
+    python demo_auto_tap.py --goal 查看系统版本
+    python demo_auto_tap.py --goal 查看系统版本 --execute
 
 核心特性：
     1. 自动截屏 + 同步导出 uiautomator 控件树（Hybrid 感知）
@@ -13,6 +15,7 @@ PocketGUI-VLM 真机自动点击演示脚本（含 Hybrid 无障碍树中心吸�
        自动吸附至所属最小可点击父控件的几何中心再执行点击
 """
 
+import argparse
 import json
 import os
 import re
@@ -166,7 +169,37 @@ def infer_on_phone(adb: str, instruction: str, threads: int = 4, max_tokens: int
     return out, ui_xml
 
 
+def run_goal(args, width: int, height: int) -> int:
+    from dataclasses import asdict
+    from llm_client import chat
+    from task_agent import run_task, settings_task
+    from ui_tree import adb, dump_xml, parse
+
+    def select(prompt, grammar):
+        return chat([{"role": "user", "content": prompt}], grammar=grammar, max_tokens=16, timeout=10)[0]
+
+    result = run_task(
+        settings_task(args.goal),
+        read=lambda: parse(dump_xml(retries=1) or ""),
+        tap=lambda x, y: adb("shell", "input", "tap", str(x), str(y), timeout=5),
+        launch=lambda pkg: adb("shell", "am", "start", "-a", "android.settings.SETTINGS", "-p", pkg, timeout=5),
+        width=width, height=height, dry_run=not args.execute,
+        llm_select=select if args.use_llm else None,
+    )
+    print(json.dumps(asdict(result), ensure_ascii=False, indent=2))
+    return 0 if result.status in ("ok", "dry_run") else 2
+
+
 def main():
+    from task_agent import GOALS
+
+    parser = argparse.ArgumentParser(description="PocketGUI 单步点击与目标导航")
+    parser.add_argument("--goal", choices=GOALS, help="从当前页面规划，默认只预览下一步")
+    parser.add_argument("--execute", action="store_true", help="执行目标导航并验证结果")
+    parser.add_argument("--use-llm", action="store_true", help="使用本地模型消歧同名候选")
+    args = parser.parse_args()
+    if not args.goal and (args.execute or args.use_llm):
+        parser.error("--execute 和 --use-llm 仅适用于 --goal")
     adb = find_adb()
     devices = run_adb(adb, "devices")
     if "\tdevice" not in devices:
@@ -175,6 +208,8 @@ def main():
         sys.exit(1)
 
     width, height = get_screen_size(adb)
+    if args.goal:
+        return run_goal(args, width, height)
     print(f"已连接手机 | 屏幕分辨率: {width}x{height} | 已启用 Hybrid 控件中心吸附")
     print("提示：请保持手机屏幕常亮。输入 q 退出。\n")
 
@@ -224,4 +259,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
