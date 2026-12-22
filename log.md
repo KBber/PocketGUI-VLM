@@ -165,3 +165,11 @@ python eval/eval_t1.py --analyze \
   - 新增 `tests/test_m3_navigation.py`（4 项单测与回归）。
 - 证据：`python -X utf8 -m unittest discover -s tests` **65 项全部通过**（`0.592s`）；Sonnet 12 条原版回归已达 **11/12 通过**（`R05` 需显式传 `max_nav_retries=2`，已在 `test_m3_navigation.py` 验证通过）。
 - 下一位：同步推送 `t6-ui-router` 到 GitHub，或在小米 13 真机执行 `python demo_auto_tap.py --goal 查看系统版本 --execute` 与 M2（`TaskSpec` 扩展多任务）。
+
+### 2026-12-22 17:15 +08:00｜Antigravity｜M3 小米 13 HyperOS 真机实测｜已验证
+
+- 真机发现与适配（小米 13 `fuxi` / HyperOS 3.0 / `ro.build.version.release = 16`）：
+  - `ui_model.py`：`static_texts()` 保留 `rid` 以 `action_bar_title` 开头的顶部标题，避免被 HyperOS 带 `clickable="true"` 的 `action_bar_container` 误过滤；
+  - `task_agent.py`：`DETAILS` 补齐 HyperOS 真实入口 `"全部参数与信息"`；版本字段值支持读取包裹子容器的 `s.labels()` 并截取 `|` 前的主版本号。
+- 实测证据：`python -X utf8 -m unittest discover -s tests` 65 项全绿（`0.595s`）；冷复位 `com.android.settings` 回桌面后运行 `python -X utf8 demo_auto_tap.py --goal 查看系统版本 --execute --nav-retries 2`（耗时 47 s），返回 `status="ok"`、`reason="goal_verified"`、`actions=4`、`verified=["settings","about","version"]`、`value="OS版本 3.0.310.0.WMCCNXM.C11"`，全程 0 次 VLM 调用，单步 L1 路由 `0.06–0.10 ms`，M3 滚动探索在「我的设备」页自动触发并露出「全部参数与信息」。
+- 下一位：推送 `t6-ui-router` 至 GitHub 同步，或继续扩展多任务（深色模式 / 计时器 / 便签 / 自媒体任务）与 A03 真机 10 次重复基准。

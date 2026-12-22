@@ -34,9 +34,11 @@ def _ancestors(node: Node) -> Iterator[Node]:
 
 
 def static_texts(nodes: Sequence[Node]) -> Iterator[Tuple[Node, str]]:
-    """Yield (node, text) for texts outside any actionable ancestor at any depth."""
+    """Yield (node, text) for texts outside clickable rows (preserves MIUI/HyperOS action_bar_title headers)."""
     for n in nodes:
-        if n.actionable or any(a.actionable for a in _ancestors(n)):
+        rid = n.attr.get("resource-id", "").split("/")[-1]
+        is_action_bar_title = rid.startswith("action_bar_title")
+        if not is_action_bar_title and (n.actionable or any(a.actionable for a in _ancestors(n))):
             continue
         for k in ("text", "content-desc"):
             v = n.attr.get(k, "").strip()

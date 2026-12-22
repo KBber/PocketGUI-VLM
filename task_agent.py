@@ -287,7 +287,7 @@ def _has_actionable_ancestor(node: Node) -> bool:
 HOME = "com.miui.home"
 SETTINGS = "com.android.settings"
 ABOUT = ("我的设备", "关于手机", "About phone", "My device")
-DETAILS = ("详细信息与规格", "全部参数", "Detailed info and specs", "All specs")
+DETAILS = ("详细信息与规格", "全部参数与信息", "全部参数", "Detailed info and specs", "All specs")
 GOALS = {"打开设置": "settings", "查看手机信息": "about", "查看系统版本": "version"}
 
 
@@ -313,11 +313,16 @@ def _settings_state(nodes: Sequence[Node]) -> Observation:
                     continue
                 values = [m[2]]
                 if not m[2] and node.parent and len(node.parent.children) == 2:
-                    values = [s.attr.get("text", "") for s in node.parent.children if s is not node]
+                    values = [
+                        lbl
+                        for s in node.parent.children if s is not node
+                        for lbl in (s.labels() or [s.attr.get("text", "")])
+                    ]
                 for value in values:
-                    if re.fullmatch(r"(?:Android\s+)?\d{1,2}(?:\.\d+)*(?:[. -][A-Za-z0-9._-]+)?", value.strip()):
+                    head = value.split("|", 1)[0].strip()
+                    if re.fullmatch(r"(?:Android\s+)?\d{1,2}(?:\.\d+)*(?:[. -][A-Za-z0-9._-]+)?", head):
                         facts.add("version")
-                        return Observation("about", frozenset(facts), f"{m[1]} {value.strip()}")
+                        return Observation("about", frozenset(facts), f"{m[1]} {head}")
         return Observation("about", frozenset(facts))
 
     actionable_labels = {
