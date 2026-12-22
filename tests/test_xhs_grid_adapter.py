@@ -8,7 +8,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from app_adapters import XiaohongshuGridAdapter, save_state
+from app_adapters import BilibiliGridAdapter, XiaohongshuGridAdapter, save_state
 from social_agent import find_save_button
 from ui_tree import parse
 
@@ -75,6 +75,33 @@ class TestXiaohongshuRealAdapter(unittest.TestCase):
         self.assertIsNotNone(edit)
         self.assertIsNotNone(submit)
         self.assertEqual(submit.center, (951, 192))
+
+    def test_bilibili_grid_search_and_detail(self):
+        bili_home = """<hierarchy rotation="0">
+          <node package="tv.danmaku.bili" class="android.widget.LinearLayout" resource-id="tv.danmaku.bili:id/expand_search" enabled="true" clickable="true" text="" content-desc="Search bar, button" bounds="[195,135][793,228]"/>
+          <node package="tv.danmaku.bili" class="android.view.ViewGroup" enabled="true" clickable="true" text="" content-desc="视频,关于AI“大肥鱼”你怎么看？,225.6K观看,7弹幕,时长0分钟40秒,UP主哔哩哔哩小管家," bounds="[546,1618][1067,2240]"/>
+          <node package="tv.danmaku.bili" class="android.view.ViewGroup" enabled="true" clickable="true" text="" content-desc="竖版视频,端侧部署实测教程,51.2K观看,12弹幕,时长1分钟20秒,UP主极客湾," bounds="[13,352][534,973]"/>
+        </hierarchy>"""
+        bili_detail = """<hierarchy rotation="0">
+          <node package="tv.danmaku.bili" class="android.widget.Button" resource-id="tv.danmaku.bili:id/frame_coin" enabled="true" clickable="true" text="382" content-desc="Coin，382个Coin" bounds="[438,1199][641,1359]"/>
+          <node package="tv.danmaku.bili" class="android.widget.Button" resource-id="tv.danmaku.bili:id/frame_fav" enabled="true" clickable="true" selected="false" text="1501" content-desc="Favorite，1501个Favorite" bounds="[641,1199][844,1359]"/>
+        </hierarchy>"""
+        ad = BilibiliGridAdapter()
+        h_nodes = parse(bili_home)
+        self.assertFalse(ad.is_detail_page(h_nodes, 1080, 2400))
+        self.assertIsNotNone(ad.find_search_entry(h_nodes, 1080, 2400))
+        cards = ad.extract_grid_cards(h_nodes, 1080, 2400)
+        self.assertEqual(len(cards), 2)
+        self.assertEqual(cards[0].title, "端侧部署实测教程")
+        self.assertEqual(cards[0].author, "极客湾")
+        self.assertEqual(cards[1].title, "关于AI“大肥鱼”你怎么看？")
+        self.assertEqual(cards[1].author, "哔哩哔哩小管家")
+
+        d_nodes = parse(bili_detail)
+        self.assertTrue(ad.is_detail_page(d_nodes, 1080, 2400))
+        dec = find_save_button(d_nodes, 1080, 2400)
+        self.assertEqual(dec.layer, "tree_rule")
+        self.assertEqual(dec.point, (742, 1279))
 
 
 if __name__ == "__main__":

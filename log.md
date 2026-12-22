@@ -223,3 +223,13 @@ python eval/eval_t1.py --analyze \
   - **小红书中文搜索**：`python -X utf8 social_agent.py --app 小红书 --search "大模型" --max-videos 2 --list-only`（34 s，日志 `logs/social_agent_20261222_173359.jsonl`）：`searched:adb_keyboard_b64:button`，成功提取搜索结果瀑布流并输出候选清单；结束后默认输入法自动恢复为 `com.tencent.wetype/.plugin.hld.WxHldService`；
   - **抖音中文搜索**：`python -X utf8 social_agent.py --app 抖音 --search "大模型" --max-videos 2 --list-only`（45 s，日志 `logs/social_agent_20261222_173505.jsonl`）：`searched:adb_keyboard_b64:enter`，成功检索并输出 2 条命中视频候选；结束后默认输入法同样恢复为 `com.tencent.wetype/.plugin.hld.WxHldService`。
 - 下一位：推送 `t6-ui-router` 至 GitHub 并更新 `README.md`，或开展正式 E0 / A03 评测。
+
+### 2026-12-22 17:52 +08:00｜Antigravity｜M4 B站双语瀑布流适配 + 抖音真机 Feed/直播过滤/收藏态实测｜已验证
+
+- 改动（分支 `t6-ui-router`）：
+  - `app_adapters.py` / `social_agent.py`：基于小米 13 B站（`tv.danmaku.bili`，英汉混合界面）真实 UI 树，升级 `BilibiliGridAdapter` 解析 `视频,` / `竖版视频,` 卡片（自动剥离播放/弹幕元数据并提取 `UP主`），搜索与详情页兼容 `expand_search` / `action_search` / `frame_coin` / `frame_fav`（`Favorite`）；
+  - `tests/test_xhs_grid_adapter.py`：新增 B站双语瀑布流、搜索入口与详情页收藏按钮单测（全套 **73/73** 通过）。
+- 实测证据（小米 13 `fuxi` / HyperOS 3.0）：
+  - **B站首页瀑布流**（`--app B站 --keywords "AI,RTX,教程,开箱,物理" --max-videos 2 --list-only`，15 s，`2.4 s`/步，日志 `logs/social_agent_20261222_175117.jsonl`）：提取 5 张双列卡并输出 2 条干净候选（含 `@UP主`）；同时实测发现 B站搜索结果页（`BiliMainSearchActivity`）因持续播放动态预览动画会阻塞 Android `uiautomator dump` 空闲等待（首页瀑布流与视频详情页均正常）。
+  - **抖音真机 Feed + 直播过滤 + 收藏态核验**（27 s，`2.6–2.8 s`/步，日志 `logs/social_agent_20261222_175211.jsonl`）：准确识别右侧 `未选中，收藏95，按钮`（`tree_rule`, `state=unsaved`）；3 连刷中第 1 条命中 `Gemini,反重力` 入清单，第 2 条含关键词 `Claude` 的直播间被 `skip_live` 精准拦截，第 3 条无关视频正常跳过。
+- 下一位：推送 `t6-ui-router` 至 GitHub 并更新 `README.md`，或测试系统任务（如 `新建便签`）与正式 E0 模型对比。

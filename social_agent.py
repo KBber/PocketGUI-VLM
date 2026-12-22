@@ -215,9 +215,13 @@ def perform_search(
 
 
 def _save_control(node: Node) -> bool:
-    """Accept action labels including MIUI counters, not captions or 收藏夹 links."""
+    """Accept action labels including MIUI/Bilibili counters, not captions or 收藏夹 links."""
+    rid = node.attr.get("resource-id", "").split("/")[-1].lower()
+    if rid == "frame_fav":
+        return True
     return any(
         re.fullmatch(r"(?:(?:已|未)选中[,，\s]*)?(?:已|未|取消)?收藏[\d.万亿wWkK+\s]*(?:[,，\s]*按钮)?", label)
+        or re.fullmatch(r"(?:un)?favorite(?:[,，\s]*[\d.万亿wWkK]+个?favorite)?", label.strip(), re.IGNORECASE)
         for label in node.labels()
     )
 

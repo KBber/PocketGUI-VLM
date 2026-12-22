@@ -144,7 +144,7 @@ class BaseAppAdapter:
         return None
 
     def find_search_entry(self, nodes: Sequence[Node], width: int, height: int) -> Optional[Node]:
-        """Locate the top-bar search entry icon/button ('搜索'), excluding camera/voice search."""
+        """Locate the top-bar search entry icon/button ('搜索' / 'Search'), excluding camera/voice search."""
         cands = candidates(nodes, width, height)
         exact: List[Node] = []
         fuzzy: List[Node] = []
@@ -153,12 +153,13 @@ class BaseAppAdapter:
                 continue
             if "EditText" in c.attr.get("class", ""):
                 continue
+            rid = c.attr.get("resource-id", "").split("/")[-1].lower()
             labels = c.labels()
-            if any(bad in lbl for lbl in labels for bad in ("拍照搜索", "语音搜索", "扫一扫", "识图")):
+            if any(bad in lbl.lower() for lbl in labels for bad in ("拍照搜索", "语音搜索", "扫一扫", "识图", "camera", "voice")):
                 continue
-            if any(lbl == "搜索" for lbl in labels):
+            if rid == "expand_search" or any(lbl.strip().lower() in ("搜索", "search", "search bar, button") for lbl in labels):
                 exact.append(c)
-            elif any("搜索" in lbl for lbl in labels):
+            elif any(("搜索" in lbl) or ("search" in lbl.lower()) for lbl in labels):
                 fuzzy.append(c)
         pool = exact or fuzzy
         return min(pool, key=lambda c: c.area) if pool else None
@@ -178,14 +179,17 @@ class BaseAppAdapter:
         return focused[0] if focused else min(hits, key=lambda n: n.bounds[1])
 
     def find_search_submit(self, nodes: Sequence[Node], width: int, height: int) -> Optional[Node]:
-        """Locate the top-right '搜索' submit button next to the search EditText."""
+        """Locate the top-right '搜索' / 'Search' submit button next to the search EditText."""
         cands = candidates(nodes, width, height)
         hits = [
             c for c in cands
             if c.bounds[1] < height * 0.22
             and c.center[0] >= width * 0.65
             and "EditText" not in c.attr.get("class", "")
-            and any(lbl == "搜索" for lbl in c.labels())
+            and (
+                c.attr.get("resource-id", "").split("/")[-1].lower() == "action_search"
+                or any(lbl.strip().lower() in ("搜索", "search") for lbl in c.labels())
+            )
         ]
         return min(hits, key=lambda c: c.area) if hits else None
 
@@ -417,10 +421,47 @@ class BilibiliGridAdapter(XiaohongshuGridAdapter):
 
     def is_detail_page(self, nodes: Sequence[Node], width: int, height: int) -> bool:
         for n in nodes:
+            rid = n.attr.get("resource-id", "").split("/")[-1].lower()
+            if rid in ("frame_coin", "frame_fav"):
+                return True
             labels = " ".join(n.attr.get(k, "") for k in ("text", "content-desc"))
-            if any(k in labels for k in ("投币", "一键三连", "发条友善的评论")):
+            if any(k in labels for k in ("投币", "一键三连", "发条友善的评论", "个Coin", "个Favorite")):
                 return True
         return super().is_detail_page(nodes, width, height)
+
+    def extract_grid_cards(self, nodes: Sequence[Node], width: int, height: int) -> List[GridCard]:
+        """Extract Bilibili 2-column video cards ('视频,...' / '竖版视频,...') with clean title & UP主."""
+        import re as _re
+        cards: List[GridCard] = []
+        seen_titles = set()
+        for n in nodes:
+            if n.attr.get("package") == "com.android.systemui":
+                continue
+            x1, y1, x2, y2 = n.bounds
+            cw, ch = x2 - x1, y2 - y1
+            if not (width * 0.30 <= cw <= width * 0.56 and ch >= height * 0.14):
+                continue
+            if y1 < height * 0.08 or y2 > height * 0.96:
+                continue
+            desc = n.attr.get("content-desc", "").strip()
+            if not desc:
+                continue
+            if desc.startswith("直播") or any(m in desc for m in _LIVE_MARKERS + _AD_MARKERS):
+                continue
+            if desc.startswith(("视频,", "竖版视频,", "视频，", "竖版视频，")):
+                body = desc.split(",", 1)[1] if "," in desc else desc.split("，", 1)[1]
+                author = ""
+                m_up = _re.search(r"[,，](?:UP主|up主)([^,，]+)", body)
+                if m_up:
+                    author = m_up.group(1).strip()
+                # Strip trailing metadata starting from views/danmaku/duration/UP主
+                title = _re.split(r"[,，](?:[\d.]+[kKwW万亿]*观看|[-0-9.]+弹幕|时长|UP主|up主)", body, maxsplit=1)[0].strip()
+                if title and title not in seen_titles:
+                    seen_titles.add(title)
+                    cards.append(GridCard(len(cards), title, author, n.center, n.bounds, n))
+        if cards:
+            return sorted(cards, key=lambda c: (c.bounds[1], c.bounds[0]))
+        return super().extract_grid_cards(nodes, width, height)
 
     def find_save_node(self, nodes: Sequence[Node], width: int, height: int) -> Optional[Node]:
         cands = candidates(nodes, width, height)
@@ -428,7 +469,10 @@ class BilibiliGridAdapter(XiaohongshuGridAdapter):
         hits = [
             c for c in cands
             if height * 0.25 <= c.bounds[1] <= height * 0.85
-            and any("收藏" in lbl for lbl in c.labels())
+            and (
+                c.attr.get("resource-id", "").split("/")[-1].lower() == "frame_fav"
+                or any(("收藏" in lbl) or ("favorite" in lbl.lower()) for lbl in c.labels())
+            )
         ]
         if hits:
             return min(hits, key=lambda c: c.area)
