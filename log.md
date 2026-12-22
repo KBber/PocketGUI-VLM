@@ -134,3 +134,15 @@ python eval/eval_t1.py --analyze \
   - McNemar 配对检验：均命中 277、仅 SFT 命中 9、仅 GRPO_old 命中 8、均未命中 106，`p = 1.0`、`chi2 = 0.0`（无显著差异）。历史 71.50% / 71.25% 经修复评分复核确认真实。
 - 产物：Drive `/content/drive/MyDrive/pocketgui_vlm/eval/b01_20261222_070912/{sft.jsonl,grpo.jsonl,report.md,meta.json}`；本地副本 `eval_logs/b01_20261222_070912/{report.md,meta.json}`。
 - 下一位：Antigravity 交付 `scripts/run_b02.py`，项目负责人复用当前 L4 会话运行 B02（新奖励小规模 GRPO + 300 条零泄漏验证集 `val_b02_unseen_sft.jsonl` 对照）。
+
+### 2026-12-22 17:01 +08:00｜Antigravity + 项目负责人｜B02｜已验证（主线 B 阶段收口，待 B03 交接）
+
+- 命令：`USE_HF=1 HF_HUB_ENABLE_HF_TRANSFER=1 python3 /content/drive/MyDrive/pocketgui_vlm/scripts/run_b02.py`（从 `/content/sft_merged` 出发，固定 `beta=0.01`、`--freeze_vit true`、`MAX_PIXELS=301056`、`max_steps=150`、使用修复版 `plugins/grpo_rewards.py` 在零泄漏 `train_b02_grpo.jsonl` 1,028 条上训练，随后在零泄漏 `val_b02_unseen_sft.jsonl` 300 条上对照 `SFT_160`、`B02_GRPO_160`、`B02_GRPO_64`）。
+- 环境：Colab `NVIDIA L4 (22.0 GB)`、`bfloat16`、`torch 2.14.1+cu130`、`transformers 5.24.1`、`ms-swift 4.6.2`；样本：300 条零泄漏验证集 `val_b02_unseen_sft.jsonl`（291 张 SFT/Eval 均未见截图，`max_visual_tokens=364 <= 384`）。
+- 结果：
+  - `SFT_160`：JSON 100.00%、缺 `point` 0、动作 100.00%、命中 **72.00%（216/300）**、平均 2237.6 ms、P50 2228.2 ms、P90 2400.3 ms、平均生成 49.1 tok；
+  - `B02_GRPO_160`：JSON 100.00%、缺 `point` 0、动作 100.00%、命中 **72.67%（218/300，+0.67%）**、平均 2261.4 ms、P50 2246.7 ms、P90 2415.0 ms、平均生成 49.1 tok；
+  - `B02_GRPO_64`：JSON 100.00%、缺 `point` 0、动作 100.00%、命中 **72.67%（218/300）**、平均 2319.8 ms、P50 2305.1 ms、P90 2500.1 ms、平均生成 49.1 tok（自然输出均长 49.1 < 64，单改 `max_new_tokens` 不缩短 `<think>`）；
+  - McNemar 配对检验（`SFT_160` vs `B02_GRPO_160`）：均命中 213、仅 SFT 3、仅 B02_GRPO 5、均未命中 79，`p = 0.726562`、`chi2 = 0.125`（正向微涨但未达统计显著）。
+- 产物：Drive `/content/drive/MyDrive/pocketgui_vlm/outputs/grpo_b02_20261222_074636/` 与 `/content/drive/MyDrive/pocketgui_vlm/eval/b02_20261222_074636/{sft_160.jsonl,b02_grpo_160.jsonl,b02_grpo_64.jsonl,report.md,meta.json}`。
+- 结论与交接（B03）：固定冻结 ViT 与 `beta=0.01` 下，新奖励 GRPO 相比 SFT 增益有限且未显著；暂停在 Colab 盲目追加 GRPO 算力。下一步转向 **主线 A（M1 `Element` 语义层 + 真机 E0 对照轻量文本模型 + 端侧 GBNF 直出 `<answer>` 提速）**。下一位：Codex / Antigravity（按项目负责人选择推进 M1 或 E0 对照）。
