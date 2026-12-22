@@ -90,16 +90,30 @@ def _is_chrome_noise(text: str) -> bool:
     return False
 
 
-def is_already_saved(node: Optional[Node]) -> bool:
-    """Detect active/saved state across Douyin ('已选中'), Xiaohongshu ('已收藏'), and standard selected/checked."""
+def save_state(node: Optional[Node]) -> str:
+    """
+    Tri-state favorite status:
+      - "saved": explicit evidence of active/saved state
+      - "unsaved": explicit evidence of inactive/unsaved state (e.g. '未收藏'/'未选中' or checkable & unchecked)
+      - "unknown": ambiguous label (e.g. plain '收藏 128' without checked/selected semantics) — must not toggle
+    """
     if node is None:
-        return False
+        return "unknown"
     if node.flag("selected") or node.flag("checked"):
-        return True
+        return "saved"
     joined = " ".join(node.labels())
     if any(k in joined for k in ("已收藏", "已选中", "取消收藏")):
-        return True
-    return False
+        return "saved"
+    if any(k in joined for k in ("未收藏", "未选中")):
+        return "unsaved"
+    if node.flag("checkable") and not node.flag("checked"):
+        return "unsaved"
+    return "unknown"
+
+
+def is_already_saved(node: Optional[Node]) -> bool:
+    """Detect active/saved state across Douyin ('已选中'), Xiaohongshu ('已收藏'), and standard selected/checked."""
+    return save_state(node) == "saved"
 
 
 class BaseAppAdapter:

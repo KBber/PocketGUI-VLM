@@ -34,7 +34,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from agent_step import guard  # noqa: E402
-from app_adapters import ContentItem, get_adapter, is_already_saved  # noqa: E402
+from app_adapters import ContentItem, get_adapter, is_already_saved, save_state  # noqa: E402
 from llm_client import DEFAULT_BASE_URL, chat, health, infer_gui  # noqa: E402
 from router import Decision, decide  # noqa: E402
 from scoring import parse_answer  # noqa: E402
@@ -110,6 +110,8 @@ def find_save_button(
     ]
     if len(save_hits) == 1:
         return Decision("tree_rule", save_hits[0].center, save_hits[0], candidate_count=1)
+    if not save_hits:
+        return Decision("fail", candidate_count=0)
     return decide(
         instruction="点击收藏按钮",
         target=None,
@@ -127,8 +129,11 @@ def save_current_item(
     """Recheck content and button before a toggle, then verify without retrying the tap."""
     if decision.point is None:
         return "save_button_not_found"
-    if is_already_saved(decision.node):
+    st = save_state(decision.node)
+    if st == "saved":
         return "already_saved"
+    if st == "unknown":
+        return "save_state_unknown"
     if not decision.node or not (item.title or item.caption):
         return "unverified_target"
     if dry_run:
@@ -152,8 +157,11 @@ def save_current_item(
     button = observe_button()
     if not button:
         return "stale_target"
-    if is_already_saved(button):
+    btn_st = save_state(button)
+    if btn_st == "saved":
         return "already_saved"
+    if btn_st != "unsaved":
+        return "save_state_unknown"
     verdict = guard({"action": "click"}, button, pkg, allowed_pkgs={pkg})
     if verdict != "allow":
         return f"guard_{verdict}"

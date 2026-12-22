@@ -115,7 +115,7 @@ def run_task(
             continue
         transient_errors = 0
         pkg = foreground_package(nodes)
-        if pkg not in task.packages:
+        if pkg not in task.packages or _has_foreign_overlay(nodes, task.packages):
             return finish("unexpected_package")
         local = [n for n in nodes if n.attr.get("package") == pkg]
         state = task.observe(local)
@@ -185,7 +185,7 @@ def run_task(
 
         # A model call or animation can invalidate the selection before dispatch.
         fresh = observe()
-        if fresh and foreground_package(fresh) != pkg:
+        if fresh and (foreground_package(fresh) != pkg or _has_foreign_overlay(fresh, task.packages)):
             return finish("unexpected_package")
         if not fresh or signature(fresh) != signature(nodes):
             result.trace.append({"event": "stale_target"})
@@ -209,6 +209,20 @@ def run_task(
     return finish("observation_budget")
 
 
+def _has_foreign_overlay(nodes: Sequence[Node], allowed: frozenset[str]) -> bool:
+    ignore = allowed | {"", "com.android.systemui"}
+    return any(n.attr.get("package", "") not in ignore for n in nodes)
+
+
+def _has_actionable_ancestor(node: Node) -> bool:
+    cur = node.parent
+    while cur is not None:
+        if cur.actionable:
+            return True
+        cur = cur.parent
+    return False
+
+
 HOME = "com.miui.home"
 SETTINGS = "com.android.settings"
 ABOUT = ("我的设备", "关于手机", "About phone", "My device")
@@ -222,7 +236,7 @@ def _settings_state(nodes: Sequence[Node]) -> Observation:
     facts = {"settings"}
     titles = {
         norm(n.attr.get(key, ""))
-        for n in nodes if not n.actionable and not (n.parent and n.parent.actionable)
+        for n in nodes if not n.actionable and not _has_actionable_ancestor(n)
         for key in ("text", "content-desc")
     }
     if not any(norm(label) in titles for label in ABOUT + DETAILS):

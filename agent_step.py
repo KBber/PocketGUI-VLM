@@ -29,6 +29,34 @@ RISK_WORDS: Tuple[str, ...] = (
     "发送", "发布", "评论", "私信", "转发", "分享",
 )
 
+ENGLISH_RISK_WORDS: Tuple[str, ...] = (
+    "delete", "remove", "uninstall", "erase", "wipe", "factory reset",
+    "reset all", "clear data", "clear all", "pay", "payment", "purchase",
+    "transfer", "send", "post", "comment", "format",
+)
+
+GENERIC_CONFIRM_LABELS: Tuple[str, ...] = (
+    "确定", "确认", "好", "好的", "继续", "允许", "同意",
+    "ok", "confirm", "yes", "continue", "allow", "proceed",
+)
+
+
+def _has_risk_word(text: str) -> bool:
+    if not text:
+        return False
+    if any(w in text for w in RISK_WORDS):
+        return True
+    low = text.lower()
+    return any(w in low for w in ENGLISH_RISK_WORDS)
+
+
+def _is_generic_confirm(labels: Sequence[str]) -> bool:
+    for lbl in labels:
+        s = lbl.strip().lower()
+        if s in GENERIC_CONFIRM_LABELS:
+            return True
+    return False
+
 
 def wait_stable(
     get_nodes: Callable[[], Optional[Sequence[Node]]],
@@ -109,8 +137,18 @@ def guard(
 
     labels: List[str] = node.labels() if node is not None else []
     combined_text = (step.get("text", "") or "") + " " + " ".join(labels)
-    if any(w in combined_text for w in RISK_WORDS):
+    if _has_risk_word(combined_text):
         return "confirm"
+
+    # R08: Generic confirmation buttons (e.g. "确定" / "OK") inside a screen/dialog with destructive text
+    if action == "click" and node is not None and _is_generic_confirm(labels):
+        tree_nodes = getattr(node, "_tree", ())
+        for other in tree_nodes:
+            if other is node:
+                continue
+            for k in ("text", "content-desc"):
+                if _has_risk_word(other.attr.get(k, "")):
+                    return "confirm"
 
     if action == "click" and not labels and not step.get("reversible", False):
         return "confirm"

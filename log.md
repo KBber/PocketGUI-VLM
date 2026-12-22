@@ -102,3 +102,10 @@ python eval/eval_t1.py --analyze \
 ### 2026-12-22 11:35 +08:00｜Codex｜A02 / E0 真机接入｜受阻
 
 - ADB 服务在 5037 监听，`adb devices -l` 列表为空，等待 30 秒后 `adb get-state` 仍返回 no devices/emulators found。Windows 当前 USB 列表未识别小米手机，8080 未监听。9 条 E0 样例本地校验通过，真机推理和控件树采集待设备识别后继续。
+
+### 2026-12-22 14:33 +08:00｜Antigravity｜M0（P0 修复）+ E0 真机冒烟 + B01 接手｜部分已验证，B01 待重登 Drive
+
+- M0 修复（分支 `t6-ui-router`）：在 `ui_tree.py` 为节点挂接同帧树引用；`agent_step.py` 补充英文危险词（R07）及危险弹窗通用确认按钮上下文拦截（R08）；`task_agent.py` 将标题判定扩展至全祖先可点检查（R01）并增加外来包浮层阻断（R12）；`app_adapters.py` 与 `social_agent.py` 改为三态收藏判定 `saved/unsaved/unknown`（R10）并在无收藏控件时跳过 VLM（R09）；`router.py` 捕获视觉回调异常降级为 `fail`（R11）；`demo_auto_tap.py` dump 前先删旧 `live_ui.xml`（P-XML）。新增 `tests/test_m0_regressions.py`。
+- M0 证据：`python -X utf8 -m unittest discover -s tests` 55 项全部通过（原 48 项 + 7 项 M0 回归）；`python -X utf8 eval/compare_a02.py --out eval_logs/a02_m0_verify` 显示 A02 正常导航由 4/5 升至 5/5、应停即停由 4/5 升至 5/5、错误完成 0/9，Sonnet 原版回归由 11 失败 1 异常降至 5 失败 0 异常（剩余 R02–R06 为 M1–M3 项）。产物：`eval_logs/a02_m0_verify/report.md`。
+- E0 真机冒烟（小米 13 `fuxi` + `bin_cpu/llama-server` `-np 1 -t 4 -c 2048` + `pocketgui-3b-q4_k_m.gguf` + `mmproj-f16.gguf`，`127.0.0.1:8080`）：运行 `python -X utf8 eval/e0_text.py --run --model-tag pocketgui-q4 --out eval_logs/e0_smoke_q4`，9 条合成冒烟全部 0 格式错误，P50 时延 3.07–3.33 s；正例命中率均 1.0，但 4 条负例拒答率均为 0.0（`false_accept_rate=1.0`），暴露微调后 3B 权重在纯文本任务上存在强正向偏置。冒烟样例不进入正式统计，产物：`eval_logs/e0_smoke_q4/`。
+- B01 状态：已接手，但本机 `gdrive` OAuth 授权过期，待项目负责人点击登录卡片后立即拉取 Drive 训练集/评测集核查截图防泄漏并同步 B00 版 `eval/eval_t1.py`。下一位：项目负责人（重登 Drive 授权）→ Antigravity（完成 B01 准备） / Codex（M1 或正式 E0 数据集对照）。

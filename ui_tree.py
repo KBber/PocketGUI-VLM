@@ -56,6 +56,7 @@ class Node:
     bounds: Tuple[int, int, int, int]
     parent: "Optional[Node]" = None
     children: List["Node"] = field(default_factory=list)
+    _tree: "Sequence[Node]" = field(default=(), repr=False, compare=False)
 
     def flag(self, name: str) -> bool:
         return self.attr.get(name) == "true"
@@ -117,6 +118,8 @@ def parse(xml: str) -> List[Node]:
             walk(child, node)
 
     walk(root, None)
+    for node in nodes:
+        node._tree = nodes
     return nodes
 
 

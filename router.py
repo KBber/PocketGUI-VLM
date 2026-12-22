@@ -104,7 +104,10 @@ def decide(
 
     # L3: Vision grounding + BBox center snapping
     if "vision" not in skip_layers and vision_ground is not None:
-        point = vision_ground(instruction)
+        try:
+            point = vision_ground(instruction)
+        except Exception:
+            point = None
         if point is not None:
             raw_px = to_pixel(point, width, height)
             final_px, node = snap(raw_px[0], raw_px[1], cands, width, height, max_ratio=max_snap_ratio)

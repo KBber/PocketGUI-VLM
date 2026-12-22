@@ -131,6 +131,7 @@ def infer_on_phone(adb: str, instruction: str, threads: int = 4, max_tokens: int
     # 1. 在手机本地同步截屏 + 导出当前界面控件树
     print("\n[1/3] 正在截取手机屏幕并采集无障碍控件树...")
     run_adb(adb, "shell", "screencap", "-p", f"{REMOTE_DIR}/live_screen.png")
+    run_adb(adb, "shell", "rm", "-f", f"{REMOTE_DIR}/live_ui.xml", check=False)
     run_adb(adb, "shell", "uiautomator", "dump", f"{REMOTE_DIR}/live_ui.xml", check=False)
     ui_xml = run_adb(adb, "shell", "cat", f"{REMOTE_DIR}/live_ui.xml", check=False)
 
