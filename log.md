@@ -249,3 +249,20 @@ python eval/eval_t1.py --analyze \
     - PASS 1（日志 `logs/social_agent_20261222_180159.jsonl`）：`act=saved`、`layer=tree_rule`（`8661 ms`，由 `未选中，收藏25，按钮` 点击后复核为已收藏，`已验证收藏 1 条`）；
     - PASS 2（日志 `logs/social_agent_20261222_180208.jsonl`）：`act=already_saved`、`layer=tree_rule`（`2685 ms`，识别已收藏状态拒绝重复点击，零误取消）。
 - 下一位：推送 `t6-ui-router` 至 GitHub 并更新 `README.md`，或继续测试抖音长序列（如 10–20 条）刷流与端侧语义筛选（`--use-llm`）。
+
+### 2026-12-22 18:23 +08:00｜Antigravity｜抖音主力阵地 100 项渐进式无人值守实测与 5 项真 Bug 修复｜已验证
+
+- 范围与报告：新建 `DOUYIN_TEST_CHECKLIST_100.md`，在小米 13（`<device-serial>`, HyperOS 3.0 / Android 16）分 6 层连续执行 **100/100 项**无人值守实测；完整报告与原始 JSONL：`eval_logs/douyin_100/report.md`、`eval_logs/douyin_100/results.jsonl`。
+- 总览：**`PASS=96, SKIP=1, DEFERRED=3, FAIL=0`（100/100）**；回归单测 **73/73** 全绿；结束后设备电量 `49%`、温度 `39.5°C`，默认输入法干净恢复为 `com.tencent.wetype/.plugin.hld.WxHldService`。
+- 本轮发现并立即修复的 5 项真实 Bug（分支 `t6-ui-router`）：
+  1. `ui_tree.py`：`parse()` 遇到截断 XML（`<hierarchy><node`）会抛出 `ParseError`；已捕获 `(ValueError, ET.ParseError)` 安全返回 `[]`（D021）；
+  2. `agent_step.py`：`guard()` 原先仅检查 `foreground_pkg`，未拦截树内跨包节点；已新增 `node_pkg` 白名单校验（D031）；
+  3. `app_adapters.py`：实测 D046 发现抖音互动广告卡片文案为 `"立即打开"`；已补入 `_AD_MARKERS`；
+  4. `social_agent.py`：`perform_search()` 原先允许宽度达 `0.96*W` 导致 AI 摘要宽卡中缝误点（D080/D082/D083），已收紧为优先双列视频卡（`0.30*W ~ 0.56*W`）；同时在 `input_search_text()` 中优先走 `ADBKeyBoard`（`ADB_CLEAR_TEXT` + `ADB_INPUT_B64`）统一处理中英文与空格清空（修复 D074–D078）；
+  5. `social_agent.py`：`find_save_button()` 实测 D087 曾误命中底部栏 `(853, 2289)`，已对抖音/快手增加 `y1 < 0.90*H && x_center >= 0.72*W` 硬几何边界。
+- 关键真机指标：首页 Feed 10 连刷作者提取率 **`10/10`**、非直播收藏按钮 `tree_rule` 定位率 **`7/7`**、`P50=5.28 s` / `P90=8.04 s`；播放中 `dump_xml` `8.66 s` vs 暂停后 `3.82 s`（提速 **2.27×**）；搜索「端侧大模型」→ 全屏流 8 连刷 **`8/8`（77.4 s，命中 7/8）**；10 条推荐流实机拦截广告 `1` 条、直播 `1` 条（`P50=3.51 s`）。
+- 待统一归因（`SKIP=1`, `DEFERRED=3`）：
+  - `D069` [SKIP] 滑屏后当前卡片无评论按钮，未触发评论区恢复分支；
+  - `D090`/`D091` [DEFERRED] `D089` 第 8 步停留的卡片无右侧收藏按钮，安全拒点（此前已在 `1633c00` 对 `@<sample-author>` 完成真实 `saved` + `already_saved` 双测）；
+  - `D095` [DEFERRED] 推荐流 10 连刷跑完 `6/10` 后遇持续不可 dump 的高动态卡片安全退出（`rc=0`）。
+- 下一位：优化 `dump_xml_safe()` 首次探测超时缩短动画卡顿等待，并推送 `t6-ui-router` 至 GitHub / 更新 `README.md`。

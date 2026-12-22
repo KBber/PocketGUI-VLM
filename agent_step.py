@@ -134,6 +134,9 @@ def guard(
     action = step.get("action", "")
     if foreground_pkg not in pkg_allow or action not in ALLOWED_ACTIONS:
         return "block"
+    node_pkg = node.attr.get("package", "") if node is not None else ""
+    if node_pkg and node_pkg not in pkg_allow:
+        return "block"
 
     labels: List[str] = node.labels() if node is not None else []
     combined_text = (step.get("text", "") or "") + " " + " ".join(labels)

@@ -126,17 +126,12 @@ def has_adb_keyboard() -> bool:
 
 
 def input_search_text(query: str, dry_run: bool = False) -> Tuple[bool, str]:
-    """Input ASCII text natively or Chinese text via ADBKeyBoard (with automatic IME restore)."""
+    """Input query via ADBKeyBoard when installed (reliable clear + Unicode/spaces + auto IME restore), else ASCII input."""
     q = query.strip()
     if not q:
         return False, "empty_query"
     if dry_run:
         return True, "dry_run_input"
-    if q.isascii():
-        # Escape spaces for `adb shell input text`
-        safe = q.replace(" ", "%s")
-        adb("shell", "input", "text", safe, timeout=8)
-        return True, "ascii_input"
     adb_ime = find_adb_keyboard_ime()
     if adb_ime:
         orig_ime = ""
@@ -163,6 +158,10 @@ def input_search_text(query: str, dry_run: bool = False) -> Tuple[bool, str]:
                 except Exception:
                     pass
         return True, "adb_keyboard_b64"
+    if q.isascii():
+        safe = q.replace(" ", "%s")
+        adb("shell", "input", "text", safe, timeout=8)
+        return True, "ascii_input"
     return False, "chinese_input_requires_adbkeyboard"
 
 
@@ -244,19 +243,19 @@ def perform_search(
                 if find_save_button(res_nodes, width, height).point is not None:
                     need_enter = False
                 else:
-                    # Pick the first clickable non-live/non-ad video card in the search results
-                    card_hits = [
+                    # Prefer 2-column video cards (avoid wide AI-summary/topic banners whose center x=0.5*W)
+                    grid_cards = [
                         c for c in candidates(res_nodes, width, height)
                         if c.attr.get("package") == pkg
                         and c.bounds[1] >= int(height * 0.16)
                         and c.bounds[3] <= int(height * 0.92)
-                        and int(width * 0.30) <= (c.bounds[2] - c.bounds[0]) <= int(width * 0.96)
+                        and int(width * 0.30) <= (c.bounds[2] - c.bounds[0]) <= int(width * 0.56)
                         and (c.bounds[3] - c.bounds[1]) >= int(height * 0.14)
                         and c.labels()
-                        and not any(m in " ".join(c.labels()) for m in ("直播", "广告", "立即下载"))
+                        and not any(m in " ".join(c.labels()) for m in ("直播", "广告", "立即下载", "立即打开"))
                     ]
-                    if card_hits:
-                        best_card = min(card_hits, key=lambda c: (c.bounds[1], c.bounds[0]))
+                    if grid_cards:
+                        best_card = min(grid_cards, key=lambda c: (c.bounds[1], c.bounds[0]))
                         tap_xy = best_card.center
         if need_enter:
             print(f"[Search] 抖音搜索结果页自动点进全屏视频流 -> {tap_xy}")
@@ -288,9 +287,12 @@ def find_save_button(
 ) -> Decision:
     """Locate the favorite/collect ('收藏') button via L1 -> L2 -> L3."""
     pkg = foreground_package(nodes)
+    is_feed_app = pkg in ("com.ss.android.ugc.aweme", "com.smile.gifmaker")
     save_hits = [
         c for c in candidates(nodes, width, height)
-        if c.attr.get("package", "") == pkg and _save_control(c)
+        if c.attr.get("package", "") == pkg
+        and _save_control(c)
+        and (not is_feed_app or (c.bounds[1] < int(height * 0.90) and c.center[0] >= int(width * 0.72)))
     ]
     if len(save_hits) == 1:
         return Decision("tree_rule", save_hits[0].center, save_hits[0], candidate_count=1)

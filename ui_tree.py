@@ -99,9 +99,12 @@ def parse(xml: str) -> List[Node]:
     """Parse uiautomator XML string into a flat list of linked Node objects."""
     if not xml or "<hierarchy" not in xml:
         return []
-    start = xml.index("<hierarchy")
-    end = xml.rindex(">") + 1
-    root = ET.fromstring(xml[start:end])
+    try:
+        start = xml.index("<hierarchy")
+        end = xml.rindex(">") + 1
+        root = ET.fromstring(xml[start:end])
+    except (ValueError, ET.ParseError):
+        return []
     nodes: List[Node] = []
 
     def walk(el: ET.Element, parent: Optional[Node]) -> None:
