@@ -343,3 +343,19 @@ python eval/eval_t1.py --analyze \
   - `只输出JSON: {"ok": true}` → `'{"ok": true}'`（`1400 ms`，prompt `677.1 ms`，decode `688.4 ms`）。
   - **结论**：Adreno 740 OpenCL 纯文本推理**零乱码、完全健康**；此前异常仅出现在 `mmproj` 视觉提示或 `Q4_K_M` 图像路径。服务已清理退出。
 - 下一位：C04 已本地脱敏完毕待项目负责人终端 `git push -u origin t6-ui-router`；C07 需扩充独立标注负例 ≥150 条后再测 `--use-llm`；C02 可由手机端人工开启「应用信息 → 省电策略 → 无限制」后复测。
+
+### 2026-12-22 22:58 +08:00｜Grok｜D01 独立手机 Skydive 选型建议｜计划
+
+- 范围：按「独立可发布的手机版实时语音 + 屏幕操控 Agent」核对 5 个公开仓库，并对照当前 PocketGUI（电脑端 Python + ADB + 只读无障碍桥）。本次只做仓库与文档核对，未克隆、未构建、未改产品代码。
+- 核对来源：GitHub API、各仓 README / 构建文档 / 关键源码。核对日 2026-12-22。星标会变动，下列为当时 API 值。
+- 结论（建议，待项目负责人确认后执行）：
+  1. **产品底座**：`LarryWg/freedive`（254 star，MIT，Kotlin，Android 12+ Control）。不依赖 ChatGPT Skydive；可接 OpenAI / Anthropic / Gemini / DeepSeek / OpenRouter / Gemini Nano / Ollama 等；有中文 README；`./gradlew installControlDebug` 可构建。当前 Control 为 `0.7.0 Beta 1`，稳定版仍为 `v0.6.2`。已知限制：弹窗和键盘会打断流程，可能过早报成功；0.7.0 发布说明写明未验证付费 Live 会话和真机。后台副屏需 Android 16+。`docs/ANDROID.md` 提示 Google Play 对通用助手用 Accessibility 做自主规划有限制，独立发布先按侧载考虑。
+  2. **实时语音参考**：`BOT-HARI-01/opendive` 的 `mobile/`（主仓 128 star，MIT）。Kotlin Multiplatform，Android 14+，直连 Gemini Live / OpenAI Realtime。真机记录为 moto g45 5G、Android 15、Gemini Live。根 README 写明 OpenAI Realtime 与计划中的 iOS 目标尚未在设备上验证；`mobile/README.md` 写 OpenAI 路径为 text output。只对照实时会话实现，不把该仓当产品底座，也不并桌面端。
+  3. **不并入产品代码**：`chongyangzhang92-hub/codex-go`（151 star，Apache-2.0）最新公开包已到 Build 1086，README 写明 GitHub Android 源码只到 Build 1043；`fundotinc/joyride`（823 star，MIT）与 `qybaihe/skyphone`（720 star，MIT）均绑定付费 ChatGPT Skydive。joyride 走未公开的 `chatgpt.com/realtime/sd` 信令；skyphone v0.3.0 的 Android 端内新用户登录尚未开放。这三仓最多做交互或协议调研。
+- 建议落地方式：
+  - 产品线：fork freedive **control** 变体，先保留 `ControlService` / `ControlTree` / `ControlRunner` / `PipObservation` / `PlannerClient` / `ModelTransport` / Stop 浮层，以及现有系统语音退路。
+  - 语音线：按序对照 opendive `LiveAudioGate.kt`、`LiveCapture.kt`、`LiveBackend.kt`、`LiveSession.kt`、`ScreenDiff.kt`、`mobile/docs/benchmark.md`。第一期主通路做 Gemini Live 连续听说 + 变化帧推送 + tool call 交回 freedive 执行器；OpenAI Realtime 音频放到第二期。
+  - 评测线：当前仓库继续做独立判据和真机回归，不把 Kotlin 产品源码直接塞进现有 Python 工程。手机点击走产品侧无障碍执行器；电脑端 PocketGUI 继续只读核对。
+  - 两边均为 MIT，移植时保留原版权与许可证。opendive 包名 `inc.fun.opendive`、类名多带 `Skydive*`，对照行为即可，不整文件拷贝。
+- 第一周建议验收（尚未执行）：备用机安装 Control debug 包，打开 Clock 到秒表，Stop 能取消后续步骤；再用现有 C06 独立判据核对系统版本与深色模式，记录成功、误报完成、Stop 是否生效、P50/P90。
+- 下一位：项目负责人确认是否按 D01 开产品线。确认前不改当前 `t6-ui-router` 主线代码。C02 / C04 / C07 仍按上一条交接继续。
