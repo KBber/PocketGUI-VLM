@@ -21,6 +21,17 @@ logs/
 data/
 images/
 
+# Review bundles: contain raw device reports with account names
+PocketGUI_VLM_Review_*.zip
+sonnetmade/
+
+# Android bridge: keep its manifest and resources, drop build output and signing keys
+!android/**/AndroidManifest.xml
+!android/**/res/**/*.xml
+android/**/build/
+*.apk
+*.keystore
+
 # Python caches
 __pycache__/
 *.py[cod]

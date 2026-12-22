@@ -1,6 +1,7 @@
 """Android UI accessibility tree (uiautomator) parser, matcher, snapper, and page summary extractor."""
 
 import hashlib
+import os
 import re
 import shutil
 import subprocess
@@ -35,7 +36,27 @@ def adb(*args: str, timeout: int = 30) -> bytes:
     ).stdout
 
 
+def ui_backend() -> str:
+    """Which source `dump_xml` reads from: POCKETGUI_UI_BACKEND = "uiautomator" (default) or "a11y"."""
+    choice = os.environ.get("POCKETGUI_UI_BACKEND", "uiautomator").strip().lower()
+    if choice not in ("uiautomator", "a11y"):
+        raise RuntimeError(f"POCKETGUI_UI_BACKEND must be 'uiautomator' or 'a11y', got {choice!r}")
+    return choice
+
+
 def dump_xml(retries: int = 3, remote: str = "/sdcard/pocketgui_ui.xml") -> Optional[str]:
+    """Live UI tree as uiautomator-format XML from the configured backend; None on failure.
+
+    There is deliberately no fallback between backends: `uiautomator dump` disconnects every running
+    accessibility service while it runs, so falling back to it would take the a11y bridge offline.
+    """
+    if ui_backend() == "a11y":
+        import a11y_bridge  # imported here because a11y_bridge imports this module
+        return a11y_bridge.dump_xml(retries=retries)
+    return dump_uiautomator(retries, remote)
+
+
+def dump_uiautomator(retries: int = 3, remote: str = "/sdcard/pocketgui_ui.xml") -> Optional[str]:
     """Dump live uiautomator XML cleanly (removes stale remote file first; returns None on failure)."""
     for _ in range(retries):
         try:

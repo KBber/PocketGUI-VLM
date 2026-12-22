@@ -94,17 +94,23 @@ def dump_xml_safe(
     height: int,
     dry_run: bool = False,
 ) -> Optional[str]:
-    """Dump UI XML; on Douyin/Kuaishou if playing animations block uiautomator idle, tap center once to pause and retry."""
-    xml = dump_xml(retries=1)
-    if xml:
-        return xml
-    if not dry_run and pkg in ("com.ss.android.ugc.aweme", "com.smile.gifmaker"):
-        tap_point(int(width * 0.5), int(height * 0.5), dry_run=False)
-        time.sleep(0.5)
-        xml = dump_xml(retries=2)
-        if xml:
-            return xml
-    return dump_xml(retries=1)
+    """Read UI XML without any blind taps or side effects."""
+    del pkg, width, height, dry_run
+    return dump_xml(retries=2)
+
+
+def dumpsys_foreground_package() -> Optional[str]:
+    """Lightweight foreground package check via `dumpsys window` (no uiautomator, no taps)."""
+    try:
+        out = adb("shell", "dumpsys", "window", timeout=8).decode("utf-8", "replace")
+    except Exception:
+        return None
+    for line in out.splitlines():
+        if "mCurrentFocus" in line or "mFocusedApp" in line:
+            m = re.search(r"\b([a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)+)/", line)
+            if m:
+                return m.group(1)
+    return None
 
 
 def find_adb_keyboard_ime() -> Optional[str]:
@@ -230,38 +236,38 @@ def perform_search(
     adb("shell", "input", "keyevent", "66", timeout=8)
     time.sleep(2.2)
 
-    # Douyin/Kuaishou search results page is often a 2-column grid (with a center gap at x=0.5*W)
-    # and may auto-play previews (blocking uiautomator idle), lacking the right-side save button
-    # until entering a full-screen video player.
+    # Douyin/Kuaishou search results page is often a 2-column grid lacking the right-side save button
+    # until entering a full-screen video player. Never blind-tap fixed coordinates when unreadable.
     if pkg in ("com.ss.android.ugc.aweme", "com.smile.gifmaker"):
-        res_xml = dump_xml(retries=1)
-        need_enter = True
-        tap_xy: Tuple[int, int] = (int(width * 0.27), int(height * 0.42))
-        if res_xml:
-            res_nodes = parse(res_xml)
-            if foreground_package(res_nodes) == pkg:
-                if find_save_button(res_nodes, width, height).point is not None:
-                    need_enter = False
-                else:
-                    # Prefer 2-column video cards (avoid wide AI-summary/topic banners whose center x=0.5*W)
-                    grid_cards = [
-                        c for c in candidates(res_nodes, width, height)
-                        if c.attr.get("package") == pkg
-                        and c.bounds[1] >= int(height * 0.16)
-                        and c.bounds[3] <= int(height * 0.92)
-                        and int(width * 0.30) <= (c.bounds[2] - c.bounds[0]) <= int(width * 0.56)
-                        and (c.bounds[3] - c.bounds[1]) >= int(height * 0.14)
-                        and c.labels()
-                        and not any(m in " ".join(c.labels()) for m in ("直播", "广告", "立即下载", "立即打开"))
-                    ]
-                    if grid_cards:
-                        best_card = min(grid_cards, key=lambda c: (c.bounds[1], c.bounds[0]))
-                        tap_xy = best_card.center
-        if need_enter:
-            print(f"[Search] 抖音搜索结果页自动点进全屏视频流 -> {tap_xy}")
-            tap_point(tap_xy[0], tap_xy[1], dry_run=False)
-            time.sleep(1.5)
-            return True, f"searched:{mode}:enter_video"
+        res_xml = dump_xml(retries=2)
+        if not res_xml:
+            return False, "search_results_unreadable"
+        res_nodes = parse(res_xml)
+        if foreground_package(res_nodes) != pkg:
+            return False, f"left_app_after_search:{foreground_package(res_nodes)}"
+        if find_save_button(res_nodes, width, height).point is not None:
+            return True, f"searched:{mode}:enter"
+        # Prefer 2-column video cards (avoid wide AI-summary/topic banners whose center x=0.5*W)
+        grid_cards = [
+            c for c in candidates(res_nodes, width, height)
+            if c.attr.get("package") == pkg
+            and c.bounds[1] >= int(height * 0.16)
+            and c.bounds[3] <= int(height * 0.92)
+            and int(width * 0.30) <= (c.bounds[2] - c.bounds[0]) <= int(width * 0.56)
+            and (c.bounds[3] - c.bounds[1]) >= int(height * 0.14)
+            and c.labels()
+            and not any(m in " ".join(c.labels()) for m in ("直播", "广告", "立即下载", "立即打开"))
+        ]
+        if not grid_cards:
+            return False, "search_card_not_found"
+        best_card = min(grid_cards, key=lambda c: (c.bounds[1], c.bounds[0]))
+        verdict = guard({"action": "click", "reversible": True}, best_card, pkg, allowed_pkgs={pkg})
+        if verdict != "allow":
+            return False, f"guard_{verdict}"
+        print(f"[Search] 抖音搜索结果页点进首张双列视频卡 -> {best_card.center}")
+        tap_point(*best_card.center, dry_run=False)
+        time.sleep(1.5)
+        return True, f"searched:{mode}:enter_video"
 
     return True, f"searched:{mode}:enter"
 
@@ -334,7 +340,7 @@ def save_current_item(
     adapter = get_adapter(pkg)
 
     def observe_button() -> Optional[Node]:
-        nodes = parse(dump_xml_safe(pkg, width, height, dry_run=dry_run) or "")
+        nodes = parse(dump_xml(retries=2) or "")
         if foreground_package(nodes) != pkg or not adapter.is_detail_page(nodes, width, height):
             return None
         current = adapter.parse_feed_item(nodes, width, height)
@@ -516,6 +522,7 @@ def main() -> None:
 
     saved_count = 0
     inspected = 0
+    unreadable_streak = 0
     seen_cards: set = set()
     curated: list = []
     with log_path.open("w", encoding="utf-8") as wf:
@@ -523,8 +530,16 @@ def main() -> None:
             t_step0 = time.perf_counter()
             xml = dump_xml_safe(target_pkg, width, height, dry_run=args.dry_run)
             if not xml:
-                print(f"[{idx}/{args.max_videos}] 无法确认当前页面，停止操作。")
+                fg = dumpsys_foreground_package()
+                if target_pkg and fg == target_pkg and not args.dry_run and unreadable_streak < 2:
+                    unreadable_streak += 1
+                    print(f"[{idx}/{args.max_videos}] 页面暂不可读（前台仍为 {fg}，第 {unreadable_streak}/3 次），跳过并上滑。")
+                    human_swipe_next(width, height, dry_run=False)
+                    time.sleep(0.9)
+                    continue
+                print(f"[{idx}/{args.max_videos}] 无法确认当前页面（fg={fg}, 连续不可读={unreadable_streak + 1}），停止操作。")
                 break
+            unreadable_streak = 0
 
             nodes = parse(xml)
             pkg = foreground_package(nodes)

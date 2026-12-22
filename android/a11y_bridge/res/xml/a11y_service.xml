@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Read-only by design: no canPerformGestures, so this service cannot tap or swipe.
+  isAccessibilityTool stays false because this is an automation bridge, not an assistive tool;
+  views an app marks accessibilityDataSensitive are therefore invisible to it (Android 14+).
+  flagIncludeNotImportantViews matches `uiautomator dump` without the compressed option.
+-->
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged|typeWindowsChanged|typeViewScrolled"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagIncludeNotImportantViews|flagReportViewIds|flagRetrieveInteractiveWindows"
+    android:canRetrieveWindowContent="true"
+    android:description="@string/service_description"
+    android:isAccessibilityTool="false"
+    android:notificationTimeout="50" />

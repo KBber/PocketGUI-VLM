@@ -266,3 +266,64 @@ python eval/eval_t1.py --analyze \
   - `D090`/`D091` [DEFERRED] `D089` 第 8 步停留的卡片无右侧收藏按钮，安全拒点（此前已在 `1633c00` 对 `@<sample-author>` 完成真实 `saved` + `already_saved` 双测）；
   - `D095` [DEFERRED] 推荐流 10 连刷跑完 `6/10` 后遇持续不可 dump 的高动态卡片安全退出（`rc=0`）。
 - 下一位：优化 `dump_xml_safe()` 首次探测超时缩短动画卡顿等待，并推送 `t6-ui-router` 至 GitHub / 更新 `README.md`。
+
+### 2026-12-22 22:40 +08:00｜Claude｜C01 无障碍桥接原型｜离线已验证，真机未测
+
+- 改动（分支 `t6-ui-router`，未提交）：
+  - `android/a11y_bridge/`：只读 AccessibilityService（纯 Java、零依赖、不申请手势能力和任何权限），输出与 `uiautomator dump` 同格式的 XML；`build_apk.py` 只用 SDK 的 build-tools 打包，不需要 Gradle。
+  - `a11y_bridge.py`：电脑端客户端与命令行（`install / enable / disable / status / dump / selfcheck`）及 `compare_trees()`。
+  - `ui_tree.py`：`dump_xml()` 按环境变量 `POCKETGUI_UI_BACKEND` 选后端，默认仍是 `uiautomator`，原逻辑移入 `dump_uiautomator()`。
+  - `tests/test_a11y_bridge.py`：20 项。
+- 设计决定：
+  - 两个后端不混用、不互相兜底。`uiautomator dump` 运行期间会断开所有无障碍服务。
+  - 传输走抽象 Unix 套接字加 `adb forward`，服务端按对端 UID 只接受 shell 和 root。
+  - 每次读取前清空节点缓存再遍历；被节点数或时间上限截断的树一律按失败返回。
+  - `isAccessibilityTool` 如实填 false，应用标记为敏感的视图读不到；点击继续走 `adb input`。
+- 证据：`python -X utf8 -m unittest discover -s tests` 93 项通过（原 73 项加新增 20 项）。APK 构建成功并通过 `apksigner verify`。Java 的 XML 转义在桌面 JVM 上跑过并由 `ui_tree.parse` 解析通过。
+- 未验证：服务端没有在任何手机或模拟器上运行过。启用、存活、延迟、节点完整度、抖音播放中能否读树，全部待测。
+- 交接（编号供认领）：
+  - **C02 真机首测**（需手机，约 30 分钟）：`python android/a11y_bridge/build_apk.py --install` → `python a11y_bridge.py enable` → 在桌面、设置、抖音播放中各跑一次 `python a11y_bridge.py selfcheck -n 20`。再查熄屏、切应用、闲置 30 分钟后 `status` 是否仍为 connected。记录失败数、P50/P90、`rebind_ms`、`vs_uiautomator` 的两个召回率。
+  - **C03 去盲点**（不需手机，须先于任何用 a11y 后端跑 `social_agent.py` 的实验）：`dump_xml_safe` 的中央点击、`save_current_item.observe_button` 对它的调用、`perform_search` 在读不到页面或找不到卡片时点固定坐标，三处都改为零点击。读不到页面时先用 `dumpsys window` 确认前台包名再划走，连续 3 次则停止。验收：模拟读取失败的单测中点击次数为 0。
+  - **C04 脱敏后推送**：序列号只在 `1a9987d`，账号名从 `1633c00` 进入本文件，均未推送。先打本地备份标签再改写，对所有待推送提交逐文件扫描零命中后再推。
+  - **C05 后端对比**（C02 通过后）：写 `eval/bench_ui_backend.py`，固定 30 个页面、每页每后端 10 次、交替顺序，每次 `uiautomator dump` 之后等 `a11y_bridge.ping()` 恢复再测。复用 `compare_trees()`，并比较 `parse_feed_item`、`find_save_button`、`foreground_package` 的输出是否一致。验收：成功率 ≥99%，P90 <500 ms，可点击节点召回 ≥99%。原始 XML 只留本地。
+  - **C06 可重复成功率**：测试脚本入库，固定初态，独立判据（版本对 `getprop`，深色模式对 `cmd uimode night`，便签用随机串，收藏到收藏列表核对）。各 10 次，错误完成 0，收藏误取消 0。
+  - **C07 扩充 E0**：负例至少 150 条，零误接受才能在 95% 置信下支持“≤2%”。达标前 `--use-llm` 保持关闭。
+  - **C08 OpenCL**：先用纯文本提示定位乱码来源，再用 20 张固定图与 CPU 输出对齐。
+- 下一位：项目负责人接上手机后由任一方做 C02；C03、C04 可立即并行。
+
+### 2026-12-22 22:35 +08:00｜Antigravity｜C02 无障碍桥接真机首测｜系统页大胜，第三方 App 前台定位到 `ping` 超时
+
+- 环境：小米 13（`fuxi` / HyperOS 3.0 / API 36），`android/a11y_bridge/build/pocketgui-bridge.apk` 安装并启用一次即通（`connected: true, api: 36`），无需人工点确认。
+- 系统页面 `selfcheck -n 20` 实测（表现极佳，零失败）：
+  - **桌面 (`com.miui.home`)**：`20/20` 成功（0 失败），**P50 = `65.4 ms` / P90 = `76.5 ms`**（`walk_ms_p50 = 45.2 ms`），对比 `uiautomator dump` `2799.6 ms`（**提速 42.8×**）；`rebind_ms = 35.8 ms`；`vs_uiautomator` 召回：`all = 74/74 (1.0)`、`actionable = 29/29 (1.0)`。
+  - **设置 (`com.android.settings`)**：`20/20` 成功（0 失败），**P50 = `171.2 ms` / P90 = `194.8 ms`**（`walk_ms_p50 = 150.3 ms`），对比 `uiautomator dump` `2526.1 ms`（**提速 14.8×**）；`rebind_ms = 43.4 ms`；`vs_uiautomator` 召回：`actionable = 13/13 (1.0)`、`all = 92/93 (0.9892)`（仅缺 1 个不可点击 `arrow_right`）。
+- 第三方自媒体 App 实测发现关键阻断：
+  - **抖音 (`com.ss.android.ugc.aweme`) 播放态 / 暂停态 & 小红书 (`com.xingin.xhs`)**：切到前台后，`a11y_bridge.py status`（即 `ping`）均返回 `connected: false`（`last_meta = {'ok': False, 'error': 'timed out'}`）。
+  - 排查证据：
+    1. `dumpsys accessibility` 显示 `PocketGUI Bridge` 仍处于 `Bound services`、`Crashed services:{}`、`pidof` 存活；`dumpsys activity processes` 显示 `oom adj=200`、`isFrozen=false`；
+    2. 已排除 `prefetch`/`fresh` 参数原因（`fresh={0,1} × prefetch={0,4,36}` 全部 `8s` 超时），且在**未调用任何 `dump()`** 的情况下（抖音暂停态 `enable` → 切抖音 → `status`），`ping` 仍超时；
+    3. `logcat -s PocketGuiBridge:*` 显示切回桌面的同一毫秒（`22:29:55.539–543`），4 条工作线程同时吐出 `Broken pipe`——说明并非进程崩溃，而是第三方 App 在前台期间阻塞/挂起了桥接进程的服务响应；
+    4. 另外单次 `a11y_bridge.py dump` 曾在抖音播放态成功返回完整 **119 KB** UI 树，且切回桌面后 `status` 恢复 `connected: true`（`uptime_ms: 82342`），证明服务端本身逻辑完全正常。
+- 下一步假设与待测（供下一位排查）：
+  1. HyperOS 3.0 / `Millet` / 省电策略对 `dev.pocketgui.bridge` 的后台限制：可测 `adb shell cmd deviceidle whitelist +dev.pocketgui.bridge` + 在手机应用信息里设为「无限制」+ 锁定后台；
+  2. 在 `TreeService` / `BridgeServer` 中把 `ping` 与 `dump` 解耦日志（并排查 `onAccessibilityEvent` 在第三方 App 下的投递频率/事件类型，如去掉 `typeWindowContentChanged` 做对照实验）；
+  3. 同步并行推进 **C03（去盲点）** 与 **C04（脱敏推送）**。
+
+### 2026-12-22 22:37 +08:00｜Antigravity｜C02 补充排查 + C03 去盲点 + C04 扫描 + C05 基准脚本｜已完成（C04 待确认后推送）
+
+- **C02 补充排查**：`adb shell cmd deviceidle whitelist +dev.pocketgui.bridge` 已加入白名单，但抖音前台 `status`（`ping`）仍返回 `connected: false`，排除了标准 Android Doze 白名单原因；下一步需排查 HyperOS `Millet` / 省电「无限制」或 `a11y_service.xml` 去掉 `typeWindowContentChanged` 的对照实验。
+- **C03 去盲点（已完成）**：
+  - `social_agent.py`：
+    1. `dump_xml_safe()` 移除中央盲点点击，纯只读 `dump_xml(retries=2)`；
+    2. `save_current_item.observe_button()` 改为直接调用 `dump_xml(retries=2)`；
+    3. `perform_search()` 在抖音/快手搜索结果页不可读或找不到双列视频卡时，**不再点固定坐标**，直接返回 `(False, "search_results_unreadable")` / `(False, "search_card_not_found")`；
+    4. Feed 主循环在 `dump_xml_safe` 失败时先用 `dumpsys_foreground_package()` 确认前台包名，仅在仍为目标 App 且连续失败 < 3 次时跳过并上滑，否则安全停机。
+  - 新增 `tests/test_c03_no_blind_taps.py`（4 项零点击回归单测），全套 **`python -X utf8 -m unittest discover -s tests` 97/97 全绿**。
+- **C04 敏感信息只读扫描（未改写历史、未推送远端）**：
+  - `HEAD` 中命中序列号 `<device-serial>` 共 2 处：`DOUYIN_TEST_CHECKLIST_100.md:5`、`log.md:255`；
+  - `HEAD` 中命中账号名 `<sample-author>` 共 2 处：`log.md:248`、`log.md:266`；
+  - 需项目负责人确认后，再打本地备份标签、脱敏改写并推送 `t6-ui-router` 至 GitHub。
+- **C05 后端交替基准脚本（已验证）**：
+  - 新增 `eval/bench_ui_backend.py`（交替顺序、每次 `uiautomator dump` 后等待 `a11y_bridge.ping()` 恢复、调用 `compare_trees(xml_u, xml_a)` 与下游一致性检查）。
+  - 小米 13 桌面 5 轮交替实测（`eval_logs/c05_home.json`）：`a11y` **`5/5`、`P50=73.8 ms / P90=92.8 ms`** vs `uiautomator` **`5/5`、`P50=2347.6 ms / P90=2716.2 ms`**，`rebind_p50=5.1 ms`，`recall_all_mean=1.0`、`recall_actionable_mean=1.0`，`foreground_package / find_save_button / parse_feed_item` 均 **`5/5`** 一致。
+- 下一位：待项目负责人确认 C04 脱敏推送策略；同时在 C02 中继续排查 `a11y_service.xml` 去掉 `typeWindowContentChanged` 与 HyperOS 后台「无限制」。
