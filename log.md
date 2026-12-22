@@ -182,3 +182,11 @@ python eval/eval_t1.py --analyze \
   - 新增 `tests/test_m2_multitask.py`（4 项多任务回放与非幂等防重放测试）。
 - 证据：`python -X utf8 -m unittest discover -s tests` **69 项全部通过**；`eval/compare_a02.py` 保持 A02 正常导航 5/5、故障恢复 5/7、应停即停 5/5、错误完成 0/10。
 - 下一位：推送 `t6-ui-router` 至 GitHub 同步，并在小米 13 真机验证 `--instruction "打开深色模式" --execute` 与更多 A03 任务。
+
+### 2026-12-22 17:20 +08:00｜Antigravity｜M2 小米 13 深色模式双向真机实测｜已验证
+
+- 真机适配：`task_agent.py` `dark_mode_task(enable=False)` 优先匹配 HyperOS 双卡片入口 `"浅色模式"` / `"Light mode"`（兜底保留 `"深色模式"` 单开关）。
+- 实测证据（小米 13 `fuxi` / HyperOS 3.0 / `ro.build.version.release = 16`，总耗时 39 s，69/69 单测通过）：
+  - TEST 1（冷桌面 `--instruction "关闭深色模式" --execute --nav-retries 2`）：`status="ok"`、`reason="goal_verified"`、`actions=4`（桌面→设置→自动滚动→显示与亮度→浅色模式，L1 单步 `0.06–0.10 ms`），独立校验 `cmd uimode night` = `Night mode: no`；
+  - TEST 2（中途 `display` 页直接接手 `--instruction "打开深色模式" --execute --nav-retries 2`）：自动跳过前 3 步，`status="ok"`、`actions=1`（L1 `0.10 ms`），独立校验 `cmd uimode night` = `Night mode: yes`。
+- 下一位：推送 `t6-ui-router` 至 GitHub 同步，或继续扩展更多系统/自媒体真机任务与 A03 重复基准。

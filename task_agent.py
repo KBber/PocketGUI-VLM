@@ -412,11 +412,12 @@ def dark_mode_task(enable: bool = True, shell: Optional[Callable[[str], str]] = 
 
         return Observation("unknown", frozenset(facts))
 
+    target_labels = DARK_MODE_LABELS if enable else ("浅色模式", "Light mode", *DARK_MODE_LABELS)
     routes = (
         *(Route("home", "settings", label) for label in ("设置", "Settings")),
         Route("home", "settings", "启动系统设置", launch_package=SETTINGS),
         *(Route("settings", "display", label) for label in DISPLAY),
-        *(Route("display", goal, label, idempotent=False) for label in DARK_MODE_LABELS),
+        *(Route("display", goal, label, idempotent=False) for label in target_labels),
     )
     return Task(goal, frozenset({HOME, SETTINGS}), routes, _observe)
 
