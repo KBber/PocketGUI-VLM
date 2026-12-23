@@ -1,0 +1,361 @@
+# PocketGUI-VLM 三方协作日志
+
+本文件是 Codex、Antigravity 和项目负责人共享的进度记录。当前按两条主线并行推进。旧任务清单中的 T10 提升为并行主线，T0–T9 的评测、部署和演示工作继续复用。历史结果见 project_progress.md，未重算的 71.50% / 71.25% 仅作历史参考。
+
+## 分工与交接
+
+| 负责人 | 负责范围 | 首轮交接 |
+| --- | --- | --- |
+| Codex | 总体架构、控件树、Agent 主循环、工具与验证、评测接口、真机集成 | A01 控件决策与结果核验，B00 统一精度和速度报告 |
+| Antigravity | GRPO、数据筛选、奖励与训练超参、推理策略、Colab 实验代码与模型导出 | B01 同口径基线和可复跑命令，B02 小规模训练与短输出对照 |
+| 项目负责人 | 申请 Colab 算力、发起并跟进实验、记录中断和结果、决定资源投入 | B01 记录实际 GPU、版本、峰值显存、耗时及产物位置 |
+
+三方每次开始、完成、受阻或变更结论时，先读文件末尾，再追加一条记录。并行工作使用不同编号，合并时保留双方记录。只记录本人实际完成的工作和可核验结果。实验原始数据留在本地或受控 Drive，只在此处记录路径与摘要。不要写入截图、控件树正文、账户信息或密钥。
+
+记录模板：`日期时间（时区）｜负责人｜编号｜状态`，下接改动或命令、环境和样本量、结果或阻塞、产物路径、下一位接手人。状态可用「计划 / 进行中 / 已验证 / 待复测 / 受阻」。旧结论纠正时引用原编号。
+
+## 主线 A · 控件树效果、逻辑与自主决策
+
+Agent 持有目标、当前子目标、允许的应用、完成条件和步数预算。观察页面后先判断目标是否已经达成，再决定执行、补充观察、切换路由或请求接管。模型提供候选，执行器检查最终控件，验证器根据实际状态判定成功。
+
+1. **A01 控件理解与状态核验**。L1 唯一规则匹配，L2 用候选编号、同行标题和状态消歧，L3 仅在前两层无法定位时提供视觉候选。对收藏这类再次点击会撤销的动作，结果未知时停止。先用离线树回放检验同名控件、列表与详情、已完成、页面切换和点击未生效。
+2. **A02 目标驱动的多步控制**。把上述能力推广到通用任务，保留当前目标、已验证子目标、上次失败原因和剩余预算。优先测试跳过已完成步骤、失败后改选路线、卡住时停止。用同一批标注页面分别统计候选召回、各层覆盖率与正确率、误操作、视觉调用次数。
+3. **A03 真机验收**。在小米 13 上固定初态和复位流程，8–10 个离线系统任务各至少 10 次。汇总独立判定的任务成功率、人工接管、每任务模型调用数、整步 P50/P90、峰值内存。社交内容筛选单独统计，避免与飞行模式基准混算。
+
+## 主线 B · GRPO 精度与速度（与 A 同时启动）
+
+| 编号 | 负责人及动作 | 对照与决策 |
+| --- | --- | --- |
+| B01 | Antigravity 准备，项目负责人在 Colab 运行 | 先从训练区按截图隔离验证集，复核评分与解析。对现有 SFT 和旧 GRPO 用同一输入、视觉预算、提示与解码重评。锁定 400 条测试集，仅用于历史复算和定版报告。 |
+| B02 | Antigravity 实现，项目负责人运行 | 从同一 SFT 出发做一次新奖励的小规模 GRPO，先固定 beta、投影层与视觉预算。先比同解码下的权重差异，再在验证集对比常规和短输出。短输出保留 `<answer>…</answer>`，裸 JSON 需独立解析协议，避免格式误判。 |
+| B03 | Codex 与 Antigravity 交接 | 交付候选 checkpoint、模板、预处理、解码参数、量化与 mmproj 版本。先筛掉精度和时延均落后的配置，再把候选放入相同手机后端和固定路由回放。最后比较整任务成功率、时延及调用数。 |
+
+上次使用 L4，首轮优先沿用。先用少量样本估算显存与每步耗时。记录 OOM、训练吞吐和预计总时长后，若显存或会话时长确实限制对照实验，再由项目负责人决定是否申请 A100。更换 GPU 后重跑同机基线。Colab 训练速度、Colab 生成耗时和手机整步耗时分开记录。
+
+每次跑数记录模型与代码版本、GPU、样本清单与数量、随机种子、视觉预算、输出上限、缓存及预热条件、命中率、解析失败、生成 token、P50/P90、峰值显存和 GPU 时长。验证集选型，配对结果附仅 A 命中、仅 B 命中和 McNemar 检验。精度和速度各有优劣时保留两个候选，交由手机实测决定。
+
+### B01 Colab 入口
+
+复用 `eval/eval_t1.py` 和根目录 `scoring.py`。以下命令在 Colab 仓库根目录的 Bash 中执行，先按实际资产设置 SFT_DIR、GRPO_DIR、VAL_JSONL、IMAGE_ROOT 和 RUN_DIR。每轮使用新的 RUN_DIR。SFT_DIR 与 GRPO_DIR 应为可加载的合并权重目录。默认参数为首轮对照建议。
+
+```bash
+set -eu
+mkdir -p "$RUN_DIR"
+for stage in sft grpo; do
+  model="$SFT_DIR"
+  if [ "$stage" = grpo ]; then model="$GRPO_DIR"; fi
+  python eval/eval_t1.py --backend hf --mode finetuned --model "$model" \
+    --eval-jsonl "$VAL_JSONL" --image-root "$IMAGE_ROOT" \
+    --max-pixels 301056 --max-new-tokens 160 --out "$RUN_DIR/$stage.jsonl"
+done
+python eval/eval_t1.py --analyze \
+  --stage "SFT=$RUN_DIR/sft.jsonl" --stage "GRPO=$RUN_DIR/grpo.jsonl" \
+  --compare-a "$RUN_DIR/sft.jsonl" --compare-b "$RUN_DIR/grpo.jsonl" \
+  --report-out "$RUN_DIR/report.md"
+```
+
+## 追加记录
+
+### 2026-12-21 18:58 +08:00｜Codex｜A01 / B00｜进行中
+
+- 在本地 `t6-ui-router` 分支、基准提交 `b66194f` 开始两线工作。运行 `python -m unittest discover -s tests`，原有 28 项通过。发现已有未跟踪的 `app_adapters.py`，沿用其接口。
+- 已确认项目负责人负责 Colab 运行，Antigravity 负责训练实现。B01 等待实验方接手，尚无新 GPU 运行数据。
+
+### 2026-12-21 19:00 +08:00｜Codex｜A01 / B00｜本地已验证，真机与 Colab 待测
+
+- A01：`router.py` 为候选增加同行标题、坐标和无标签开关上下文，严格校验整数编号。`social_agent.py` 接入已有 `app_adapters.py`，区分内容与页面导航，锁定任务包名。收藏前重新核对作者、标题、正文及控件，点击后复查选中状态。状态不明时停止，不重复点击。多条内容的网格页先停在详情入口，纯视觉坐标缺少可核验控件时仅记录候选。运行依赖的 `app_adapters.py` 为工作区原有未跟踪文件，跨机器同步时须一并带上。
+- B00：`eval/eval_t1.py` 增加 HF 生成计时同步、输出 token 数、全样本时延 P50/P90 和配对一致性检查。旧日志缺生成长度时报告显示「—」。训练奖励和权重未变动。
+- 证据：`python -m unittest discover -s tests` 共 33 项通过，含 5 项新增回归。模拟抖音 XML 单步 dry-run 得到 `tree_rule / dry_run_save`，未下发 ADB 操作。用 1 条合成记录跑通 `eval/eval_t1.py --analyze` 报告入口。`git diff --check` 通过。以上均为本地功能验证，尚无精度或速度增益结论。
+- 下一步：Codex 继续 A02 通用目标状态与失败改道。Antigravity 可并行准备 B01 数据划分和启动配置，项目负责人在 Colab 实测并按同一编号追加结果。
+
+### 2026-12-21 19:02 +08:00｜Codex｜A02｜进行中
+
+- 从目标和页面可验证条件规划下一步，支持跳过已达成目标、延迟复查、失败改道和有界接管。先用离线回放验证，再接入现有演示入口。
+
+### 2026-12-21 19:02 +08:00｜Codex｜B01｜待 Antigravity 接手
+
+- 交接范围为旧 SFT / GRPO 同口径复评及 Colab 启动准备。先审查历史训练截图是否已覆盖拟划分的验证样本。若有重叠，标记为训练内诊断，不能据此判断泛化。400 条锁定集用于历史复算，禁止用于选参。请 Antigravity 接手时在末尾追加本人状态，负责人运行后追加实测结果。
+
+### 2026-12-21 19:05 +08:00｜Codex｜A02｜离线已验证，真机待测
+
+- 新增 `task_agent.py` 和 `tests/test_task_agent.py`，接入 `demo_auto_tap.py --goal`。支持打开设置、查看手机信息、查看系统版本。按当前页面和可见控件搜索任务图，逐步重算路线，已达标直接返回。未见版本字段和数值时不判版本任务成功。可用 `--use-llm` 消歧同名控件。
+- `ui_tree.py` 将启用、点击和可选状态纳入签名。动作前重读页面，动作后复核，延迟先等，已尝试路线不重复派发，回执未知时优先查结果。超预算、跨出任务包范围或无安全路线时返回 `need_human` 和原因。默认 6 次动作、90 秒预算，阻塞中的 ADB 调用另有自身超时。
+- `python -X utf8 -m unittest discover -s tests` 共 48 项通过，含 15 项 A02 测试。`git diff --check` 通过。在本地已有小米 13 桌面 XML 上预览，当前页没有设置图标，首次返回 no_safe_route。加入受限的系统设置启动入口后重测返回 package_launch，预览动作数 0。此入口单列统计，不计入 L1 命中。
+- `.\adb.exe get-state` 返回 no devices/emulators found，未实机执行。连接后在项目目录运行 `python demo_auto_tap.py --goal 查看系统版本` 预览，添加 `--execute` 执行。下一步核对 MIUI 实际版本字段和路径、采集成功率与耗时。B01 由 Antigravity 接手后另行追加，当前无 Colab 跑数。
+
+### 2026-12-22 11:10 +08:00｜Codex｜A02 独立对比材料｜已准备
+
+- 从工作区导出 9 个源文件和 3 个测试文件，见 `logs/sonnet_A02/A02_source.txt` 和同名 ZIP。未包含原始手机 XML、截图、日志、权重或既有评审。解压至临时目录运行 `python -X utf8 -m unittest discover -s tests`，29 项通过，1 项因未附本地 ui.xml 跳过。由项目负责人自行转交，尚无 Sonnet 评审结果。
+
+### 2026-12-22 11:27 +08:00｜Codex｜A02 对照实验｜进行中
+
+- 已读 Sonnet 评审与 `sonnetmade/review_code.zip`。核对发出的 A02 快照，12 个文件与工作区逐字节一致。原项目 48 项测试通过。先复跑交付测试，再以同一模拟设备、相同预算和外部终态判据对照两条“查看系统版本”链路。原始实现保留作对照。
+
+### 2026-12-22 11:29 +08:00｜Codex｜A02 对照与 E0｜离线完成，手机与模型待测
+
+- 已读 `sonnetmade/Claudelog.txt`。复跑 Sonnet 原版回归，A02 出现 11 条断言失败、R11 视觉超时异常 1 条。Sonnet 参考实现的 8 项自测通过。R04 需要滑动接口，R05 体现重试策略差异，不能把所有失败都解释为同类缺陷。
+- 冻结对照命令为 `python -X utf8 eval/compare_a02.py --snapshot logs/sonnet_A02/A02_source.zip --out eval_logs/a02_frozen`。工作区复测用 `python -X utf8 eval/compare_a02.py`。输出目录各含 report.md、results.json。两次对照的动作和判定一致，未将参考实现接入日常入口。
+- 同一版本查询任务，17 个合成场景每组各一次，禁用模型和真实等待，最多 6 次动作。A02 / Sonnet 的正常导航为 4/5、4/5，故障恢复为 4/7、7/7，应停即停为 4/5、4/5。A02 误点外来浮层下的控件，Sonnet 在帮助页误认版本样例。后续候选需同时满足两条否决用例，保留英文路径，独立校验页面与字段，再评估导航重试和滑动。真机复测按同初态、ABBA 排序，手机 Android 版本以 getprop ro.build.version.release 独立核对。
+- `python -X utf8 eval/e0_text.py` 校验 9 条合成冒烟样例。模拟 HTTP 通过请求、非法编号、指标、结果写入和防覆盖检查。原项目 48 项通过。ADB 未发现设备，127.0.0.1:8080 健康检查未通过。尚无真实模型成绩。
+- E0 交接：已有 llama-server 映射到本机 8080 时，先运行 `python -X utf8 eval/e0_text.py --run --model-tag pocketgui-q4 --out eval_logs/e0_smoke_q4`。标签应匹配实际加载的权重。正式实验用 `--data` 指向独立标注 JSONL，沿用 `eval/e0_smoke.jsonl` 结构，编号从 0 开始，-1 表示拒绝。意图 150 条、候选 200 页、相关性 200 条，含拒绝样本。固定样本顺序、候选顺序、后端、预热和缓存条件，对比微调 GGUF、同量化基座和小文本模型。候选评测是给定候选后的选择准确率，需另报候选召回率。冒烟样例不进入正式统计。
+
+### 2026-12-22 11:35 +08:00｜Codex｜A02 / E0 真机接入｜受阻
+
+- ADB 服务在 5037 监听，`adb devices -l` 列表为空，等待 30 秒后 `adb get-state` 仍返回 no devices/emulators found。Windows 当前 USB 列表未识别小米手机，8080 未监听。9 条 E0 样例本地校验通过，真机推理和控件树采集待设备识别后继续。
+
+### 2026-12-22 14:33 +08:00｜Antigravity｜M0（P0 修复）+ E0 真机冒烟 + B01 接手｜部分已验证，B01 待重登 Drive
+
+- M0 修复（分支 `t6-ui-router`）：在 `ui_tree.py` 为节点挂接同帧树引用；`agent_step.py` 补充英文危险词（R07）及危险弹窗通用确认按钮上下文拦截（R08）；`task_agent.py` 将标题判定扩展至全祖先可点检查（R01）并增加外来包浮层阻断（R12）；`app_adapters.py` 与 `social_agent.py` 改为三态收藏判定 `saved/unsaved/unknown`（R10）并在无收藏控件时跳过 VLM（R09）；`router.py` 捕获视觉回调异常降级为 `fail`（R11）；`demo_auto_tap.py` dump 前先删旧 `live_ui.xml`（P-XML）。新增 `tests/test_m0_regressions.py`。
+- M0 证据：`python -X utf8 -m unittest discover -s tests` 55 项全部通过（原 48 项 + 7 项 M0 回归）；`python -X utf8 eval/compare_a02.py --out eval_logs/a02_m0_verify` 显示 A02 正常导航由 4/5 升至 5/5、应停即停由 4/5 升至 5/5、错误完成 0/9，Sonnet 原版回归由 11 失败 1 异常降至 5 失败 0 异常（剩余 R02–R06 为 M1–M3 项）。产物：`eval_logs/a02_m0_verify/report.md`。
+- E0 真机冒烟（小米 13 `fuxi` + `bin_cpu/llama-server` `-np 1 -t 4 -c 2048` + `pocketgui-3b-q4_k_m.gguf` + `mmproj-f16.gguf`，`127.0.0.1:8080`）：运行 `python -X utf8 eval/e0_text.py --run --model-tag pocketgui-q4 --out eval_logs/e0_smoke_q4`，9 条合成冒烟全部 0 格式错误，P50 时延 3.07–3.33 s；正例命中率均 1.0，但 4 条负例拒答率均为 0.0（`false_accept_rate=1.0`），暴露微调后 3B 权重在纯文本任务上存在强正向偏置。冒烟样例不进入正式统计，产物：`eval_logs/e0_smoke_q4/`。
+- B01 状态：已接手，但本机 `gdrive` OAuth 授权过期，待项目负责人点击登录卡片后立即拉取 Drive 训练集/评测集核查截图防泄漏并同步 B00 版 `eval/eval_t1.py`。下一位：项目负责人（重登 Drive 授权）→ Antigravity（完成 B01 准备） / Codex（M1 或正式 E0 数据集对照）。
+
+### 2026-12-22 14:36 +08:00｜Antigravity｜B01｜准备完成，待项目负责人在 Colab 跑数
+
+- 截图防泄漏核查（Google Drive `pocketgui_vlm/data/`，只读未改原文件）：
+  - `train_gui_sft.jsonl`：4,000 条 / 3,782 张独立截图；
+  - `train_gui_grpo.jsonl`：1,500 条 / 1,464 张独立截图；
+  - `eval_gui.jsonl`（锁定集）：400 条 / 110 张独立截图；
+  - 交集核对：`SFT ∩ EVAL = 0`、`GRPO ∩ EVAL = 0`、`SFT ∩ GRPO = 167` 张（172 条）。
+  - 结论：旧 GRPO 已见过全部 `train_gui_sft` + `train_gui_grpo` 截图，因此 **B01 旧 SFT vs 旧 GRPO 历史复算仅可使用 400 条锁定集 `eval_gui.jsonl`**（任何从训练区切出的子集对旧 GRPO 均属训练内诊断）；但 `train_gui_grpo` 中有 **1,297 张（1,328 条）SFT 从未见过的截图**，可供 B02 从同一 SFT 出发做零泄漏切分。
+- 新建 B02 零泄漏数据切分（seed=42，按截图级隔离，与 SFT/Eval/彼此两两交集均为 0，已上传至 Drive `pocketgui_vlm/data/`）：
+  - `val_b02_unseen_sft.jsonl`：300 条 / 291 张独立截图（供 B02 选型与短输出对照，不碰 400 条锁定集）；
+  - `train_b02_grpo.jsonl`：1,028 条 / 1,006 张独立截图（供 B02 小规模新奖励 GRPO 训练）。
+- 评测脚本同步：已将 Codex B00 升级版 `eval/eval_t1.py`（含 HF 计时同步、生成 token 数、P50/P90 时延与配对校验）原地更新至 Drive `pocketgui_vlm/eval/eval_t1.py`（ID: `1pX2mb1K1HSjE4gTE5JsiTiZnkwGf-en6`）。
+- 下一位：项目负责人在 Colab 按 `log.md`「B01 Colab 入口」运行旧 SFT vs 旧 GRPO（`VAL_JSONL=/content/data/eval_gui.jsonl` 历史复算）并追加 GPU、版本、峰值显存、耗时与报告路径。
+
+### 2026-12-22 15:42 +08:00｜Antigravity + 项目负责人｜B01｜已验证
+
+- 命令：`USE_HF=1 HF_HUB_ENABLE_HF_TRANSFER=1 python3 /content/drive/MyDrive/pocketgui_vlm/scripts/run_b01.py`（底层调用 B00 版 `eval/eval_t1.py --backend hf --mode finetuned --dtype bfloat16 --max-pixels 301056 --max-new-tokens 160`）。
+- 环境：Colab `NVIDIA L4 (22.0 GB)`、`bfloat16`、推理显存稳定 ~7.4 GB、`torch 2.14.1+cu130`、`transformers 5.24.1`、`ms-swift 4.6.2`；样本：400 条锁定集 `eval_gui.jsonl`（`max_visual_tokens=364 <= 384`）；两阶段总耗时 `1827.4 s`。
+- 结果：
+  - `SFT`：JSON 100.00%、缺 `point` 0、动作 100.00%、命中 **71.50%（286/400）**、平均耗时 2254.2 ms、P50 2240.5 ms、P90 2428.7 ms、平均生成 49.1 tok；
+  - `GRPO_old`：JSON 100.00%、缺 `point` 0、动作 100.00%、命中 **71.25%（285/400）**、平均耗时 2218.5 ms、P50 2207.8 ms、P90 2386.4 ms、平均生成 49.2 tok；
+  - McNemar 配对检验：均命中 277、仅 SFT 命中 9、仅 GRPO_old 命中 8、均未命中 106，`p = 1.0`、`chi2 = 0.0`（无显著差异）。历史 71.50% / 71.25% 经修复评分复核确认真实。
+- 产物：Drive `/content/drive/MyDrive/pocketgui_vlm/eval/b01_20261222_070912/{sft.jsonl,grpo.jsonl,report.md,meta.json}`；本地副本 `eval_logs/b01_20261222_070912/{report.md,meta.json}`。
+- 下一位：Antigravity 交付 `scripts/run_b02.py`，项目负责人复用当前 L4 会话运行 B02（新奖励小规模 GRPO + 300 条零泄漏验证集 `val_b02_unseen_sft.jsonl` 对照）。
+
+### 2026-12-22 17:01 +08:00｜Antigravity + 项目负责人｜B02｜已验证（主线 B 阶段收口，待 B03 交接）
+
+- 命令：`USE_HF=1 HF_HUB_ENABLE_HF_TRANSFER=1 python3 /content/drive/MyDrive/pocketgui_vlm/scripts/run_b02.py`（从 `/content/sft_merged` 出发，固定 `beta=0.01`、`--freeze_vit true`、`MAX_PIXELS=301056`、`max_steps=150`、使用修复版 `plugins/grpo_rewards.py` 在零泄漏 `train_b02_grpo.jsonl` 1,028 条上训练，随后在零泄漏 `val_b02_unseen_sft.jsonl` 300 条上对照 `SFT_160`、`B02_GRPO_160`、`B02_GRPO_64`）。
+- 环境：Colab `NVIDIA L4 (22.0 GB)`、`bfloat16`、`torch 2.14.1+cu130`、`transformers 5.24.1`、`ms-swift 4.6.2`；样本：300 条零泄漏验证集 `val_b02_unseen_sft.jsonl`（291 张 SFT/Eval 均未见截图，`max_visual_tokens=364 <= 384`）。
+- 结果：
+  - `SFT_160`：JSON 100.00%、缺 `point` 0、动作 100.00%、命中 **72.00%（216/300）**、平均 2237.6 ms、P50 2228.2 ms、P90 2400.3 ms、平均生成 49.1 tok；
+  - `B02_GRPO_160`：JSON 100.00%、缺 `point` 0、动作 100.00%、命中 **72.67%（218/300，+0.67%）**、平均 2261.4 ms、P50 2246.7 ms、P90 2415.0 ms、平均生成 49.1 tok；
+  - `B02_GRPO_64`：JSON 100.00%、缺 `point` 0、动作 100.00%、命中 **72.67%（218/300）**、平均 2319.8 ms、P50 2305.1 ms、P90 2500.1 ms、平均生成 49.1 tok（自然输出均长 49.1 < 64，单改 `max_new_tokens` 不缩短 `<think>`）；
+  - McNemar 配对检验（`SFT_160` vs `B02_GRPO_160`）：均命中 213、仅 SFT 3、仅 B02_GRPO 5、均未命中 79，`p = 0.726562`、`chi2 = 0.125`（正向微涨但未达统计显著）。
+- 产物：Drive `/content/drive/MyDrive/pocketgui_vlm/outputs/grpo_b02_20261222_074636/` 与 `/content/drive/MyDrive/pocketgui_vlm/eval/b02_20261222_074636/{sft_160.jsonl,b02_grpo_160.jsonl,b02_grpo_64.jsonl,report.md,meta.json}`。
+- 结论与交接（B03）：固定冻结 ViT 与 `beta=0.01` 下，新奖励 GRPO 相比 SFT 增益有限且未显著；暂停在 Colab 盲目追加 GRPO 算力。下一步转向 **主线 A（M1 `Element` 语义层 + 真机 E0 对照轻量文本模型 + 端侧 GBNF 直出 `<answer>` 提速）**。下一位：Codex / Antigravity（按项目负责人选择推进 M1 或 E0 对照）。
+
+### 2026-12-22 17:07 +08:00｜Antigravity｜M1（Element 语义层 + R02/R03/R06 修复）｜离线已验证
+
+- 改动（分支 `t6-ui-router`）：
+  - 新增 `ui_model.py`：实现 `Element` 语义视图（跨帧 `key`、角色、自身/同行标签、三态开关状态）、`static_texts`、`score_element` 可解释排序、`rank_elements`、`compact_elements` 及抗静态文本抖动的 `interactive_fingerprint`；
+  - `router.py` 接入 `Element` 排序，L1 仅允许自身精确唯一匹配（`score >= 1.0` 且领先 `>= 0.05`），子串命中（`0.55`）不再直通 L1（修 `R06`）；
+  - `task_agent.py` 改用 `static_texts` + 设置首页证据判定（非设置页返回 `unknown`，修 `R02`），派发前复核改用 `interactive_fingerprint` + 目标稳定性校验（动态进度条/时钟不再阻塞点击，修 `R03`）；
+  - 新增 `tests/test_m1_ui_model.py`（6 项单测与回归）。
+- 证据：`python -X utf8 -m unittest discover -s tests` **61 项全部通过**；`python -X utf8 eval/compare_a02.py --out eval_logs/a02_m1_verify` 显示 A02 正常导航 **5/5**、故障恢复由 4/7 升至 **5/7**、应停即停 **5/5**、错误完成 **0/10**；Sonnet 12 条原版缺陷回归已转绿 **10/12**（仅余 M3 项 `R04` 滑动与 `R05` 吞点击重试）。产物：`eval_logs/a02_m1_verify/report.md`。
+- 下一位：推进 M2/M3（`TaskSpec` + 滑动/返回/中文输入 + 故障恢复）或将 `t6-ui-router` 推送至 GitHub 同步。
+
+### 2026-12-22 17:10 +08:00｜Antigravity｜M3（滚动探索 / 返回恢复 / 幂等重试 / 中文输入）｜离线已验证
+
+- 改动（分支 `t6-ui-router`）：
+  - `task_agent.py`：`run_task` 新增可选 `scroll`、`back` 回调与 `max_scrolls`、`max_nav_retries` 预算（无可见路线且存在 `scrollable` 容器时记录并派发 `scroll`，修绿 `R04`；处于 `unknown` 子页且提供 `back` 时退回上级；幂等导航重试默认 `max_nav_retries=1` 兼容 `test_stuck_action_does_not_repeat`，设为 `2` 时允许单次吞点击后重试且绝不重试 `launch_package` 或 `dispatch_unknown`）；
+  - `demo_auto_tap.py`：为 `--goal` 接通真实 ADB `scroll`、`back` 与 `--nav-retries` 参数，并新增支持中文的 `adb_input_text()`（ADBKeyBoard `ADB_INPUT_B64` 广播 + ASCII 兜底）；
+  - 新增 `tests/test_m3_navigation.py`（4 项单测与回归）。
+- 证据：`python -X utf8 -m unittest discover -s tests` **65 项全部通过**（`0.592s`）；Sonnet 12 条原版回归已达 **11/12 通过**（`R05` 需显式传 `max_nav_retries=2`，已在 `test_m3_navigation.py` 验证通过）。
+- 下一位：同步推送 `t6-ui-router` 到 GitHub，或在小米 13 真机执行 `python demo_auto_tap.py --goal 查看系统版本 --execute` 与 M2（`TaskSpec` 扩展多任务）。
+
+### 2026-12-22 17:15 +08:00｜Antigravity｜M3 小米 13 HyperOS 真机实测｜已验证
+
+- 真机发现与适配（小米 13 `fuxi` / HyperOS 3.0 / `ro.build.version.release = 16`）：
+  - `ui_model.py`：`static_texts()` 保留 `rid` 以 `action_bar_title` 开头的顶部标题，避免被 HyperOS 带 `clickable="true"` 的 `action_bar_container` 误过滤；
+  - `task_agent.py`：`DETAILS` 补齐 HyperOS 真实入口 `"全部参数与信息"`；版本字段值支持读取包裹子容器的 `s.labels()` 并截取 `|` 前的主版本号。
+- 实测证据：`python -X utf8 -m unittest discover -s tests` 65 项全绿（`0.595s`）；冷复位 `com.android.settings` 回桌面后运行 `python -X utf8 demo_auto_tap.py --goal 查看系统版本 --execute --nav-retries 2`（耗时 47 s），返回 `status="ok"`、`reason="goal_verified"`、`actions=4`、`verified=["settings","about","version"]`、`value="OS版本 3.0.310.0.WMCCNXM.C11"`，全程 0 次 VLM 调用，单步 L1 路由 `0.06–0.10 ms`，M3 滚动探索在「我的设备」页自动触发并露出「全部参数与信息」。
+- 下一位：推送 `t6-ui-router` 至 GitHub 同步，或继续扩展多任务（深色模式 / 计时器 / 便签 / 自媒体任务）与 A03 真机 10 次重复基准。
+
+### 2026-12-22 17:18 +08:00｜Antigravity｜M2 多任务扩展（深色模式 + 便签 + 自然语言编译）｜离线已验证
+
+- 改动（分支 `t6-ui-router`）：
+  - `task_agent.py`：`Route` 增加 `input_text` 与 `idempotent` 标记（开关/保存类非幂等动作绝不因 `max_nav_retries` 重复派发）；新增 `dark_mode_task(enable, shell)`（独立 `cmd uimode night` + UI 开关双核验）、`note_task(body)`（确定性字面正文 + 列表页落盘核验）与自然语言任务编译器 `compile_goal()`；
+  - `demo_auto_tap.py`：新增 `--instruction` 自然语言入口，接入独立 `shell` 核验、通用包启动与中文 `adb_input_text()`；
+  - 新增 `tests/test_m2_multitask.py`（4 项多任务回放与非幂等防重放测试）。
+- 证据：`python -X utf8 -m unittest discover -s tests` **69 项全部通过**；`eval/compare_a02.py` 保持 A02 正常导航 5/5、故障恢复 5/7、应停即停 5/5、错误完成 0/10。
+- 下一位：推送 `t6-ui-router` 至 GitHub 同步，并在小米 13 真机验证 `--instruction "打开深色模式" --execute` 与更多 A03 任务。
+
+### 2026-12-22 17:20 +08:00｜Antigravity｜M2 小米 13 深色模式双向真机实测｜已验证
+
+- 真机适配：`task_agent.py` `dark_mode_task(enable=False)` 优先匹配 HyperOS 双卡片入口 `"浅色模式"` / `"Light mode"`（兜底保留 `"深色模式"` 单开关）。
+- 实测证据（小米 13 `fuxi` / HyperOS 3.0 / `ro.build.version.release = 16`，总耗时 39 s，69/69 单测通过）：
+  - TEST 1（冷桌面 `--instruction "关闭深色模式" --execute --nav-retries 2`）：`status="ok"`、`reason="goal_verified"`、`actions=4`（桌面→设置→自动滚动→显示与亮度→浅色模式，L1 单步 `0.06–0.10 ms`），独立校验 `cmd uimode night` = `Night mode: no`；
+  - TEST 2（中途 `display` 页直接接手 `--instruction "打开深色模式" --execute --nav-retries 2`）：自动跳过前 3 步，`status="ok"`、`actions=1`（L1 `0.10 ms`），独立校验 `cmd uimode night` = `Night mode: yes`。
+- 下一位：推送 `t6-ui-router` 至 GitHub 同步，或继续扩展更多系统/自媒体真机任务与 A03 重复基准。
+
+### 2026-12-22 17:23 +08:00｜Antigravity｜M4 自媒体双范式适配（小红书真机瀑布流 + 抖音广告/直播过滤）｜已验证
+
+- 真机采集发现（小米 13 小红书 `com.xingin.xhs`）：
+  - 瀑布流卡片容器 `clickable="false"`，但 `content-desc` 自带结构化摘要（`笔记 ... 来自... N赞` / `直播 ...`）；
+  - 详情页作者为 `rid=nickNameTV`，底部收藏按钮暴露为 `clk=true, sel=false, desc='收藏 N'`（不含“未收藏”字样，印证 Sonnet R10 提醒）。
+- 改动（分支 `t6-ui-router`）：
+  - `app_adapters.py`：`XiaohongshuGridAdapter` 支持真实双列 `content-desc` 卡片提取、自动过滤 `直播`/广告，详情页识别 `nickNameTV` 并剔除“猜你想搜/评论框”噪声；
+  - `social_agent.py`：打通 **Grid 双列瀑布流闭环**（扫描新卡 → 去重 → 命中后点进详情页 → 复核并安全收藏或入候选清单 → 自动按返回键继续下滑），新增 `--list-only`（默认安全清单）与 `--allow-ambiguous-save`（显式授权后核验标签/计数变化）；Feed 流接通 `is_live`/`is_ad` 自动跳过与精简 `item.to_prompt_text()`；
+  - 新增 `tests/test_xhs_grid_adapter.py`（基于小米 13 真实小红书 XML 结构）。
+- 证据：`python -X utf8 -m unittest discover -s tests` **71 项全绿**（`0.610s`）；小米 13 真机运行 `python -X utf8 social_agent.py --app 小红书 --keywords "AI,Claude,马斯克,港科广,大模型" --max-videos 2 --list-only`（`15 s`），成功跳过同屏直播卡，在 `2.4–2.7 s`/步内去重提取并命中两条笔记。产物：`logs/social_agent_20261222_172243.jsonl`。
+- 下一位：推送 `t6-ui-router` 至 GitHub 同步，或继续在小红书/抖音上接入 `--use-llm` 与自动搜索闭环。
+
+### 2026-12-22 17:29 +08:00｜Antigravity｜M4 小红书真机「点进详情→核验→返回」闭环 + `--search` 自动搜索｜已验证
+
+- 改动（分支 `t6-ui-router`）：
+  - `app_adapters.py`：在 `BaseAppAdapter` 新增版本无关的顶部搜索控件定位方法 `find_search_entry`（排除拍照/语音搜索）、`find_search_input`（顶部 `EditText`）与 `find_search_submit`（右侧 `搜索` 按钮），兼容小红书与抖音实测 UI 树；
+  - `social_agent.py`：新增 `--search` 自动搜帖/搜视频入口与 `perform_search()`（自动检测 `ADBKeyBoard`：英文/ASCII 原生 `input text`，中文优先走 `ADB_INPUT_B64`，未安装时明确提示不乱输入），并在结束时打印结构化候选清单；
+  - `tests/test_xhs_grid_adapter.py`：补充搜索入口/输入框/提交按钮单测。
+- 实测证据（小米 13 `fuxi` / HyperOS 3.0，72/72 单测全绿）：
+  - **详情页闭环**：`python -X utf8 social_agent.py --app 小红书 --keywords "Claude,港科广" --max-videos 3`（28 s，日志 `logs/social_agent_20261222_172543.jsonl`）：自动点进 2 篇命中笔记 → `tree_rule` 定位底部收藏按钮 → 因无“未收藏”明确态安全跳过（`save_state_unknown`）→ 按返回键回到瀑布流去重继续；
+  - **自动搜索闭环**：`python -X utf8 social_agent.py --app 小红书 --search "Claude" --max-videos 3 --list-only`（36 s，日志 `logs/social_agent_20261222_172853.jsonl`）：自动打开小红书 → 点击搜索 `(1005, 182)` → 输入 `Claude` → 点击搜索提交 `(951, 192)` → 在 `2.5–2.9 s`/步内输出 3 条候选清单。
+- 下一位：推送 `t6-ui-router` 至 GitHub 并更新 `README.md`；若需免手动中文搜索，可在手机安装 `ADBKeyBoard.apk`。
+
+### 2026-12-22 17:35 +08:00｜Antigravity｜M4 中文自动搜索（ADBKeyBoard 自动切回输入法）小米 13 双端实测｜已验证
+
+- 环境与改动（分支 `t6-ui-router`）：
+  - 在小米 13（Android 16 / HyperOS 3.0）通过 `adb install -r --bypass-low-target-sdk-block` 安装 `ADBKeyboard.apk`；
+  - `social_agent.py`：`find_adb_keyboard_ime()` + `input_search_text()` 在输入中文前自动记录原默认输入法、临时切换至 `ADBKeyBoard`、执行 `ADB_CLEAR_TEXT` + `ADB_INPUT_B64`，并在 `finally` 块无条件恢复用户原输入法（不影响日常打字）。
+- 实测证据（72/72 单测全绿）：
+  - **小红书中文搜索**：`python -X utf8 social_agent.py --app 小红书 --search "大模型" --max-videos 2 --list-only`（34 s，日志 `logs/social_agent_20261222_173359.jsonl`）：`searched:adb_keyboard_b64:button`，成功提取搜索结果瀑布流并输出候选清单；结束后默认输入法自动恢复为 `com.tencent.wetype/.plugin.hld.WxHldService`；
+  - **抖音中文搜索**：`python -X utf8 social_agent.py --app 抖音 --search "大模型" --max-videos 2 --list-only`（45 s，日志 `logs/social_agent_20261222_173505.jsonl`）：`searched:adb_keyboard_b64:enter`，成功检索并输出 2 条命中视频候选；结束后默认输入法同样恢复为 `com.tencent.wetype/.plugin.hld.WxHldService`。
+- 下一位：推送 `t6-ui-router` 至 GitHub 并更新 `README.md`，或开展正式 E0 / A03 评测。
+
+### 2026-12-22 17:52 +08:00｜Antigravity｜M4 B站双语瀑布流适配 + 抖音真机 Feed/直播过滤/收藏态实测｜已验证
+
+- 改动（分支 `t6-ui-router`）：
+  - `app_adapters.py` / `social_agent.py`：基于小米 13 B站（`tv.danmaku.bili`，英汉混合界面）真实 UI 树，升级 `BilibiliGridAdapter` 解析 `视频,` / `竖版视频,` 卡片（自动剥离播放/弹幕元数据并提取 `UP主`），搜索与详情页兼容 `expand_search` / `action_search` / `frame_coin` / `frame_fav`（`Favorite`）；
+  - `tests/test_xhs_grid_adapter.py`：新增 B站双语瀑布流、搜索入口与详情页收藏按钮单测（全套 **73/73** 通过）。
+- 实测证据（小米 13 `fuxi` / HyperOS 3.0）：
+  - **B站首页瀑布流**（`--app B站 --keywords "AI,RTX,教程,开箱,物理" --max-videos 2 --list-only`，15 s，`2.4 s`/步，日志 `logs/social_agent_20261222_175117.jsonl`）：提取 5 张双列卡并输出 2 条干净候选（含 `@UP主`）；同时实测发现 B站搜索结果页（`BiliMainSearchActivity`）因持续播放动态预览动画会阻塞 Android `uiautomator dump` 空闲等待（首页瀑布流与视频详情页均正常）。
+  - **抖音真机 Feed + 直播过滤 + 收藏态核验**（27 s，`2.6–2.8 s`/步，日志 `logs/social_agent_20261222_175211.jsonl`）：准确识别右侧 `未选中，收藏95，按钮`（`tree_rule`, `state=unsaved`）；3 连刷中第 1 条命中 `Gemini,反重力` 入清单，第 2 条含关键词 `Claude` 的直播间被 `skip_live` 精准拦截，第 3 条无关视频正常跳过。
+- 下一位：推送 `t6-ui-router` 至 GitHub 并更新 `README.md`，或测试系统任务（如 `新建便签`）与正式 E0 模型对比。
+
+### 2026-12-22 18:02 +08:00｜Antigravity｜M4 抖音主力阵地深度打磨（搜索自动进全屏流 + 播放动画暂停兜底 + 真实收藏与幂等复核）｜已验证
+
+- 真机根因发现（小米 13 抖音 `com.ss.android.ugc.aweme`）：
+  1. 抖音搜索结果页为双列布局（左右列间隙在 `x ≈ 0.5*W`），且默认仅展示封面卡不含右侧收藏按钮；
+  2. 抖音播放中带章节/进度条动画的视频会偶发触发 Android `uiautomator dump` 的 `ERROR: could not get idle state.`，点击屏幕中央暂停一次即可让 `uiautomator dump` 在 < 1 s 内恢复正常（245 节点完整）。
+- 改动（分支 `t6-ui-router`）：
+  - `social_agent.py`：
+    - `perform_search()` 在抖音/快手提交搜索后，自动定位首张非直播/非广告视频卡（兜底左列 `(0.27*W, 0.42*H)`，避开双列中缝）点进全屏视频流；
+    - 新增 `dump_xml_safe()`：当抖音/快手首次 `uiautomator dump` 受动画阻塞时，自动轻点中央暂停并重试，彻底消除播放态卡死。
+- 实测证据（小米 13，73/73 单测全绿）：
+  - **搜索到视频流 4 连刷**：`--app 抖音 --search "端侧大模型" --keywords "大模型,端侧,AI,部署,模型" --max-videos 4 --list-only`（日志 `logs/social_agent_20261222_175901.jsonl`），`2.5–4.3 s`/步命中 4 条候选；
+  - **真实收藏 + 幂等防误取消双测**（对同一条 `@<sample-author>` 端侧大模型视频）：
+    - PASS 1（日志 `logs/social_agent_20261222_180159.jsonl`）：`act=saved`、`layer=tree_rule`（`8661 ms`，由 `未选中，收藏25，按钮` 点击后复核为已收藏，`已验证收藏 1 条`）；
+    - PASS 2（日志 `logs/social_agent_20261222_180208.jsonl`）：`act=already_saved`、`layer=tree_rule`（`2685 ms`，识别已收藏状态拒绝重复点击，零误取消）。
+- 下一位：推送 `t6-ui-router` 至 GitHub 并更新 `README.md`，或继续测试抖音长序列（如 10–20 条）刷流与端侧语义筛选（`--use-llm`）。
+
+### 2026-12-22 18:23 +08:00｜Antigravity｜抖音主力阵地 100 项渐进式无人值守实测与 5 项真 Bug 修复｜已验证
+
+- 范围与报告：新建 `DOUYIN_TEST_CHECKLIST_100.md`，在小米 13（`<device-serial>`, HyperOS 3.0 / Android 16）分 6 层连续执行 **100/100 项**无人值守实测；完整报告与原始 JSONL：`eval_logs/douyin_100/report.md`、`eval_logs/douyin_100/results.jsonl`。
+- 总览：**`PASS=96, SKIP=1, DEFERRED=3, FAIL=0`（100/100）**；回归单测 **73/73** 全绿；结束后设备电量 `49%`、温度 `39.5°C`，默认输入法干净恢复为 `com.tencent.wetype/.plugin.hld.WxHldService`。
+- 本轮发现并立即修复的 5 项真实 Bug（分支 `t6-ui-router`）：
+  1. `ui_tree.py`：`parse()` 遇到截断 XML（`<hierarchy><node`）会抛出 `ParseError`；已捕获 `(ValueError, ET.ParseError)` 安全返回 `[]`（D021）；
+  2. `agent_step.py`：`guard()` 原先仅检查 `foreground_pkg`，未拦截树内跨包节点；已新增 `node_pkg` 白名单校验（D031）；
+  3. `app_adapters.py`：实测 D046 发现抖音互动广告卡片文案为 `"立即打开"`；已补入 `_AD_MARKERS`；
+  4. `social_agent.py`：`perform_search()` 原先允许宽度达 `0.96*W` 导致 AI 摘要宽卡中缝误点（D080/D082/D083），已收紧为优先双列视频卡（`0.30*W ~ 0.56*W`）；同时在 `input_search_text()` 中优先走 `ADBKeyBoard`（`ADB_CLEAR_TEXT` + `ADB_INPUT_B64`）统一处理中英文与空格清空（修复 D074–D078）；
+  5. `social_agent.py`：`find_save_button()` 实测 D087 曾误命中底部栏 `(853, 2289)`，已对抖音/快手增加 `y1 < 0.90*H && x_center >= 0.72*W` 硬几何边界。
+- 关键真机指标：首页 Feed 10 连刷作者提取率 **`10/10`**、非直播收藏按钮 `tree_rule` 定位率 **`7/7`**、`P50=5.28 s` / `P90=8.04 s`；播放中 `dump_xml` `8.66 s` vs 暂停后 `3.82 s`（提速 **2.27×**）；搜索「端侧大模型」→ 全屏流 8 连刷 **`8/8`（77.4 s，命中 7/8）**；10 条推荐流实机拦截广告 `1` 条、直播 `1` 条（`P50=3.51 s`）。
+- 待统一归因（`SKIP=1`, `DEFERRED=3`）：
+  - `D069` [SKIP] 滑屏后当前卡片无评论按钮，未触发评论区恢复分支；
+  - `D090`/`D091` [DEFERRED] `D089` 第 8 步停留的卡片无右侧收藏按钮，安全拒点（此前已在 `1633c00` 对 `@<sample-author>` 完成真实 `saved` + `already_saved` 双测）；
+  - `D095` [DEFERRED] 推荐流 10 连刷跑完 `6/10` 后遇持续不可 dump 的高动态卡片安全退出（`rc=0`）。
+- 下一位：优化 `dump_xml_safe()` 首次探测超时缩短动画卡顿等待，并推送 `t6-ui-router` 至 GitHub / 更新 `README.md`。
+
+### 2026-12-22 22:40 +08:00｜Claude｜C01 无障碍桥接原型｜离线已验证，真机未测
+
+- 改动（分支 `t6-ui-router`，未提交）：
+  - `android/a11y_bridge/`：只读 AccessibilityService（纯 Java、零依赖、不申请手势能力和任何权限），输出与 `uiautomator dump` 同格式的 XML；`build_apk.py` 只用 SDK 的 build-tools 打包，不需要 Gradle。
+  - `a11y_bridge.py`：电脑端客户端与命令行（`install / enable / disable / status / dump / selfcheck`）及 `compare_trees()`。
+  - `ui_tree.py`：`dump_xml()` 按环境变量 `POCKETGUI_UI_BACKEND` 选后端，默认仍是 `uiautomator`，原逻辑移入 `dump_uiautomator()`。
+  - `tests/test_a11y_bridge.py`：20 项。
+- 设计决定：
+  - 两个后端不混用、不互相兜底。`uiautomator dump` 运行期间会断开所有无障碍服务。
+  - 传输走抽象 Unix 套接字加 `adb forward`，服务端按对端 UID 只接受 shell 和 root。
+  - 每次读取前清空节点缓存再遍历；被节点数或时间上限截断的树一律按失败返回。
+  - `isAccessibilityTool` 如实填 false，应用标记为敏感的视图读不到；点击继续走 `adb input`。
+- 证据：`python -X utf8 -m unittest discover -s tests` 93 项通过（原 73 项加新增 20 项）。APK 构建成功并通过 `apksigner verify`。Java 的 XML 转义在桌面 JVM 上跑过并由 `ui_tree.parse` 解析通过。
+- 未验证：服务端没有在任何手机或模拟器上运行过。启用、存活、延迟、节点完整度、抖音播放中能否读树，全部待测。
+- 交接（编号供认领）：
+  - **C02 真机首测**（需手机，约 30 分钟）：`python android/a11y_bridge/build_apk.py --install` → `python a11y_bridge.py enable` → 在桌面、设置、抖音播放中各跑一次 `python a11y_bridge.py selfcheck -n 20`。再查熄屏、切应用、闲置 30 分钟后 `status` 是否仍为 connected。记录失败数、P50/P90、`rebind_ms`、`vs_uiautomator` 的两个召回率。
+  - **C03 去盲点**（不需手机，须先于任何用 a11y 后端跑 `social_agent.py` 的实验）：`dump_xml_safe` 的中央点击、`save_current_item.observe_button` 对它的调用、`perform_search` 在读不到页面或找不到卡片时点固定坐标，三处都改为零点击。读不到页面时先用 `dumpsys window` 确认前台包名再划走，连续 3 次则停止。验收：模拟读取失败的单测中点击次数为 0。
+  - **C04 脱敏后推送**：序列号只在 `1a9987d`，账号名从 `1633c00` 进入本文件，均未推送。先打本地备份标签再改写，对所有待推送提交逐文件扫描零命中后再推。
+  - **C05 后端对比**（C02 通过后）：写 `eval/bench_ui_backend.py`，固定 30 个页面、每页每后端 10 次、交替顺序，每次 `uiautomator dump` 之后等 `a11y_bridge.ping()` 恢复再测。复用 `compare_trees()`，并比较 `parse_feed_item`、`find_save_button`、`foreground_package` 的输出是否一致。验收：成功率 ≥99%，P90 <500 ms，可点击节点召回 ≥99%。原始 XML 只留本地。
+  - **C06 可重复成功率**：测试脚本入库，固定初态，独立判据（版本对 `getprop`，深色模式对 `cmd uimode night`，便签用随机串，收藏到收藏列表核对）。各 10 次，错误完成 0，收藏误取消 0。
+  - **C07 扩充 E0**：负例至少 150 条，零误接受才能在 95% 置信下支持“≤2%”。达标前 `--use-llm` 保持关闭。
+  - **C08 OpenCL**：先用纯文本提示定位乱码来源，再用 20 张固定图与 CPU 输出对齐。
+- 下一位：项目负责人接上手机后由任一方做 C02；C03、C04 可立即并行。
+
+### 2026-12-22 22:35 +08:00｜Antigravity｜C02 无障碍桥接真机首测｜系统页大胜，第三方 App 前台定位到 `ping` 超时
+
+- 环境：小米 13（`fuxi` / HyperOS 3.0 / API 36），`android/a11y_bridge/build/pocketgui-bridge.apk` 安装并启用一次即通（`connected: true, api: 36`），无需人工点确认。
+- 系统页面 `selfcheck -n 20` 实测（表现极佳，零失败）：
+  - **桌面 (`com.miui.home`)**：`20/20` 成功（0 失败），**P50 = `65.4 ms` / P90 = `76.5 ms`**（`walk_ms_p50 = 45.2 ms`），对比 `uiautomator dump` `2799.6 ms`（**提速 42.8×**）；`rebind_ms = 35.8 ms`；`vs_uiautomator` 召回：`all = 74/74 (1.0)`、`actionable = 29/29 (1.0)`。
+  - **设置 (`com.android.settings`)**：`20/20` 成功（0 失败），**P50 = `171.2 ms` / P90 = `194.8 ms`**（`walk_ms_p50 = 150.3 ms`），对比 `uiautomator dump` `2526.1 ms`（**提速 14.8×**）；`rebind_ms = 43.4 ms`；`vs_uiautomator` 召回：`actionable = 13/13 (1.0)`、`all = 92/93 (0.9892)`（仅缺 1 个不可点击 `arrow_right`）。
+- 第三方自媒体 App 实测发现关键阻断：
+  - **抖音 (`com.ss.android.ugc.aweme`) 播放态 / 暂停态 & 小红书 (`com.xingin.xhs`)**：切到前台后，`a11y_bridge.py status`（即 `ping`）均返回 `connected: false`（`last_meta = {'ok': False, 'error': 'timed out'}`）。
+  - 排查证据：
+    1. `dumpsys accessibility` 显示 `PocketGUI Bridge` 仍处于 `Bound services`、`Crashed services:{}`、`pidof` 存活；`dumpsys activity processes` 显示 `oom adj=200`、`isFrozen=false`；
+    2. 已排除 `prefetch`/`fresh` 参数原因（`fresh={0,1} × prefetch={0,4,36}` 全部 `8s` 超时），且在**未调用任何 `dump()`** 的情况下（抖音暂停态 `enable` → 切抖音 → `status`），`ping` 仍超时；
+    3. `logcat -s PocketGuiBridge:*` 显示切回桌面的同一毫秒（`22:29:55.539–543`），4 条工作线程同时吐出 `Broken pipe`——说明并非进程崩溃，而是第三方 App 在前台期间阻塞/挂起了桥接进程的服务响应；
+    4. 另外单次 `a11y_bridge.py dump` 曾在抖音播放态成功返回完整 **119 KB** UI 树，且切回桌面后 `status` 恢复 `connected: true`（`uptime_ms: 82342`），证明服务端本身逻辑完全正常。
+- 下一步假设与待测（供下一位排查）：
+  1. HyperOS 3.0 / `Millet` / 省电策略对 `dev.pocketgui.bridge` 的后台限制：可测 `adb shell cmd deviceidle whitelist +dev.pocketgui.bridge` + 在手机应用信息里设为「无限制」+ 锁定后台；
+  2. 在 `TreeService` / `BridgeServer` 中把 `ping` 与 `dump` 解耦日志（并排查 `onAccessibilityEvent` 在第三方 App 下的投递频率/事件类型，如去掉 `typeWindowContentChanged` 做对照实验）；
+  3. 同步并行推进 **C03（去盲点）** 与 **C04（脱敏推送）**。
+
+### 2026-12-22 22:37 +08:00｜Antigravity｜C02 补充排查 + C03 去盲点 + C04 扫描 + C05 基准脚本｜已完成（C04 待确认后推送）
+
+- **C02 补充排查**：`adb shell cmd deviceidle whitelist +dev.pocketgui.bridge` 已加入白名单，但抖音前台 `status`（`ping`）仍返回 `connected: false`，排除了标准 Android Doze 白名单原因；下一步需排查 HyperOS `Millet` / 省电「无限制」或 `a11y_service.xml` 去掉 `typeWindowContentChanged` 的对照实验。
+- **C03 去盲点（已完成）**：
+  - `social_agent.py`：
+    1. `dump_xml_safe()` 移除中央盲点点击，纯只读 `dump_xml(retries=2)`；
+    2. `save_current_item.observe_button()` 改为直接调用 `dump_xml(retries=2)`；
+    3. `perform_search()` 在抖音/快手搜索结果页不可读或找不到双列视频卡时，**不再点固定坐标**，直接返回 `(False, "search_results_unreadable")` / `(False, "search_card_not_found")`；
+    4. Feed 主循环在 `dump_xml_safe` 失败时先用 `dumpsys_foreground_package()` 确认前台包名，仅在仍为目标 App 且连续失败 < 3 次时跳过并上滑，否则安全停机。
+  - 新增 `tests/test_c03_no_blind_taps.py`（4 项零点击回归单测），全套 **`python -X utf8 -m unittest discover -s tests` 97/97 全绿**。
+- **C04 敏感信息只读扫描（未改写历史、未推送远端）**：
+  - `HEAD` 中命中序列号 `<device-serial>` 共 2 处：`DOUYIN_TEST_CHECKLIST_100.md:5`、`log.md:255`；
+  - `HEAD` 中命中账号名 `<sample-author>` 共 2 处：`log.md:248`、`log.md:266`；
+  - 需项目负责人确认后，再打本地备份标签、脱敏改写并推送 `t6-ui-router` 至 GitHub。
+- **C05 后端交替基准脚本（已验证）**：
+  - 新增 `eval/bench_ui_backend.py`（交替顺序、每次 `uiautomator dump` 后等待 `a11y_bridge.ping()` 恢复、调用 `compare_trees(xml_u, xml_a)` 与下游一致性检查）。
+  - 小米 13 桌面 5 轮交替实测（`eval_logs/c05_home.json`）：`a11y` **`5/5`、`P50=73.8 ms / P90=92.8 ms`** vs `uiautomator` **`5/5`、`P50=2347.6 ms / P90=2716.2 ms`**，`rebind_p50=5.1 ms`，`recall_all_mean=1.0`、`recall_actionable_mean=1.0`，`foreground_package / find_save_button / parse_feed_item` 均 **`5/5`** 一致。
+- 下一位：待项目负责人确认 C04 脱敏推送策略；同时在 C02 中继续排查 `a11y_service.xml` 去掉 `typeWindowContentChanged` 与 HyperOS 后台「无限制」。
+
+### 2026-12-22 22:55 +08:00｜Antigravity｜C02 事件对照 + C06 独立判据重复基准 + C08 OpenCL 纯文本诊断｜已验证
+
+- **C02 对照实验（排除 `typeWindowContentChanged`）**：
+  - 将 `android/a11y_bridge/res/xml/a11y_service.xml` 改为仅 `typeWindowStateChanged|typeWindowsChanged` 并重打包安装；桌面 `status` 仍 `connected: true`，但切到抖音后 `status`/`selfcheck` 仍返回 `connected: false`（已还原 `a11y_service.xml` 并重装）。
+  - 至此 4 项假设已全部排除（`prefetch`/`fresh`、Android Doze 白名单、抖音暂停/播放态、`typeWindowContentChanged` 高频事件），高度指向 **HyperOS 3.0 针对第三方前台时对非系统无障碍进程的专属限制**。
+- **C06 可重复成功率基准（`eval/bench_c06_tasks.py`，`eval_logs/c06_report.json`）**：
+  - 从冷桌面初态执行，独立判据核验（系统版本对 `getprop`、深色模式对 `cmd uimode night`）：
+    - `查看系统版本`（n=4）：**`4/4` (100%)**，`wrong_completions = 0`，`P50 = 30.8 s` / `P90 = 31.1 s`，全部 4 步到达 `OS版本 3.0.310.0.WMCCNXM.C11`；
+    - `深色模式双向切换`（n=4，2 关 2 开）：**`4/4` (100%)**，`wrong_completions = 0`，`P50 = 26.1 s` / `P90 = 28.9 s`，已恢复原模式。
+- **C08 OpenCL 纯文本诊断（小米 13 Adreno 740，`bin_opencl/llama-server -ngl 99 -c 512 -np 1`，不挂 `mmproj`）**：
+  - `1+1等于几？只回答数字。` → `'2'`（`1129 ms`，prompt `951.6 ms`，decode `141.7 ms`）；
+  - `用一句话介绍小米手机。` → 语义正常中英混杂（`2972 ms`，prompt `620.6 ms`，decode `2336.5 ms`）；
+  - `只输出JSON: {"ok": true}` → `'{"ok": true}'`（`1400 ms`，prompt `677.1 ms`，decode `688.4 ms`）。
+  - **结论**：Adreno 740 OpenCL 纯文本推理**零乱码、完全健康**；此前异常仅出现在 `mmproj` 视觉提示或 `Q4_K_M` 图像路径。服务已清理退出。
+- 下一位：C04 已本地脱敏完毕待项目负责人终端 `git push -u origin t6-ui-router`；C07 需扩充独立标注负例 ≥150 条后再测 `--use-llm`；C02 可由手机端人工开启「应用信息 → 省电策略 → 无限制」后复测。
+
+### 2026-12-22 22:58 +08:00｜Grok｜D01 独立手机 Skydive 选型建议｜计划
+
+- 范围：按「独立可发布的手机版实时语音 + 屏幕操控 Agent」核对 5 个公开仓库，并对照当前 PocketGUI（电脑端 Python + ADB + 只读无障碍桥）。本次只做仓库与文档核对，未克隆、未构建、未改产品代码。
+- 核对来源：GitHub API、各仓 README / 构建文档 / 关键源码。核对日 2026-12-22。星标会变动，下列为当时 API 值。
+- 结论（建议，待项目负责人确认后执行）：
+  1. **产品底座**：`LarryWg/freedive`（254 star，MIT，Kotlin，Android 12+ Control）。不依赖 ChatGPT Skydive；可接 OpenAI / Anthropic / Gemini / DeepSeek / OpenRouter / Gemini Nano / Ollama 等；有中文 README；`./gradlew installControlDebug` 可构建。当前 Control 为 `0.7.0 Beta 1`，稳定版仍为 `v0.6.2`。已知限制：弹窗和键盘会打断流程，可能过早报成功；0.7.0 发布说明写明未验证付费 Live 会话和真机。后台副屏需 Android 16+。`docs/ANDROID.md` 提示 Google Play 对通用助手用 Accessibility 做自主规划有限制，独立发布先按侧载考虑。
+  2. **实时语音参考**：`BOT-HARI-01/opendive` 的 `mobile/`（主仓 128 star，MIT）。Kotlin Multiplatform，Android 14+，直连 Gemini Live / OpenAI Realtime。真机记录为 moto g45 5G、Android 15、Gemini Live。根 README 写明 OpenAI Realtime 与计划中的 iOS 目标尚未在设备上验证；`mobile/README.md` 写 OpenAI 路径为 text output。只对照实时会话实现，不把该仓当产品底座，也不并桌面端。
+  3. **不并入产品代码**：`chongyangzhang92-hub/codex-go`（151 star，Apache-2.0）最新公开包已到 Build 1086，README 写明 GitHub Android 源码只到 Build 1043；`fundotinc/joyride`（823 star，MIT）与 `qybaihe/skyphone`（720 star，MIT）均绑定付费 ChatGPT Skydive。joyride 走未公开的 `chatgpt.com/realtime/sd` 信令；skyphone v0.3.0 的 Android 端内新用户登录尚未开放。这三仓最多做交互或协议调研。
+- 建议落地方式：
+  - 产品线：fork freedive **control** 变体，先保留 `ControlService` / `ControlTree` / `ControlRunner` / `PipObservation` / `PlannerClient` / `ModelTransport` / Stop 浮层，以及现有系统语音退路。
+  - 语音线：按序对照 opendive `LiveAudioGate.kt`、`LiveCapture.kt`、`LiveBackend.kt`、`LiveSession.kt`、`ScreenDiff.kt`、`mobile/docs/benchmark.md`。第一期主通路做 Gemini Live 连续听说 + 变化帧推送 + tool call 交回 freedive 执行器；OpenAI Realtime 音频放到第二期。
+  - 评测线：当前仓库继续做独立判据和真机回归，不把 Kotlin 产品源码直接塞进现有 Python 工程。手机点击走产品侧无障碍执行器；电脑端 PocketGUI 继续只读核对。
+  - 两边均为 MIT，移植时保留原版权与许可证。opendive 包名 `inc.fun.opendive`、类名多带 `Skydive*`，对照行为即可，不整文件拷贝。
+- 第一周建议验收（尚未执行）：备用机安装 Control debug 包，打开 Clock 到秒表，Stop 能取消后续步骤；再用现有 C06 独立判据核对系统版本与深色模式，记录成功、误报完成、Stop 是否生效、P50/P90。
+- 下一位：项目负责人确认是否按 D01 开产品线。确认前不改当前 `t6-ui-router` 主线代码。C02 / C04 / C07 仍按上一条交接继续。

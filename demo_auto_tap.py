@@ -5,6 +5,8 @@ PocketGUI-VLM 真机自动点击演示脚本（含 Hybrid 无障碍树中心吸�
 
 运行方式（在 D:\\pocketgui_test\\ 的 PowerShell 中）：
     python demo_auto_tap.py
+    python demo_auto_tap.py --goal 查看系统版本
+    python demo_auto_tap.py --goal 查看系统版本 --execute
 
 核心特性：
     1. 自动截屏 + 同步导出 uiautomator 控件树（Hybrid 感知）
@@ -13,6 +15,7 @@ PocketGUI-VLM 真机自动点击演示脚本（含 Hybrid 无障碍树中心吸�
        自动吸附至所属最小可点击父控件的几何中心再执行点击
 """
 
+import argparse
 import json
 import os
 import re
@@ -128,6 +131,7 @@ def infer_on_phone(adb: str, instruction: str, threads: int = 4, max_tokens: int
     # 1. 在手机本地同步截屏 + 导出当前界面控件树
     print("\n[1/3] 正在截取手机屏幕并采集无障碍控件树...")
     run_adb(adb, "shell", "screencap", "-p", f"{REMOTE_DIR}/live_screen.png")
+    run_adb(adb, "shell", "rm", "-f", f"{REMOTE_DIR}/live_ui.xml", check=False)
     run_adb(adb, "shell", "uiautomator", "dump", f"{REMOTE_DIR}/live_ui.xml", check=False)
     ui_xml = run_adb(adb, "shell", "cat", f"{REMOTE_DIR}/live_ui.xml", check=False)
 
@@ -166,7 +170,78 @@ def infer_on_phone(adb: str, instruction: str, threads: int = 4, max_tokens: int
     return out, ui_xml
 
 
+def adb_input_text(text: str, use_adb_keyboard: bool = True, timeout: int = 8) -> None:
+    """Input text on Android (supports Chinese via ADBKeyBoard ADB_INPUT_B64 broadcast, ASCII fallback)."""
+    import base64
+    from ui_tree import adb
+
+    if use_adb_keyboard or not text.isascii():
+        b64 = base64.b64encode(text.encode("utf-8")).decode("ascii")
+        adb("shell", "am", "broadcast", "-a", "ADB_INPUT_B64", "--es", "msg", b64, timeout=timeout)
+    else:
+        safe = text.replace(" ", "%s")
+        adb("shell", "input", "text", safe, timeout=timeout)
+
+
+def run_goal(args, width: int, height: int) -> int:
+    from dataclasses import asdict
+    from llm_client import chat
+    from task_agent import SETTINGS, compile_goal, run_task
+    from ui_tree import adb, dump_xml, parse
+
+    def select(prompt, grammar):
+        return chat([{"role": "user", "content": prompt}], grammar=grammar, max_tokens=16, timeout=10)[0]
+
+    def do_shell(cmd: str) -> str:
+        return adb("shell", *cmd.split(), timeout=5).decode("utf-8", "replace")
+
+    def do_launch(pkg: str) -> None:
+        if pkg == SETTINGS:
+            adb("shell", "am", "start", "-a", "android.settings.SETTINGS", "-p", pkg, timeout=5)
+        else:
+            adb("shell", "monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1", timeout=8)
+
+    def do_scroll(bounds):
+        x1, y1, x2, y2 = bounds
+        cx = (x1 + x2) // 2
+        sy = int(y1 + (y2 - y1) * 0.78)
+        ey = int(y1 + (y2 - y1) * 0.22)
+        adb("shell", "input", "swipe", str(cx), str(sy), str(cx), str(ey), "320", timeout=8)
+
+    raw_goal = args.instruction or args.goal
+    task = compile_goal(raw_goal, shell=do_shell if args.execute else None)
+    if task is None:
+        print(json.dumps({"status": "unsupported", "instruction": raw_goal}, ensure_ascii=False, indent=2))
+        return 2
+
+    result = run_task(
+        task,
+        read=lambda: parse(dump_xml(retries=1) or ""),
+        tap=lambda x, y: adb("shell", "input", "tap", str(x), str(y), timeout=5),
+        launch=do_launch,
+        scroll=do_scroll,
+        back=lambda: adb("shell", "input", "keyevent", "4", timeout=5),
+        input_text=adb_input_text,
+        width=width, height=height, dry_run=not args.execute,
+        max_nav_retries=getattr(args, "nav_retries", 1),
+        llm_select=select if args.use_llm else None,
+    )
+    print(json.dumps(asdict(result), ensure_ascii=False, indent=2))
+    return 0 if result.status in ("ok", "dry_run") else 2
+
+
 def main():
+    from task_agent import GOALS
+
+    parser = argparse.ArgumentParser(description="PocketGUI 单步点击与多任务目标导航")
+    parser.add_argument("--goal", choices=GOALS, help="从当前页面规划预置目标，默认只预览下一步")
+    parser.add_argument("--instruction", default="", help="自然语言任务指令（如：打开深色模式 / 查看安卓版本 / 新建便签：周五交报告）")
+    parser.add_argument("--execute", action="store_true", help="执行目标导航并验证结果")
+    parser.add_argument("--use-llm", action="store_true", help="使用本地模型消歧同名候选")
+    parser.add_argument("--nav-retries", type=int, default=1, help="幂等导航点击最大尝试次数（默认 1，设为 2 可从单次吞点击恢复）")
+    args = parser.parse_args()
+    if not (args.goal or args.instruction) and (args.execute or args.use_llm):
+        parser.error("--execute 和 --use-llm 仅适用于 --goal 或 --instruction")
     adb = find_adb()
     devices = run_adb(adb, "devices")
     if "\tdevice" not in devices:
@@ -175,6 +250,8 @@ def main():
         sys.exit(1)
 
     width, height = get_screen_size(adb)
+    if args.goal or args.instruction:
+        return run_goal(args, width, height)
     print(f"已连接手机 | 屏幕分辨率: {width}x{height} | 已启用 Hybrid 控件中心吸附")
     print("提示：请保持手机屏幕常亮。输入 q 退出。\n")
 
@@ -224,4 +301,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

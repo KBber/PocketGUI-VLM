@@ -3,8 +3,12 @@
 *.bin
 *.so
 *.dll
+*.tar.gz
 adb.exe
 android_arm64_bin/
+bin_cpu/
+bin_vulkan/
+bin_opencl/
 
 # Privacy-sensitive screenshots, UI trees & raw logs (Rule 7)
 *.png
@@ -16,6 +20,17 @@ eval_logs/
 logs/
 data/
 images/
+
+# Review bundles: contain raw device reports with account names
+PocketGUI_VLM_Review_*.zip
+sonnetmade/
+
+# Android bridge: keep its manifest and resources, drop build output and signing keys
+!android/**/AndroidManifest.xml
+!android/**/res/**/*.xml
+android/**/build/
+*.apk
+*.keystore
 
 # Python caches
 __pycache__/

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">PocketGUI Bridge</string>
+    <string name="service_label">PocketGUI Bridge</string>
+    <string name="service_description">只读：把当前屏幕的控件树提供给通过 USB 调试连接的电脑。不会点击、滑动或输入，也不联网。</string>
+</resources>
