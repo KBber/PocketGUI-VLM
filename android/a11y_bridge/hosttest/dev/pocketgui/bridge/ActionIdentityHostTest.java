@@ -1,0 +1,79 @@
+package dev.pocketgui.bridge;
+
+import java.util.ArrayList;
+import java.util.List;
+
+/** Desktop checks for Hybrid-aligned identity matching. Driven by tests/test_a11y_actions.py. */
+public final class ActionIdentityHostTest {
+    public static void main(String[] args) {
+        int failed = 0;
+        failed += check("unique click", click(nodes(
+                n("pkg", "时钟", "", "[50,300][250,500]", true, true, false, false)),
+                "pkg", "时钟", "[50,300][250,500]").ok);
+        failed += check("duplicate label", "ambiguous_target".equals(click(nodes(
+                n("pkg", "时钟", "", "[50,300][250,500]", true, true, false, false),
+                n("pkg", "时钟", "", "[300,300][500,500]", true, true, false, false)),
+                "pkg", "时钟", "[50,300][250,500]").error));
+        failed += check("stale bounds", "stale_control".equals(click(nodes(
+                n("pkg", "时钟", "", "[50,300][250,500]", true, true, false, false)),
+                "pkg", "时钟", "[1,1][2,2]").error));
+        failed += check("mixed window", "mixed_window".equals(click(nodes(
+                n("pkg", "时钟", "", "[50,300][250,500]", true, true, false, false),
+                n("other", "x", "", "[0,0][10,10]", true, true, false, false)),
+                "pkg", "时钟", "[50,300][250,500]").error));
+        failed += check("password", "password_blocked".equals(click(nodes(
+                n("pkg", "密码", "", "[0,0][10,10]", true, true, false, true)),
+                "pkg", "密码", "[0,0][10,10]").error));
+        failed += check("not clickable", "not_clickable".equals(click(nodes(
+                n("pkg", "时钟", "", "[50,300][250,500]", false, true, false, false)),
+                "pkg", "时钟", "[50,300][250,500]").error));
+        failed += check("unique scroll", scroll(nodes(
+                n("pkg", "", "", "[0,0][100,100]", false, true, true, false)),
+                "pkg", "", "").ok);
+        failed += check("ambiguous scroll", "ambiguous_target".equals(scroll(nodes(
+                n("pkg", "", "", "[0,0][100,100]", false, true, true, false),
+                n("pkg", "", "", "[0,100][100,200]", false, true, true, false)),
+                "pkg", "", "").error));
+        failed += check("action id", ActionIdentity.validActionId("abcd1234")
+                && !ActionIdentity.validActionId("short")
+                && !ActionIdentity.validActionId("bad id!!"));
+        final ActionIdentity.Ledger ledger = new ActionIdentity.Ledger();
+        ledger.remember("abcd1234", "{\"performed\":true}");
+        failed += check("ledger", "{\"performed\":true}".equals(ledger.seen("abcd1234")));
+        if (failed != 0) {
+            throw new AssertionError(failed + " identity checks failed");
+        }
+        System.out.println("ok");
+    }
+
+    private static ActionIdentity.Decision click(List<ActionIdentity.Node> nodes, String pkg,
+            String label, String bounds) {
+        return ActionIdentity.uniqueClick(nodes, pkg, label, bounds);
+    }
+
+    private static ActionIdentity.Decision scroll(List<ActionIdentity.Node> nodes, String pkg,
+            String label, String bounds) {
+        return ActionIdentity.uniqueScroll(nodes, pkg, label, bounds);
+    }
+
+    private static List<ActionIdentity.Node> nodes(ActionIdentity.Node... rows) {
+        final List<ActionIdentity.Node> out = new ArrayList<>();
+        for (ActionIdentity.Node row : rows) {
+            out.add(row);
+        }
+        return out;
+    }
+
+    private static ActionIdentity.Node n(String pkg, String text, String desc, String bounds,
+            boolean clickable, boolean enabled, boolean scrollable, boolean password) {
+        return new ActionIdentity.Node(pkg, text, desc, bounds, clickable, enabled, scrollable, password);
+    }
+
+    private static int check(String name, boolean ok) {
+        if (!ok) {
+            System.err.println("FAIL " + name);
+            return 1;
+        }
+        return 0;
+    }
+}

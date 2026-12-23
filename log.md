@@ -477,3 +477,11 @@ python eval/eval_t1.py --analyze \
 - 离线：`python -X utf8 -m unittest discover -s tests` 105 项，104 通过、1 项跳过。`python android/a11y_bridge/build_apk.py` 已产出 APK。未把临时诊断脚本和 `eval_logs/` 纳入提交。
 - C05 的 30 页 × 每后端 10 次尚未跑。默认后端仍为 `uiautomator`。风险：保活依赖 USB 调试侧周期性 `am start-foreground-service`；回退可 revert 本分支提交并重装旧 APK。
 - 手机已回桌面。Cursor 释放小米 13。下一步由负责人合并 `feat/cursor-a11y`；C05 待合并后或设备再次空闲时继续。
+
+### 2026-12-23 17:27 +08:00｜Cursor｜无障碍桥原生动作接口｜离线已验证，待合并
+
+- 分支 `feat/cursor-a11y` 已快进到 `origin/main` 的 `e9e5bc2`。只读参考 `origin/feat/codex-core` 的 `hybrid_agent.py`、`hybrid_intent.py`、`docs/hybrid_offline.md`，未改 Codex 核心代码，未改其他人的日志区块。本轮未连接、未操作真机（Antigravity 17:13 起占用小米 13）。
+- 桥接升到 `0.2.0` / `versionCode 9`。新增 `click` / `scroll` / `back`：活动窗口重核包名、标签和边界，重复控件、混合窗口、过期边界、密码框拒绝执行。不声明手势能力，不接受裸坐标，不回退 `adb shell input`。`action_id` 在服务端只执行一次；回执超时返回 `unconfirmed`，只允许再 dump 判定。动作后可回读新鲜完整树。说明见 `docs/a11y_actions.md`。
+- 离线：`python -X utf8 -m unittest discover -s tests` 140 项，139 通过、1 项跳过。新增 `tests/test_a11y_actions.py` 覆盖身份编码、同一 `action_id` 重试、超时不走 ADB、`unconfirmed` 不二次点击，以及桌面 JVM 身份规则。`python android/a11y_bridge/build_apk.py` 已产出 APK。入口与改动脚本 `py_compile` 通过。
+- 未覆盖：真机点击/滚动/返回、Hybrid 实桥接入。默认后端仍为 `uiautomator`。回退可 revert 本分支动作接口提交并重装 `0.1.7` APK。
+- 下一步：负责人合并 `feat/cursor-a11y`；真机动作验收需设备空闲并另行授权。

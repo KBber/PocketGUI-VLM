@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  Read-only by design: no canPerformGestures, so this service cannot tap or swipe.
-  isAccessibilityTool stays false because this is an automation bridge, not an assistive tool;
+  No canPerformGestures: actions are node ACTION_CLICK / scroll and GLOBAL_ACTION_BACK,
+  never raw coordinate gestures. isAccessibilityTool stays false because this is an automation bridge;
   views an app marks accessibilityDataSensitive are therefore invisible to it (Android 14+).
   flagIncludeNotImportantViews matches `uiautomator dump` without the compressed option.
 -->

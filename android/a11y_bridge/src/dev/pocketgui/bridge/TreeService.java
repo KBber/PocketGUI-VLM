@@ -11,8 +11,8 @@ import android.os.SystemClock;
 import android.view.accessibility.AccessibilityEvent;
 
 /**
- * Read-only accessibility service: exposes the UI tree and a change counter to the computer over the
- * bridge socket. It declares no gesture capability and performs no actions on nodes.
+ * Accessibility bridge: exposes the UI tree and executes identity-checked node actions.
+ * It declares no gesture capability and never injects raw coordinates.
  */
 public final class TreeService extends AccessibilityService {
     private static volatile boolean connected;
@@ -23,6 +23,7 @@ public final class TreeService extends AccessibilityService {
     private long lastEventUptime;
     private volatile long connectedAtUptime;
     private BridgeServer server;
+    private final ActionIdentity.Ledger actionLedger = new ActionIdentity.Ledger();
     private static final int FG_ID = 1;
     private static final String FG_CHANNEL = "pocketgui_bridge";
 
@@ -145,6 +146,30 @@ public final class TreeService extends AccessibilityService {
     TreeDumper.Result dump(boolean allWindows, boolean fresh, int maxNodes, long budgetMs, int prefetch) {
         synchronized (dumpLock) {
             return new TreeDumper(this, allWindows, fresh, maxNodes, budgetMs, prefetch).dump();
+        }
+    }
+
+    ActionExecutor.Outcome click(String pkg, String label, String bounds, String actionId,
+            long timeoutMs, boolean readback) throws org.json.JSONException, InterruptedException {
+        synchronized (dumpLock) {
+            return new ActionExecutor(this, actionLedger)
+                    .click(pkg, label, bounds, actionId, timeoutMs, readback);
+        }
+    }
+
+    ActionExecutor.Outcome scroll(String pkg, String label, String bounds, String direction,
+            String actionId, long timeoutMs, boolean readback)
+            throws org.json.JSONException, InterruptedException {
+        synchronized (dumpLock) {
+            return new ActionExecutor(this, actionLedger)
+                    .scroll(pkg, label, bounds, direction, actionId, timeoutMs, readback);
+        }
+    }
+
+    ActionExecutor.Outcome back(String pkg, String actionId, long timeoutMs, boolean readback)
+            throws org.json.JSONException, InterruptedException {
+        synchronized (dumpLock) {
+            return new ActionExecutor(this, actionLedger).back(pkg, actionId, timeoutMs, readback);
         }
     }
 
