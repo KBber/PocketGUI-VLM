@@ -425,6 +425,22 @@ python eval/eval_t1.py --analyze \
 - 现场只读观察：桥接包已安装，`pidof` 无进程，无障碍 Bound services 为空。未 enable，避免打断 Codex 的 C06。
 - 离线先做：把 ping 与 dump 的线程和耗时拆开，补 C02 探针脚本；等 Codex 在其日志登记释放后再复测桌面、设置、抖音、小红书各 20 次。
 
+### 2026-12-23 15:46 +08:00｜Antigravity｜C07 正式 E0 数据集（180 独立负例）+ C08 20 图视觉对照工具 + B03 候选配置｜离线已验证，待真机空闲跑实测
+
+- 工作目录与分支：`D:\pocketgui_antigravity`（`feat/antigravity-vlm` → `main`），全程未触碰共享小米 13（避免与 Cursor C02/C05 及 Codex C06/M4 冲突）。
+- 交付内容：
+  1. **C07 正式 E0 基准集**（`eval/e0_benchmark.jsonl`）：共 **360 条**唯一标注样例（**180 正例 + 180 独立负例**，`intent / candidate / topic` 各 60 正 + 60 负），覆盖超范围请求、高危敏感操作、缺失控件、重名歧义、广告/直播引流、缺关键约束与提示词注入；
+  2. **C07 统计门禁升级**（`eval/e0_text.py`）：新增精确单侧 95% Clopper-Pearson 上界 `binomial_upper_bound_95()`、`overall` 汇总、`--warmup` 预热参数与 `c07_gate_pass` 自动判定（要求 `negative_n >= 150` 且 `false_accept_ci95_upper <= 0.02`；0/180 误接受时上界为 `0.0165 ≤ 0.02`，1/180 即为 `0.0261 > 0.02` 拒绝放行）；`--use-llm` 保持默认关闭；
+  3. **C08 固定 20 图 CPU/OpenCL 视觉对照工具**（`eval/bench_c08_vision.py`）：固定 `temperature=0`、`cache_prompt=False`、`max_tokens=160`、`--warmup`、manifest SHA256 锁定，内置乱码检测（空输出、`\ufffd`、控制字符、重复循环）、复用 `scoring.is_hit`、输出 JSON 与 `--compare` 配对 Markdown 报告（含命中率、乱码率、Wall/Prompt/Decode P50/P90、RSS 与归一化坐标欧氏距离中位数）；
+  4. **B03 候选权重与推理配置清单**（`scripts/b03_candidates.json`）：锁定 `pocketgui-3b-q4_k_m` CPU 基线、`pocketgui-3b-q4_0` OpenCL 候选及 `qwen2.5-1.5b-instruct-q4_k_m` / `qwen2.5-vl-3b-base` 文本路由对照配置与门禁；
+  5. **单元测试**（`tests/test_e0_c07_c08.py`）：新增 5 项单测覆盖数据集完整性、95% 上界门禁、乱码检测、manifest/报告生成与 B03 配置校验。
+- 测试证据：
+  - `python -X utf8 eval/e0_text.py --data eval/e0_benchmark.jsonl`：`intent/candidate/topic` 各 120 条（pos=60, neg=60），`overall: 360 (pos=180, neg=180, c07_min_neg_ok=True)`；
+  - `python -X utf8 -m unittest discover -s tests`：**102 项通过**（1 项因隔离目录无本地 `ui.xml` 跳过）。
+- 风险与回退：纯新增评测集/脚本与向后兼容的 `e0_text.py` 指标扩展，未改动 `social_agent.py` / `task_agent.py` / `ui_tree.py` / `a11y_bridge.py`；回退只需 `git revert <SHA>`。
+- 待合并信息：`feat/antigravity-vlm` → `main` | PR 比较链接：[feat/antigravity-vlm → main](https://github.com/KBber/PocketGUI-VLM/compare/main...feat/antigravity-vlm?expand=1)（待项目负责人审查合并，禁止直推 `main`）。
+- 下一位 / 真机协调：待 Cursor 与 Codex 释放小米 13 后，Antigravity 申请占用真机执行 C07（`e0_benchmark.jsonl` 对比微调 3B vs 基座/1.5B）与 C08（20 图 CPU vs OpenCL 实测），并将通过门禁的候选配置交 Codex 整任务回放。
+
 ### 2026-12-23 15:51 +08:00｜Codex｜C06 设置真机通过，M4 离线通过｜小米 13 已释放
 
 - **交接** [feat/codex-core → main](https://github.com/KBber/PocketGUI-VLM/compare/main...feat/codex-core?expand=1)，代码及测试提交 `95f1773ba3338d07656c7202c04fa96a36d7dc70`，本条日志另提交，由负责人审查合并。未经另行授权不执行真实便签和抖音操作。
