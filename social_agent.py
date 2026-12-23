@@ -50,6 +50,7 @@ from ui_tree import (  # noqa: E402
     foreground_package,
     norm,
     parse,
+    ui_backend as configured_ui_backend,
 )
 
 APP_PACKAGE_MAP = {
@@ -91,15 +92,98 @@ def tap_point(x: int, y: int, dry_run: bool = False) -> None:
         adb("shell", "input", "tap", str(x), str(y))
 
 
+def _resolve_backend(ui_backend: Optional[str] = None) -> str:
+    if ui_backend:
+        b = ui_backend.strip().lower()
+        if b not in ("uiautomator", "a11y"):
+            raise ValueError(f"Unsupported ui_backend: {ui_backend!r}")
+        return b
+    return configured_ui_backend()
+
+
+def _dump_tree(retries: int = 2, ui_backend: Optional[str] = None) -> Optional[str]:
+    if _resolve_backend(ui_backend) == "a11y":
+        import a11y_bridge
+        return a11y_bridge.dump_xml(retries=retries, windows="active", fresh=True)
+    return dump_xml(retries=retries)
+
+
+def _click_node(
+    node: Node,
+    nodes: Sequence[Node],
+    pkg: str,
+    width: int,
+    height: int,
+    dry_run: bool = False,
+    ui_backend: Optional[str] = None,
+) -> Tuple[bool, str]:
+    """Dispatch click via `a11y_bridge.click` (no raw XY fallback) when backend=='a11y', else `tap_point`."""
+    if dry_run:
+        return True, "dry_run"
+    if _resolve_backend(ui_backend) != "a11y":
+        tap_point(*node.center)
+        return True, "adb_tap"
+    from a11y_executor import A11yActionRejected, A11yReceiptUncertain, click_node_a11y
+
+    try:
+        res = click_node_a11y(node, nodes, width, height, expected_pkg=pkg, readback=False)
+        return True, str(res.get("status") or "a11y_clicked")
+    except A11yActionRejected as exc:
+        return False, f"a11y_{exc.reason}"
+    except A11yReceiptUncertain:
+        # Action may have fired on device; caller must observe state rather than re-clicking.
+        return True, "a11y_unconfirmed"
+
+
+def _advance_page(
+    nodes: Sequence[Node],
+    pkg: str,
+    width: int,
+    height: int,
+    dry_run: bool = False,
+    ui_backend: Optional[str] = None,
+) -> Tuple[bool, str]:
+    """Advance feed/grid: `a11y_bridge.scroll(forward)` under `a11y`, `human_swipe_next` under `uiautomator`."""
+    if dry_run:
+        return True, "dry_run_scroll"
+    if _resolve_backend(ui_backend) != "a11y":
+        human_swipe_next(width, height)
+        return True, "adb_swipe"
+    from a11y_executor import A11yActionRejected, A11yReceiptUncertain, scroll_nodes_a11y
+
+    try:
+        res = scroll_nodes_a11y(nodes, expected_pkg=pkg, direction="forward", readback=False)
+        return True, str(res.get("status") or "a11y_scrolled")
+    except (A11yActionRejected, A11yReceiptUncertain) as exc:
+        return False, f"a11y_scroll_{getattr(exc, 'reason', str(exc))}"
+
+
+def _navigate_back(pkg: str, dry_run: bool = False, ui_backend: Optional[str] = None) -> bool:
+    """Navigate back: `a11y_bridge.back` under `a11y`, `keyevent 4` under `uiautomator`."""
+    if dry_run:
+        return True
+    if _resolve_backend(ui_backend) != "a11y":
+        adb("shell", "input", "keyevent", "4", timeout=5)
+        return True
+    from a11y_executor import A11yActionRejected, A11yReceiptUncertain, back_a11y
+
+    try:
+        back_a11y(expected_pkg=pkg, readback=False)
+        return True
+    except (A11yActionRejected, A11yReceiptUncertain):
+        return False
+
+
 def dump_xml_safe(
     pkg: Optional[str],
     width: int,
     height: int,
     dry_run: bool = False,
+    ui_backend: Optional[str] = None,
 ) -> Optional[str]:
     """Read UI XML without any blind taps or side effects."""
     del pkg, width, height, dry_run
-    return dump_xml(retries=2)
+    return _dump_tree(retries=2, ui_backend=ui_backend)
 
 
 def dumpsys_foreground_package() -> Optional[str]:
@@ -180,9 +264,11 @@ def perform_search(
     width: int,
     height: int,
     dry_run: bool = False,
+    ui_backend: Optional[str] = None,
 ) -> Tuple[bool, str]:
     """Open the in-app search bar, type query, and submit search (safe & reversible)."""
-    xml = dump_xml()
+    backend = _resolve_backend(ui_backend)
+    xml = _dump_tree(ui_backend=backend)
     if not xml:
         return False, "dump_failed"
     nodes = parse(xml)
@@ -199,12 +285,14 @@ def perform_search(
         verdict = guard({"action": "click", "reversible": True}, entry, pkg, allowed_pkgs={pkg})
         if verdict != "allow":
             return False, f"guard_{verdict}"
-        print(f"[Search] 点击搜索入口 -> {entry.center} (dry_run={dry_run})")
+        print(f"[Search] 点击搜索入口 -> {entry.center} (dry_run={dry_run}, backend={backend})")
         if dry_run:
             return True, "dry_run_search"
-        tap_point(*entry.center, dry_run=False)
+        ok_click, click_msg = _click_node(entry, nodes, pkg, width, height, dry_run=False, ui_backend=backend)
+        if not ok_click:
+            return False, f"search_entry_{click_msg}"
         time.sleep(1.4)
-        nodes = parse(dump_xml() or "")
+        nodes = parse(_dump_tree(ui_backend=backend) or "")
         if foreground_package(nodes) != pkg:
             return False, "left_app_after_search_entry"
         edit_box = adapter.find_search_input(nodes, width, height)
@@ -214,7 +302,9 @@ def perform_search(
 
     # Step 2: Focus EditText if needed, then type query
     if not edit_box.flag("focused") and not dry_run:
-        tap_point(*edit_box.center, dry_run=False)
+        ok_focus, focus_msg = _click_node(edit_box, nodes, pkg, width, height, dry_run=False, ui_backend=backend)
+        if not ok_focus:
+            return False, f"search_focus_{focus_msg}"
         time.sleep(0.5)
 
     ok_in, mode = input_search_text(query, dry_run=dry_run)
@@ -224,16 +314,21 @@ def perform_search(
         return True, "dry_run_search"
 
     time.sleep(0.6)
-    # Step 3: Tap '搜索' submit button if present, else press Enter
-    nodes2 = parse(dump_xml() or "")
+    # Step 3: Tap '搜索' submit button if present, else press Enter (in uiautomator mode only)
+    nodes2 = parse(_dump_tree(ui_backend=backend) or "")
     submit = adapter.find_search_submit(nodes2, width, height)
     if submit is not None:
         verdict = guard({"action": "click", "reversible": True}, submit, pkg, allowed_pkgs={pkg})
         if verdict == "allow":
             print(f"[Search] 输入「{query}」({mode}) -> 点击搜索按钮 {submit.center}")
-            tap_point(*submit.center, dry_run=False)
+            ok_sub, sub_msg = _click_node(submit, nodes2, pkg, width, height, dry_run=False, ui_backend=backend)
+            if not ok_sub:
+                return False, f"search_submit_{sub_msg}"
             time.sleep(2.5)
             return True, f"searched:{mode}:button"
+
+    if backend == "a11y":
+        return False, "search_submit_not_found_a11y"
 
     print(f"[Search] 输入「{query}」({mode}) -> 发送回车键")
     adb("shell", "input", "keyevent", "66", timeout=8)
@@ -242,7 +337,7 @@ def perform_search(
     # Douyin/Kuaishou search results page is often a 2-column grid lacking the right-side save button
     # until entering a full-screen video player. Never blind-tap fixed coordinates when unreadable.
     if pkg in ("com.ss.android.ugc.aweme", "com.smile.gifmaker"):
-        res_xml = dump_xml(retries=2)
+        res_xml = _dump_tree(retries=2, ui_backend=backend)
         if not res_xml:
             return False, "search_results_unreadable"
         res_nodes = parse(res_xml)
@@ -268,7 +363,9 @@ def perform_search(
         if verdict != "allow":
             return False, f"guard_{verdict}"
         print(f"[Search] 抖音搜索结果页点进首张双列视频卡 -> {best_card.center}")
-        tap_point(*best_card.center, dry_run=False)
+        ok_card, card_msg = _click_node(best_card, res_nodes, pkg, width, height, dry_run=False, ui_backend=backend)
+        if not ok_card:
+            return False, f"search_card_{card_msg}"
         time.sleep(1.5)
         return True, f"searched:{mode}:enter_video"
 
@@ -357,11 +454,11 @@ def _player_controls(nodes, width, height):
     )
 
 
-def _read_browse_page(pkg, width, height, dry_run):
+def _read_browse_page(pkg, width, height, dry_run, ui_backend: Optional[str] = None):
     """One bounded re-read for a missing tree. Package evidence alone never authorizes a swipe."""
     for attempt in range(2):
         try:
-            nodes = parse(dump_xml_safe(pkg, width, height, dry_run=dry_run) or "")
+            nodes = parse(dump_xml_safe(pkg, width, height, dry_run=dry_run, ui_backend=ui_backend) or "")
         except (OSError, subprocess.SubprocessError):
             nodes = []
         if nodes:
@@ -375,8 +472,8 @@ def _read_browse_page(pkg, width, height, dry_run):
     return [], "unreadable"
 
 
-def _browse_page(pkg, width, height, dry_run):
-    nodes, error = _read_browse_page(pkg, width, height, dry_run)
+def _browse_page(pkg, width, height, dry_run, ui_backend: Optional[str] = None):
+    nodes, error = _read_browse_page(pkg, width, height, dry_run, ui_backend=ui_backend)
     if error or foreground_package(nodes) != APP_PACKAGE_MAP["抖音"]:
         return nodes, error
     panel = _comment_panel(nodes, width, height)
@@ -385,15 +482,16 @@ def _browse_page(pkg, width, height, dry_run):
     if dry_run or panel != "empty":
         return [], "comment_needs_human"
     pkg = APP_PACKAGE_MAP["抖音"]
-    fresh, error = _read_browse_page(pkg, width, height, dry_run)
+    fresh, error = _read_browse_page(pkg, width, height, dry_run, ui_backend=ui_backend)
     if error or _comment_panel(fresh, width, height) != "empty":
         return [], error or "comment_changed"
     try:
-        adb("shell", "input", "keyevent", "4", timeout=5)
+        if not _navigate_back(pkg, dry_run=False, ui_backend=ui_backend):
+            return [], "back_unconfirmed"
     except (OSError, subprocess.SubprocessError):
         return [], "back_unconfirmed"
     time.sleep(0.6)
-    feed, error = _read_browse_page(pkg, width, height, dry_run)
+    feed, error = _read_browse_page(pkg, width, height, dry_run, ui_backend=ui_backend)
     if error or _comment_panel(feed, width, height) != "none" or not _player_controls(feed, width, height):
         return [], error or "back_unconfirmed"
     return feed, "comment_recovered"
@@ -407,8 +505,10 @@ def save_current_item(
     height: int,
     dry_run: bool,
     allow_ambiguous_save: bool = False,
+    ui_backend: Optional[str] = None,
 ) -> str:
     """Recheck content and button before a toggle, then verify without retrying the tap."""
+    backend = _resolve_backend(ui_backend)
     if decision.point is None:
         return "save_button_not_found"
     if pkg == APP_PACKAGE_MAP["抖音"]:
@@ -425,27 +525,27 @@ def save_current_item(
 
     adapter = get_adapter(pkg)
 
-    def observe_button() -> Optional[Node]:
+    def observe_button() -> Tuple[Optional[Node], Sequence[Node]]:
         try:
-            nodes = parse(dump_xml(retries=2) or "")
+            nodes = parse(_dump_tree(retries=2, ui_backend=backend) or "")
         except (OSError, subprocess.SubprocessError):
-            return None
+            return None, ()
         if not _same_app(nodes, pkg) or not adapter.is_detail_page(nodes, width, height):
-            return None
+            return None, nodes
         if pkg == APP_PACKAGE_MAP["抖音"] and _comment_panel(nodes, width, height) != "none":
-            return None
+            return None, nodes
         current = adapter.parse_feed_item(nodes, width, height)
         if current.is_ad or current.is_live:
-            return None
+            return None, nodes
         if (current.author, current.title, current.caption) != (item.author, item.title, item.caption):
-            return None
+            return None, nodes
         hits = [
             node for node in candidates(nodes, width, height)
             if node.attr.get("package") == pkg and node.contains(*decision.point) and _save_control(node)
         ]
-        return hits[0] if len(hits) == 1 else None
+        return (hits[0], nodes) if len(hits) == 1 else (None, nodes)
 
-    button = observe_button()
+    button, fresh_nodes = observe_button()
     if not button:
         return "stale_target"
     btn_st = save_state(button)
@@ -457,12 +557,14 @@ def save_current_item(
     if verdict != "allow":
         return f"guard_{verdict}"
     try:
-        tap_point(*decision.point)
+        ok_click, click_msg = _click_node(button, fresh_nodes, pkg, width, height, dry_run=False, ui_backend=backend)
+        if not ok_click:
+            return click_msg
     except (OSError, subprocess.SubprocessError):
         # The device may already have applied the toggle. Only read back.
         pass
     time.sleep(0.6)
-    after = observe_button()
+    after, _ = observe_button()
     if is_already_saved(after):
         return "saved"
     return "save_unconfirmed"
@@ -519,9 +621,12 @@ def judge_content_llm(
     return save, reason, round(wall_s * 1000.0, 1)
 
 
-def open_app_if_requested(app_name: str, width: int, height: int, dry_run: bool) -> bool:
+def open_app_if_requested(
+    app_name: str, width: int, height: int, dry_run: bool, ui_backend: Optional[str] = None,
+) -> bool:
     """Open target app via L1 UI tree on home screen (or monkey launch fallback if not on current page)."""
-    xml = dump_xml()
+    backend = _resolve_backend(ui_backend)
+    xml = _dump_tree(ui_backend=backend)
     if xml:
         nodes = parse(xml)
         pkg = foreground_package(nodes)
@@ -530,14 +635,15 @@ def open_app_if_requested(app_name: str, width: int, height: int, dry_run: bool)
             print(f"[Open] 已在目标 App ({app_name} / {pkg}) 内，无需重新打开。")
             return True
         dec = decide(f"打开{app_name}", app_name, nodes, width, height)
-        if pkg == "com.miui.home" and dec.layer == "tree_rule" and dec.point is not None:
+        if pkg == "com.miui.home" and dec.layer == "tree_rule" and dec.point is not None and dec.node is not None:
             verdict = guard({"action": "click", "reversible": True}, dec.node, pkg)
             if verdict == "allow":
-                print(f"[Open] L1 命中桌面图标「{app_name}」-> {dec.point} (dry_run={dry_run})")
-                tap_point(dec.point[0], dec.point[1], dry_run=dry_run)
-                if not dry_run:
-                    time.sleep(3.0)
-                return True
+                print(f"[Open] L1 命中桌面图标「{app_name}」-> {dec.point} (dry_run={dry_run}, backend={backend})")
+                ok_open, _ = _click_node(dec.node, nodes, pkg, width, height, dry_run=dry_run, ui_backend=backend)
+                if ok_open:
+                    if not dry_run:
+                        time.sleep(3.0)
+                    return True
     # Direct package launch fallback (reliable even if app icon is on another launcher page)
     target_pkg = APP_PACKAGE_MAP.get(app_name)
     if target_pkg:
@@ -565,8 +671,15 @@ def main() -> None:
     p.add_argument("--dry-run", action="store_true", help="Inspect & log decisions without tapping or swiping")
     p.add_argument("--list-only", action="store_true", help="Curate matching items into candidate list without clicking save")
     p.add_argument("--allow-ambiguous-save", action="store_true", help="Allow ambiguous controls outside Douyin; success still requires explicit saved state")
+    p.add_argument(
+        "--ui-backend",
+        choices=("uiautomator", "a11y"),
+        default=configured_ui_backend(),
+        help="UI tree & native action backend (default from POCKETGUI_UI_BACKEND or uiautomator)",
+    )
     p.add_argument("--log", default="", help="Optional JSONL log path")
     args = p.parse_args()
+    backend = _resolve_backend(args.ui_backend)
 
     keywords = [k.strip() for k in args.keywords.split(",") if k.strip()]
     if not keywords and args.search.strip() and not (args.use_llm and args.topic):
@@ -580,15 +693,17 @@ def main() -> None:
             raise SystemExit(f"llama-server 未就绪 ({args.base_url}): {msg}\n请先启动常驻服务，或仅用 --keywords 模式。")
 
     width, height = get_screen_size()
-    print(f"已连接设备 | 分辨率={width}x{height} | dry_run={args.dry_run} | max_videos={args.max_videos}")
+    print(f"已连接设备 | 分辨率={width}x{height} | backend={backend} | dry_run={args.dry_run} | max_videos={args.max_videos}")
 
-    if args.app and not open_app_if_requested(args.app, width, height, dry_run=args.dry_run):
+    if args.app and not open_app_if_requested(args.app, width, height, dry_run=args.dry_run, ui_backend=backend):
         return
     target_pkg = APP_PACKAGE_MAP.get(args.app)
 
     if args.search.strip():
-        cur_pkg = target_pkg or foreground_package(parse(dump_xml() or ""))
-        ok_s, msg_s = perform_search(args.search.strip(), cur_pkg, width, height, dry_run=args.dry_run)
+        cur_pkg = target_pkg or foreground_package(parse(_dump_tree(ui_backend=backend) or ""))
+        ok_s, msg_s = perform_search(
+            args.search.strip(), cur_pkg, width, height, dry_run=args.dry_run, ui_backend=backend,
+        )
         if not ok_s:
             hint = (
                 "\n提示：当前设备未安装 ADBKeyBoard，中文搜索需先安装 ADBKeyBoard.apk，或改用英文关键词（如 --search Claude）。"
@@ -624,7 +739,7 @@ def main() -> None:
     with log_path.open("w", encoding="utf-8") as wf:
         for idx in range(1, args.max_videos + 1):
             t_step0 = time.perf_counter()
-            nodes, event = _browse_page(target_pkg, width, height, args.dry_run)
+            nodes, event = _browse_page(target_pkg, width, height, args.dry_run, ui_backend=backend)
             if not nodes:
                 stop_reason = event
                 wf.write(json.dumps({"step": idx, "package": target_pkg, "action_taken": "stop",
@@ -662,26 +777,32 @@ def main() -> None:
                     if args.dry_run or args.list_only:
                         action_taken = "dry_run_card" if args.dry_run else "curated_list"
                     else:
-                        tap_point(*matched_card.center, dry_run=False)
-                        time.sleep(1.8)
-                        d_nodes = parse(dump_xml() or "")
-                        if foreground_package(d_nodes) == pkg and adapter.is_detail_page(d_nodes, width, height):
-                            d_item = adapter.parse_feed_item(d_nodes, width, height)
-                            save_decision = find_save_button(
-                                d_nodes, width, height,
-                                llm_select=llm_select,
-                                vision_ground=vision_ground if args.enable_vision else None,
-                            )
-                            action_taken = save_current_item(
-                                d_item, pkg, save_decision, width, height, False,
-                                allow_ambiguous_save=args.allow_ambiguous_save,
-                            )
-                            if action_taken == "saved":
-                                saved_count += 1
-                            adb("shell", "input", "keyevent", "4")
-                            time.sleep(1.0)
+                        ok_card, card_msg = _click_node(
+                            matched_card.node, nodes, pkg, width, height, dry_run=False, ui_backend=backend,
+                        )
+                        if not ok_card:
+                            action_taken = card_msg
                         else:
-                            action_taken = "detail_not_opened"
+                            time.sleep(1.8)
+                            d_nodes = parse(_dump_tree(ui_backend=backend) or "")
+                            if foreground_package(d_nodes) == pkg and adapter.is_detail_page(d_nodes, width, height):
+                                d_item = adapter.parse_feed_item(d_nodes, width, height)
+                                save_decision = find_save_button(
+                                    d_nodes, width, height,
+                                    llm_select=llm_select,
+                                    vision_ground=vision_ground if args.enable_vision else None,
+                                )
+                                action_taken = save_current_item(
+                                    d_item, pkg, save_decision, width, height, False,
+                                    allow_ambiguous_save=args.allow_ambiguous_save,
+                                    ui_backend=backend,
+                                )
+                                if action_taken == "saved":
+                                    saved_count += 1
+                                _navigate_back(pkg, dry_run=False, ui_backend=backend)
+                                time.sleep(1.0)
+                            else:
+                                action_taken = "detail_not_opened"
 
                 step_ms = round((time.perf_counter() - t_step0) * 1000.0, 1)
                 rec = {
@@ -706,7 +827,10 @@ def main() -> None:
                 if idx < args.max_videos and matched_card is None:
                     if not args.dry_run:
                         time.sleep(random.uniform(args.min_dwell, args.max_dwell))
-                    human_swipe_next(width, height, dry_run=args.dry_run)
+                    ok_adv, adv_msg = _advance_page(nodes, pkg, width, height, dry_run=args.dry_run, ui_backend=backend)
+                    if not ok_adv:
+                        stop_reason = adv_msg
+                        break
                     if not args.dry_run:
                         time.sleep(1.0)
                 continue
@@ -750,6 +874,7 @@ def main() -> None:
                     action_taken = save_current_item(
                         item, pkg, save_decision, width, height, args.dry_run,
                         allow_ambiguous_save=args.allow_ambiguous_save,
+                        ui_backend=backend,
                     )
                     if action_taken == "saved":
                         saved_count += 1
@@ -778,13 +903,15 @@ def main() -> None:
                 stop_reason = action_taken
             elif idx < args.max_videos and not args.dry_run:
                 time.sleep(random.uniform(args.min_dwell, args.max_dwell))
-                fresh, event = _browse_page(target_pkg, width, height, False)
+                fresh, event = _browse_page(target_pkg, width, height, False, ui_backend=backend)
                 if not fresh:
                     stop_reason = event
                 else:
                     rec["recovery"] = event or rec["recovery"]
                     try:
-                        human_swipe_next(width, height)
+                        ok_adv, adv_msg = _advance_page(fresh, pkg, width, height, dry_run=False, ui_backend=backend)
+                        if not ok_adv:
+                            stop_reason = adv_msg
                     except (OSError, subprocess.SubprocessError):
                         stop_reason = "swipe_unconfirmed"
                     time.sleep(0.9)

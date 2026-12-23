@@ -531,3 +531,24 @@ python eval/eval_t1.py --analyze \
   2. 视觉兜底（L3）：当前速度优先选 `pocketgui-3b-q4_k_m` CPU（59.4 s），内存受限优先选 OpenCL（1.91 GB、0 乱码）；下一步在 Colab 导出 `pocketgui-3b-q4_0.gguf` 跑 OpenCL 提速复测。
 - **改动与测试**：仅修复 `eval/bench_c08_vision.py` 调用 `infer_gui()` 参数与 JPEG MIME，更新 `scripts/b03_candidates.json` 与 `log.md`，未触碰 `task_agent.py` / `social_agent.py` / `a11y_bridge.py`；全套单测复跑通过。
 - **待合并信息**：`feat/antigravity-vlm` → `main` | PR 链接：[feat/antigravity-vlm → main](https://github.com/KBber/PocketGUI-VLM/compare/main...feat/antigravity-vlm?expand=1)（回退方式：`git revert <SHA>`）。
+
+### 2026-12-24 00:58 +08:00｜Antigravity｜方向 1（a11y_bridge v0.2.1 全主流程接入）+ 方向 2（B03 文本/视觉训练导出全链路代码）｜离线已验证，待明日真机与 Colab 实测
+
+- **范围**：按项目负责人夜间指令「只写代码，1+2 都做，实验与测试明日执行」，在 `D:\pocketgui_antigravity`（`feat/antigravity-vlm`，基线 `ea6b40d`）一次性完成两条主线的全部工程代码与离线回归单测，全程未触碰真机或启动 Colab 会话。
+- **方向 1（P0 · 无障碍桥 `a11y_bridge` v0.2.1 主流程全量打通与 C07 加密门禁）**：
+  1. **Android 桥复合行与屏幕裁剪对齐（`0.2.1` / `versionCode 10`）**：修复 `ActionExecutor.java` 与 `ActionIdentity.java` 在真机 HyperOS 复合点击行（父 `LinearLayout[clickable=true, text=""]` 包裹非可点子 `TextView[text="我的设备"]`）上无法匹配标签及未做屏幕显示边界 `rect.intersect(0, 0, width, height)` 裁剪导致 `stale_control` 的问题；`ActionIdentityHostTest.java` 新增 3 项复合行断言，`build_apk.py` 离线签名打包通过。
+  2. **统一身份核验执行器（`a11y_executor.py`）**：封装 `A11ySession`、`resolve_click_for_node`、`resolve_click_at_point`、`scroll_nodes_a11y`、`back_a11y`，严格保证同会话不混用 `uiautomator dump`、绝不回退 `adb shell input tap/swipe/keyevent`、对 `status="unconfirmed"`（`performed=True, changed=False`）绝不二次点击、对重名/跨窗/密码框/非可点目标在发包前显式拦截。
+  3. **三大主入口可选接入**：
+     - `hybrid_agent.py` + `hybrid_intent.py`：新增 `live_a11y_bridge()` 与 `--live-a11y`（支持滚动/返回扩展且兼容 4 参数旧签名）；新增 `verify_c07_gate()` / `make_c07_http_router()` / `--c07-report`，强制核对 `eval/e0_benchmark.jsonl` 的 SHA-256、`negative_n >= 150`、`errors == 0`、`false_accept_ci95_upper <= 0.02` 与 `c07_gate_pass == True` 后才放行 `TextRouter`，默认仍保持离线与 `c07_gate_closed`。
+     - `demo_auto_tap.py`：新增 `--ui-backend {uiautomator,a11y}`（默认兼容 `POCKETGUI_UI_BACKEND` 或 `uiautomator`），`a11y` 模式下 `run_goal` 与单步树采集均走 `a11y_bridge`。
+     - `social_agent.py`：新增 `--ui-backend {uiautomator,a11y}`，`a11y` 模式下搜索、瀑布流进退、评论面板返回、收藏点击与翻页滚动全部走 `a11y_bridge` 原生动作接口。
+- **方向 2（P1 · B03-Text 1.5B 拒答校准路由 + B03-Vision Q4_0 OpenCL 全链路管线）**：
+  1. **零泄漏三方言数据生成器（`scripts/build_b03_text_data.py`）**：确定性产出 `train=1082`（pos=452, neg=630, `neg_ratio=58.23%`）与领域隔离 `val=192`（pos=78, neg=114, `neg_ratio=59.38%`），覆盖 `e0_intent / e0_candidate / e0_topic / social_save / router_select` 全部运行时方言，离线审计相对 `eval/e0_benchmark.jsonl` 与 `eval/e0_smoke.jsonl` **`leakage_hits = 0`**。
+  2. **Colab 一键训练与 GGUF 导出器（`scripts/run_b03.py`）**：支持 `--stage all|text|vision` 与 `--dry-run`，默认启用 `USE_HF=1`、`HF_HUB_ENABLE_HF_TRANSFER=1` 与本地 `/content` SSD 构建，自动微调合并 `Qwen/Qwen2.5-1.5B-Instruct` 导出 `pocketgui-router-1.5b-{q4_k_m,q4_0}.gguf`（含 Colab 本机 C07 预检），并导出 3B 视觉模型 `pocketgui-3b-q4_0.gguf` + `mmproj-q8_0.gguf` 与 `SHA256SUMS.txt`。
+  3. **端侧服务启动器与评测升级（`scripts/start_phone_server.py`、`eval/bench_c08_vision.py`、`scripts/b03_candidates.json`）**：`start_phone_server.py` 新增 `--backend opencl`（自动挂载 `/vendor/lib64`）、`--no-mmproj` 纯文本模式、`-np 1` 单槽省内存及防 Windows PowerShell 管道挂起的脱离式脚本启动；`bench_c08_vision.py` 支持 `--mmproj-tag` 对照表标注。
+- **离线验证证据**：
+  - `python -X utf8 scripts/build_b03_text_data.py`：`leakage_hits=0`（产物写于 `.gitignore` 忽略的 `eval_logs/b03_data`）；
+  - `python -X utf8 android/a11y_bridge/build_apk.py`：成功产出 `pocketgui-bridge.apk`（33,235 bytes，`apksigner verify` 通过）；
+  - `python -X utf8 -m unittest discover -s tests`：**169 项测试（168 通过、1 跳过、0 失败）**，含新增 `tests/test_a11y_wiring.py` 与 `tests/test_b03_pipeline.py` 共 10 个综合测试方法及桌面 JVM `ActionIdentityHostTest`；
+  - `git diff --check` 与全模块 `py_compile` 均零告警通过。
+- **待合并与明日执行清单**：`feat/antigravity-vlm` → `main` | PR 链接：[feat/antigravity-vlm → main](https://github.com/KBber/PocketGUI-VLM/compare/main...feat/antigravity-vlm?expand=1)（回退方式：`git revert <SHA>`）。明日接机/开 Colab 后依次执行：① 安装 `0.2.1` 桥接 APK 跑 `demo_auto_tap.py / hybrid_agent.py / social_agent.py` 的 `a11y` 真机验收与 C05；② Colab 跑 `scripts/run_b03.py --stage all`；③ 小米 13 跑 B03 1.5B C07 门禁与 3B `Q4_0` OpenCL C08 提速对照。

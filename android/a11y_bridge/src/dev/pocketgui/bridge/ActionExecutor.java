@@ -1,8 +1,11 @@
 package dev.pocketgui.bridge;
 
 import android.accessibilityservice.AccessibilityService;
+import android.graphics.Point;
 import android.graphics.Rect;
+import android.hardware.display.DisplayManager;
 import android.os.Build;
+import android.view.Display;
 import android.view.accessibility.AccessibilityNodeInfo;
 
 import org.json.JSONException;
@@ -168,6 +171,7 @@ final class ActionExecutor {
 
     private Snapshot snapshot() {
         final Snapshot snap = new Snapshot();
+        readDisplay(snap);
         if (Build.VERSION.SDK_INT >= 33) {
             svc.clearCache();
         }
@@ -183,12 +187,62 @@ final class ActionExecutor {
         return snap;
     }
 
+    private void readDisplay(Snapshot snap) {
+        final DisplayManager dm =
+                (DisplayManager) svc.getSystemService(android.content.Context.DISPLAY_SERVICE);
+        if (dm == null) {
+            return;
+        }
+        final Display display = dm.getDisplay(Display.DEFAULT_DISPLAY);
+        if (display == null) {
+            return;
+        }
+        final Point size = new Point();
+        display.getRealSize(size);
+        snap.width = size.x;
+        snap.height = size.y;
+    }
+
+    private static boolean actionable(AccessibilityNodeInfo node) {
+        return node.isEnabled() && (node.isClickable() || node.isCheckable());
+    }
+
+    private static void collectDescendantLabels(AccessibilityNodeInfo node, List<String> out,
+            int depth) {
+        if (depth > 24) {
+            return;
+        }
+        final int count = node.getChildCount();
+        for (int i = 0; i < count; i++) {
+            final AccessibilityNodeInfo child = Build.VERSION.SDK_INT >= 33
+                    ? node.getChild(i, TreeDumper.DEFAULT_PREFETCH)
+                    : node.getChild(i);
+            if (child == null || !child.isVisibleToUser() || actionable(child)) {
+                continue;
+            }
+            final String t = str(child.getText()).trim();
+            if (!t.isEmpty() && !out.contains(t)) {
+                out.add(t);
+            }
+            final String d = str(child.getContentDescription()).trim();
+            if (!d.isEmpty() && !out.contains(d)) {
+                out.add(d);
+            }
+            collectDescendantLabels(child, out, depth + 1);
+        }
+    }
+
     private void walk(AccessibilityNodeInfo node, Snapshot snap) {
+        final List<String> childLabels = new ArrayList<>();
+        if (node.isClickable()) {
+            collectDescendantLabels(node, childLabels, 0);
+        }
         snap.nodes.add(new ActionIdentity.Node(
                 str(node.getPackageName()),
                 str(node.getText()),
                 str(node.getContentDescription()),
-                bounds(node),
+                childLabels,
+                bounds(node, snap.width, snap.height),
                 node.isClickable(),
                 node.isEnabled(),
                 node.isScrollable(),
@@ -206,9 +260,12 @@ final class ActionExecutor {
         }
     }
 
-    private static String bounds(AccessibilityNodeInfo node) {
+    private static String bounds(AccessibilityNodeInfo node, int width, int height) {
         final Rect rect = new Rect();
         node.getBoundsInScreen(rect);
+        if (width > 0 && height > 0) {
+            rect.intersect(0, 0, width, height);
+        }
         return "[" + rect.left + "," + rect.top + "][" + rect.right + "," + rect.bottom + "]";
     }
 
@@ -219,6 +276,8 @@ final class ActionExecutor {
     private static final class Snapshot {
         String pkg = "";
         String error;
+        int width;
+        int height;
         final List<ActionIdentity.Node> nodes = new ArrayList<>();
         final List<AccessibilityNodeInfo> refs = new ArrayList<>();
     }

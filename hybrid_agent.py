@@ -1,10 +1,19 @@
-"""Offline Hybrid entry point. No device discovery, live action or network fallback."""
+"""Offline-default Hybrid entry point, with opt-in live `a11y_bridge` v0.2.x and C07-gated TextRouter."""
 import argparse
 from dataclasses import dataclass
 import json
+from pathlib import Path
 from typing import Callable, Optional
 
-from hybrid_intent import Intent, NAVIGATION, Utterance, route
+from hybrid_intent import (
+    C07GateError,
+    Intent,
+    NAVIGATION,
+    TextRouter,
+    Utterance,
+    make_c07_http_router,
+    route,
+)
 from task_agent import HOME, Observation, Progress, Route, Task, run_task, settings_task
 from ui_tree import candidates, foreground_package, parse
 
@@ -21,16 +30,41 @@ class Click:
 
 @dataclass(frozen=True)
 class AccessibilityBridge:
-    # The current Android server supports dump, not click. A future executor
-    # must recheck the active window and node identity before ACTION_CLICK.
+    # Active-window reader + identity-checked native executor (no raw XY / ADB input fallback).
     dump_xml: Callable[[], Optional[str]]
     click: Callable[[Click], None]
     width: int
     height: int
+    scroll: Optional[Callable[[str, tuple[int, int, int, int]], None]] = None
+    back: Optional[Callable[[str], None]] = None
+
+
+def live_a11y_bridge(width: int = 1080, height: int = 2400) -> AccessibilityBridge:
+    """Bind `AccessibilityBridge` to live `a11y_bridge` v0.2.x (dump + identity-checked click/scroll/back)."""
+    import a11y_bridge
+    from a11y_executor import dispatch_a11y_result
+
+    def _dump() -> Optional[str]:
+        return a11y_bridge.dump_xml(retries=2, windows="active", fresh=True)
+
+    def _click(control: Click) -> None:
+        res = a11y_bridge.click(control.package, control.label, control.bounds, readback=False)
+        dispatch_a11y_result(res)
+
+    def _scroll(pkg: str, bounds: tuple[int, int, int, int]) -> None:
+        res = a11y_bridge.scroll(pkg, "forward", bounds=bounds, readback=False)
+        dispatch_a11y_result(res)
+
+    def _back(pkg: str) -> None:
+        res = a11y_bridge.back(package=pkg, readback=False)
+        dispatch_a11y_result(res)
+
+    return AccessibilityBridge(_dump, _click, width, height, scroll=_scroll, back=_back)
 
 
 def run_voice(audio: bytes, transcribe: Callable[[bytes], tuple[str, bool]],
-              bridge: Optional[AccessibilityBridge] = None, *, use_llm: bool = False) -> dict:
+              bridge: Optional[AccessibilityBridge] = None, *, use_llm: bool = False,
+              router: Optional[TextRouter] = None) -> dict:
     """Injected ASR returns (transcript, is_final). Never persist audio or intermediate text."""
     if not isinstance(audio, bytes) or not audio:
         return run(Utterance("", "asr"))
@@ -39,7 +73,7 @@ def run_voice(audio: bytes, transcribe: Callable[[bytes], tuple[str, bool]],
     except (OSError, ValueError, TypeError):
         return dict(source="asr", status="reject", reason="asr_unavailable",
                     goal=None, actions=0, verified=[])
-    return run(Utterance(text, "asr", final), bridge, use_llm=use_llm)
+    return run(Utterance(text, "asr", final), bridge, use_llm=use_llm, router=router)
 
 
 def _clock_state(nodes):
@@ -98,20 +132,47 @@ def _execute(task: Task, bridge: AccessibilityBridge, poll_interval: float) -> P
             raise Blocked("unbound_target")
         node, label = hits[0]
         attempts += 1
-        bridge.click(Click(pkg, label, node.bounds))
+        try:
+            bridge.click(Click(pkg, label, node.bounds))
+        except RuntimeError as exc:
+            raise Blocked(str(exc)) from exc
+
+    def do_scroll(bounds: tuple[int, int, int, int]):
+        if bridge.scroll is None:
+            raise Blocked("scroll_unavailable")
+        pkg = foreground_package(latest)
+        try:
+            bridge.scroll(pkg, bounds)
+        except RuntimeError as exc:
+            raise Blocked(str(exc)) from exc
+
+    def do_back():
+        if bridge.back is None:
+            raise Blocked("back_unavailable")
+        pkg = foreground_package(latest)
+        try:
+            bridge.back(pkg)
+        except RuntimeError as exc:
+            raise Blocked(str(exc)) from exc
 
     try:
         return run_task(task, read, tap, bridge.width, bridge.height, dry_run=False,
-                        max_actions=4, max_scrolls=0, max_nav_retries=1,
-                        timeout=15, poll_interval=poll_interval)
+                        scroll=do_scroll if bridge.scroll is not None else None,
+                        back=do_back if bridge.back is not None else None,
+                        max_actions=5 if bridge.scroll is not None else 4,
+                        max_scrolls=2 if bridge.scroll is not None else 0,
+                        max_nav_retries=1,
+                        timeout=20 if bridge.scroll is not None else 15,
+                        poll_interval=poll_interval)
     except Blocked as exc:
         return Progress(task.goal, reason=str(exc), actions=attempts)
 
 
 def run(utterance: Utterance, bridge: Optional[AccessibilityBridge] = None, *,
-        use_llm: bool = False, poll_interval: float = 0.2) -> dict:
+        use_llm: bool = False, poll_interval: float = 0.2,
+        router: Optional[TextRouter] = None) -> dict:
     """Only a finalized, ready navigation goal can read the bridge."""
-    intent: Intent = route(utterance, use_llm=use_llm)
+    intent: Intent = route(utterance, use_llm=use_llm, router=router)
     result = dict(source=utterance.source, status=intent.status, goal=intent.goal,
                   reason=intent.reason, actions=0, verified=[])
     if intent.status != "ready" or not intent.goal or bridge is None:
@@ -159,16 +220,48 @@ def main():
     source.add_argument("--instruction", help="Text command")
     source.add_argument("--asr-text", help="Speech transcript, not raw audio")
     parser.add_argument("--partial", action="store_true", help="Unfinished ASR hypothesis")
-    parser.add_argument("--replay-clock", action="store_true", help="Use the simulated clock, never ADB")
-    parser.add_argument("--use-llm", action="store_true", help="Reserved, closed until C07 approval")
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument("--replay-clock", action="store_true", help="Use the simulated clock, never ADB")
+    mode_group.add_argument("--live-a11y", action="store_true", help="Execute on live phone via a11y_bridge v0.2.x")
+    parser.add_argument("--width", type=int, default=1080, help="Screen width for --live-a11y")
+    parser.add_argument("--height", type=int, default=2400, help="Screen height for --live-a11y")
+    parser.add_argument("--use-llm", action="store_true", help="Enable C07-gated TextRouter check")
+    parser.add_argument("--c07-report", type=Path, default=None, help="Directory with verified C07 run.json + summary.json")
+    parser.add_argument("--model-tag", default="", help="Expected model_tag in --c07-report/run.json")
+    parser.add_argument("--base-url", default="http://127.0.0.1:8080", help="Local llama-server URL when --c07-report passes")
     args = parser.parse_args()
     if args.instruction is not None and args.partial:
         parser.error("--partial requires --asr-text")
     utterance = (Utterance(args.instruction) if args.instruction is not None
                  else Utterance(args.asr_text, "asr", not args.partial))
-    bridge = ClockReplay().bridge() if args.replay_clock else None
-    result = run(utterance, bridge, use_llm=args.use_llm, poll_interval=0)
-    result["mode"] = "offline_clock" if bridge else "parse_only"
+    router: Optional[TextRouter] = None
+    if args.use_llm and args.c07_report is not None:
+        try:
+            router = make_c07_http_router(
+                args.c07_report, base_url=args.base_url, expected_model_tag=args.model_tag,
+            )
+        except C07GateError as exc:
+            out = dict(source=utterance.source, status="reject", goal=None,
+                       reason="c07_gate_closed", gate_detail=str(exc), actions=0, verified=[],
+                       mode="live_a11y" if args.live_a11y else ("offline_clock" if args.replay_clock else "parse_only"))
+            print(json.dumps(out, ensure_ascii=False))
+            return 2
+
+    if args.replay_clock:
+        bridge = ClockReplay().bridge()
+        poll_interval = 0.0
+        mode_name = "offline_clock"
+    elif args.live_a11y:
+        bridge = live_a11y_bridge(args.width, args.height)
+        poll_interval = 0.25
+        mode_name = "live_a11y"
+    else:
+        bridge = None
+        poll_interval = 0.0
+        mode_name = "parse_only"
+
+    result = run(utterance, bridge, use_llm=args.use_llm, poll_interval=poll_interval, router=router)
+    result["mode"] = mode_name
     print(json.dumps(result, ensure_ascii=False))
     return 0 if result["status"] in ("ok", "ready") else 2
 

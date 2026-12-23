@@ -127,13 +127,19 @@ def snap_to_clickable_center(
     return px, py, None
 
 
-def infer_on_phone(adb: str, instruction: str, threads: int = 4, max_tokens: int = 384) -> Tuple[str, str]:
-    # 1. 在手机本地同步截屏 + 导出当前界面控件树
-    print("\n[1/3] 正在截取手机屏幕并采集无障碍控件树...")
+def infer_on_phone(
+    adb: str, instruction: str, threads: int = 4, max_tokens: int = 384, ui_backend: str = "uiautomator",
+) -> Tuple[str, str]:
+    # 1. 在手机本地同步截屏 + 导出当前界面控件树（a11y 模式下严禁调用 uiautomator dump 以免解绑无障碍服务）
+    print(f"\n[1/3] 正在截取手机屏幕并采集无障碍控件树 (backend={ui_backend})...")
     run_adb(adb, "shell", "screencap", "-p", f"{REMOTE_DIR}/live_screen.png")
-    run_adb(adb, "shell", "rm", "-f", f"{REMOTE_DIR}/live_ui.xml", check=False)
-    run_adb(adb, "shell", "uiautomator", "dump", f"{REMOTE_DIR}/live_ui.xml", check=False)
-    ui_xml = run_adb(adb, "shell", "cat", f"{REMOTE_DIR}/live_ui.xml", check=False)
+    if ui_backend == "a11y":
+        import a11y_bridge
+        ui_xml = a11y_bridge.dump_xml(retries=2) or ""
+    else:
+        run_adb(adb, "shell", "rm", "-f", f"{REMOTE_DIR}/live_ui.xml", check=False)
+        run_adb(adb, "shell", "uiautomator", "dump", f"{REMOTE_DIR}/live_ui.xml", check=False)
+        ui_xml = run_adb(adb, "shell", "cat", f"{REMOTE_DIR}/live_ui.xml", check=False)
 
     # 2. 用 UTF-8 (LF) 写入临时脚本并推送到手机，彻底绕开 Windows 中文乱码
     safe_sys = SYSTEM_PROMPT.replace("'", "'\"'\"'")
@@ -214,19 +220,67 @@ def run_goal(args, width: int, height: int) -> int:
         print(json.dumps({"status": "unsupported", "instruction": raw_goal}, ensure_ascii=False, indent=2))
         return 2
 
-    result = run_task(
-        task,
-        read=lambda: parse(dump_xml(retries=1) or ""),
-        tap=lambda x, y: adb("shell", "input", "tap", str(x), str(y), timeout=5),
-        launch=do_launch,
-        scroll=do_scroll,
-        back=lambda: adb("shell", "input", "keyevent", "4", timeout=5),
-        input_text=adb_input_text,
-        width=width, height=height, dry_run=not args.execute,
-        max_nav_retries=getattr(args, "nav_retries", 1),
-        llm_select=select if args.use_llm else None,
-    )
-    print(json.dumps(asdict(result), ensure_ascii=False, indent=2))
+    backend = getattr(args, "ui_backend", None) or os.environ.get("POCKETGUI_UI_BACKEND", "uiautomator").strip().lower()
+    if backend == "a11y":
+        from a11y_executor import A11yActionRejected, A11ySession
+
+        session = A11ySession(width, height, dump_retries=2)
+        rejection_reason: Optional[str] = None
+
+        def a11y_tap(x: int, y: int) -> None:
+            nonlocal rejection_reason
+            try:
+                session.tap_xy(x, y)
+            except A11yActionRejected as exc:
+                rejection_reason = f"a11y_{exc.reason}"
+                raise OSError(rejection_reason) from exc
+
+        def a11y_scroll(bounds) -> None:
+            nonlocal rejection_reason
+            try:
+                session.scroll_bounds(bounds)
+            except A11yActionRejected as exc:
+                rejection_reason = f"a11y_{exc.reason}"
+                raise OSError(rejection_reason) from exc
+
+        def a11y_back() -> None:
+            nonlocal rejection_reason
+            try:
+                session.back()
+            except A11yActionRejected as exc:
+                rejection_reason = f"a11y_{exc.reason}"
+                raise OSError(rejection_reason) from exc
+
+        result = run_task(
+            task,
+            read=session.read_nodes,
+            tap=a11y_tap,
+            launch=do_launch,
+            scroll=a11y_scroll,
+            back=a11y_back,
+            input_text=adb_input_text,
+            width=width, height=height, dry_run=not args.execute,
+            max_nav_retries=getattr(args, "nav_retries", 1),
+            llm_select=select if args.use_llm else None,
+        )
+        if rejection_reason and result.status != "ok":
+            result.reason = rejection_reason
+    else:
+        result = run_task(
+            task,
+            read=lambda: parse(dump_xml(retries=1) or ""),
+            tap=lambda x, y: adb("shell", "input", "tap", str(x), str(y), timeout=5),
+            launch=do_launch,
+            scroll=do_scroll,
+            back=lambda: adb("shell", "input", "keyevent", "4", timeout=5),
+            input_text=adb_input_text,
+            width=width, height=height, dry_run=not args.execute,
+            max_nav_retries=getattr(args, "nav_retries", 1),
+            llm_select=select if args.use_llm else None,
+        )
+    out_payload = asdict(result)
+    out_payload["ui_backend"] = backend
+    print(json.dumps(out_payload, ensure_ascii=False, indent=2))
     return 0 if result.status in ("ok", "dry_run") else 2
 
 
@@ -239,6 +293,12 @@ def main():
     parser.add_argument("--execute", action="store_true", help="执行目标导航并验证结果")
     parser.add_argument("--use-llm", action="store_true", help="使用本地模型消歧同名候选")
     parser.add_argument("--nav-retries", type=int, default=1, help="幂等导航点击最大尝试次数（默认 1，设为 2 可从单次吞点击恢复）")
+    parser.add_argument(
+        "--ui-backend",
+        choices=("uiautomator", "a11y"),
+        default=os.environ.get("POCKETGUI_UI_BACKEND", "uiautomator").strip().lower(),
+        help="控件树读取与动作执行后端（默认读取 POCKETGUI_UI_BACKEND 或 uiautomator；a11y 走身份核验桥接）",
+    )
     args = parser.parse_args()
     if not (args.goal or args.instruction) and (args.execute or args.use_llm):
         parser.error("--execute 和 --use-llm 仅适用于 --goal 或 --instruction")
@@ -262,7 +322,7 @@ def main():
         if instruction.lower() in ("q", "quit", "exit"):
             break
 
-        raw_out, ui_xml = infer_on_phone(adb, instruction)
+        raw_out, ui_xml = infer_on_phone(adb, instruction, ui_backend=args.ui_backend)
 
         lines = [ln for ln in raw_out.splitlines() if ln.strip()]
         print("\n--- 手机端侧模型输出 ---")

@@ -189,12 +189,15 @@ def build_compare_markdown(dir_a: Path, dir_b: Path) -> str:
         if pa and pb:
             dists.append(math.hypot(pa[0] - pb[0], pa[1] - pb[1]))
 
+    def _label(meta: Dict) -> str:
+        mm = meta.get("mmproj_tag")
+        tag = f"{meta.get('model_tag')}+{mm}" if mm else str(meta.get("model_tag"))
+        return f"`{meta.get('backend')}` / `{tag}`"
+
     lines = [
         "# C08 视觉后端对照报告（CPU vs OpenCL）",
         "",
-        "| 指标 | Run A (`{0}` / `{1}`) | Run B (`{2}` / `{3}`) |".format(
-            meta_a.get("backend"), meta_a.get("model_tag"), meta_b.get("backend"), meta_b.get("model_tag")
-        ),
+        f"| 指标 | Run A ({_label(meta_a)}) | Run B ({_label(meta_b)}) |",
         "| :--- | ---: | ---: |",
         f"| 样本量 (n) | {sum_a.get('n')} | {sum_b.get('n')} |",
         f"| JSON 合规率 | {sum_a.get('json_valid_rate')} | {sum_b.get('json_valid_rate')} |",
@@ -218,6 +221,7 @@ def main() -> None:
     ap.add_argument("--run", action="store_true", help="Execute live inference against llama-server")
     ap.add_argument("--backend", default="cpu", choices=["cpu", "opencl", "vulkan"])
     ap.add_argument("--model-tag", default="", help="Model/quantization identifier")
+    ap.add_argument("--mmproj-tag", default="", help="Optional projector identifier (e.g. mmproj-f16 / mmproj-q8_0)")
     ap.add_argument("--base-url", default=DEFAULT_BASE_URL)
     ap.add_argument("--max-tokens", type=int, default=160)
     ap.add_argument("--timeout", type=int, default=180)
@@ -258,6 +262,7 @@ def main() -> None:
     meta = {
         "backend": args.backend,
         "model_tag": args.model_tag,
+        "mmproj_tag": args.mmproj_tag or None,
         "base_url": args.base_url,
         "manifest_sha256": hashlib.sha256(args.manifest.read_bytes()).hexdigest(),
         "n_images": len(items),

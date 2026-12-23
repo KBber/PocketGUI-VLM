@@ -1,6 +1,7 @@
 package dev.pocketgui.bridge;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -14,6 +15,7 @@ final class ActionIdentity {
         final String pkg;
         final String text;
         final String desc;
+        final List<String> childLabels;
         final String bounds;
         final boolean clickable;
         final boolean enabled;
@@ -22,9 +24,18 @@ final class ActionIdentity {
 
         Node(String pkg, String text, String desc, String bounds, boolean clickable,
                 boolean enabled, boolean scrollable, boolean password) {
+            this(pkg, text, desc, Collections.<String>emptyList(), bounds, clickable, enabled,
+                    scrollable, password);
+        }
+
+        Node(String pkg, String text, String desc, List<String> childLabels, String bounds,
+                boolean clickable, boolean enabled, boolean scrollable, boolean password) {
             this.pkg = pkg == null ? "" : pkg;
             this.text = text == null ? "" : text;
             this.desc = desc == null ? "" : desc;
+            this.childLabels = childLabels == null
+                    ? Collections.<String>emptyList()
+                    : Collections.unmodifiableList(new ArrayList<>(childLabels));
             this.bounds = bounds == null ? "" : bounds;
             this.clickable = clickable;
             this.enabled = enabled;
@@ -33,7 +44,7 @@ final class ActionIdentity {
         }
 
         boolean labelled(String label) {
-            return label.equals(text) || label.equals(desc);
+            return label.equals(text) || label.equals(desc) || childLabels.contains(label);
         }
     }
 
@@ -101,13 +112,19 @@ final class ActionIdentity {
         if (mixed != null) {
             return Decision.fail(mixed);
         }
-        final List<Integer> hits = new ArrayList<>();
+        final List<Integer> clickableHits = new ArrayList<>();
+        final List<Integer> passiveHits = new ArrayList<>();
         for (int i = 0; i < nodes.size(); i++) {
             final Node node = nodes.get(i);
             if (pkg.equals(node.pkg) && node.labelled(label)) {
-                hits.add(i);
+                if (node.clickable) {
+                    clickableHits.add(i);
+                } else {
+                    passiveHits.add(i);
+                }
             }
         }
+        final List<Integer> hits = !clickableHits.isEmpty() ? clickableHits : passiveHits;
         if (hits.isEmpty()) {
             return Decision.fail("target_missing");
         }

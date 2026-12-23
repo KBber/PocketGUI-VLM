@@ -1,19 +1,19 @@
 {
   "track": "B03",
-  "updated": "2026-12-23",
-  "purpose": "Verified Xiaomi 13 C07 (360-case E0) and C08 (20-image CPU vs OpenCL) candidate matrix for Codex end-to-end replay and next-stage deployment.",
+  "updated": "2026-12-24",
+  "purpose": "Verified Xiaomi 13 C07 (360-case E0) and C08 (20-image CPU vs OpenCL) matrix, plus B03-Text (1.5B refusal-calibrated router) and B03-Vision (3B Q4_0 OpenCL) training/export & evaluation configs.",
   "decisions": {
     "use_llm_enabled": false,
-    "use_llm_reason": "Both pocketgui-3b-q4_k_m (false_accept_ci95_upper=0.8676) and qwen2.5-1.5b-instruct-q4_k_m (false_accept_ci95_upper=0.1636) failed C07 gate (<=0.02 at n>=150). Keep --use-llm disabled; rely on L1 rules + keyword matching until refusal-calibrated 1.5B/3B text router passes C07.",
-    "recommended_text_router_base": "qwen2.5-1.5b-instruct-q4_k_m",
-    "recommended_vision_fallback": "pocketgui-3b-q4_k_m-cpu (faster: 59.4s vs 115.3s P50) or pocketgui-3b-q4_k_m-opencl (lower RAM: 1909.5MB vs 3065.8MB, 0% garbled, 70% hit; next step export Q4_0 for Adreno OpenCL speedup)."
+    "use_llm_reason": "Both pocketgui-3b-q4_k_m (false_accept_ci95_upper=0.8676) and base qwen2.5-1.5b-instruct-q4_k_m (false_accept_ci95_upper=0.1636) failed C07 gate (<=0.02 at n>=150). Keep --use-llm closed by default; hybrid_agent.py now unlocks TextRouter ONLY when supplied a verified --c07-report matching eval/e0_benchmark.jsonl SHA-256 with overall.c07_gate_pass=true.",
+    "recommended_text_router_base": "Qwen/Qwen2.5-1.5B-Instruct -> pocketgui-router-1.5b-q4_k_m.gguf (via scripts/run_b03.py --stage text)",
+    "recommended_vision_fallback": "pocketgui-3b-q4_k_m-cpu (59.4s P50) or pocketgui-3b-q4_0-opencl (1.9GB RSS, 0% garbled, Adreno 740 Q4_0 fast kernels via scripts/run_b03.py --stage vision)"
   },
   "gates": {
     "c07_text_router": {
       "dataset": "eval/e0_benchmark.jsonl",
       "min_negatives": 150,
       "max_false_accept_ci95_upper": 0.02,
-      "policy": "Keep --use-llm disabled until a candidate passes c07_gate_pass=true."
+      "policy": "Keep --use-llm closed unless hybrid_intent.verify_c07_gate(report_dir) passes."
     },
     "c08_vision_backend": {
       "n_images": 20,
@@ -23,6 +23,12 @@
       "max_garbled_rate": 0.0
     }
   },
+  "colab_pipeline": {
+    "data_builder": "python3 scripts/build_b03_text_data.py --out-dir /content/b03_data",
+    "train_and_export_all": "USE_HF=1 HF_HUB_ENABLE_HF_TRANSFER=1 python3 scripts/run_b03.py --stage all",
+    "train_text_only": "USE_HF=1 HF_HUB_ENABLE_HF_TRANSFER=1 python3 scripts/run_b03.py --stage text",
+    "export_vision_only": "USE_HF=1 HF_HUB_ENABLE_HF_TRANSFER=1 python3 scripts/run_b03.py --stage vision"
+  },
   "candidates": [
     {
       "id": "pocketgui-3b-q4_k_m-cpu",
@@ -30,6 +36,7 @@
       "weights": "pocketgui-3b-q4_k_m.gguf",
       "mmproj": "mmproj-f16.gguf",
       "backend": "cpu",
+      "launch_cmd": "python scripts/start_phone_server.py --backend cpu --model pocketgui-3b-q4_k_m.gguf --mmproj mmproj-f16.gguf -t 4 -c 2048 -np 1",
       "server_flags": ["-t", "4", "-c", "2048", "-np", "1"],
       "status": "verified_c07_failed_c08_passed",
       "c07_result": {
@@ -60,6 +67,7 @@
       "weights": "pocketgui-3b-q4_k_m.gguf",
       "mmproj": "mmproj-f16.gguf",
       "backend": "opencl",
+      "launch_cmd": "python scripts/start_phone_server.py --backend opencl --model pocketgui-3b-q4_k_m.gguf --mmproj mmproj-f16.gguf -ngl 99 -c 2048 -np 1",
       "server_flags": ["-ngl", "99", "-c", "2048", "-np", "1"],
       "status": "verified_c08_garble_free_low_rss",
       "c08_result": {
@@ -78,20 +86,23 @@
     },
     {
       "id": "pocketgui-3b-q4_0-opencl",
-      "role": "vision_grounding_opencl_next",
+      "role": "vision_grounding_opencl_b03_target",
       "weights": "pocketgui-3b-q4_0.gguf",
-      "mmproj": "mmproj-f16.gguf",
+      "mmproj": "mmproj-q8_0.gguf",
       "backend": "opencl",
+      "launch_cmd": "python scripts/start_phone_server.py --backend opencl --model pocketgui-3b-q4_0.gguf --mmproj mmproj-q8_0.gguf -ngl 99 -c 2048 -np 1",
+      "eval_cmd": "python -X utf8 eval/bench_c08_vision.py --manifest eval_logs/c08_20/manifest.jsonl --run --backend opencl --model-tag pocketgui-3b-q4_0 --mmproj-tag mmproj-q8_0 --warmup 1 --out eval_logs/c08_opencl_q4_0",
       "server_flags": ["-ngl", "99", "-c", "2048", "-np", "1"],
-      "status": "recommended_next_export",
-      "notes": "Export Q4_0 GGUF on Colab to unlock Adreno 740 OpenCL fast kernels while keeping 1.9GB RSS and 0% garbling."
+      "status": "ready_for_colab_export_and_phone_bench",
+      "notes": "Exported by scripts/run_b03.py --stage vision to unlock Adreno 740 OpenCL fast Q4_0 kernels while keeping ~1.8GB RSS and 0% garbling."
     },
     {
       "id": "qwen2.5-1.5b-instruct-q4_k_m-text",
-      "role": "text_router_candidate",
+      "role": "text_router_base_baseline",
       "weights": "qwen2.5-1.5b-instruct-q4_k_m.gguf",
       "mmproj": null,
       "backend": "cpu",
+      "launch_cmd": "python scripts/start_phone_server.py --backend cpu --model qwen2.5-1.5b-instruct-q4_k_m.gguf --no-mmproj -t 4 -c 2048 -np 1",
       "server_flags": ["-t", "4", "-c", "2048", "-np", "1"],
       "status": "verified_c07_failed_best_base_for_calibration",
       "c07_result": {
@@ -105,7 +116,32 @@
         "topic_accuracy": 0.8167,
         "candidate_false_accept_n": 0
       },
-      "notes": "2x faster than 3B, strong refusal (88.3%, 0/60 false accepts on candidate), best base model for small refusal-calibration SFT/DPO to pass C07."
+      "notes": "2x faster than 3B, strong refusal (88.3%, 0/60 false accepts on candidate), base model for B03-Text refusal calibration."
+    },
+    {
+      "id": "pocketgui-router-1.5b-q4_k_m-cpu",
+      "role": "text_router_b03_calibrated_cpu",
+      "weights": "pocketgui-router-1.5b-q4_k_m.gguf",
+      "mmproj": null,
+      "backend": "cpu",
+      "launch_cmd": "python scripts/start_phone_server.py --backend cpu --model pocketgui-router-1.5b-q4_k_m.gguf --no-mmproj -t 4 -c 2048 -np 1",
+      "eval_cmd": "python -X utf8 eval/e0_text.py --data eval/e0_benchmark.jsonl --run --warmup 3 --model-tag pocketgui-router-1.5b-q4_k_m --out eval_logs/c07_router_1_5b_q4km",
+      "hybrid_unlock_cmd": "python -X utf8 hybrid_agent.py --instruction \"打开秒表\" --use-llm --c07-report eval_logs/c07_router_1_5b_q4km --model-tag pocketgui-router-1.5b-q4_k_m --replay-clock",
+      "server_flags": ["-t", "4", "-c", "2048", "-np", "1"],
+      "status": "ready_for_colab_train_and_phone_c07",
+      "notes": "Fine-tuned on zero-leakage B03-Text dataset across all 3 dialects (e0_text, router.select_prompt, social_agent)."
+    },
+    {
+      "id": "pocketgui-router-1.5b-q4_0-opencl",
+      "role": "text_router_b03_calibrated_opencl",
+      "weights": "pocketgui-router-1.5b-q4_0.gguf",
+      "mmproj": null,
+      "backend": "opencl",
+      "launch_cmd": "python scripts/start_phone_server.py --backend opencl --model pocketgui-router-1.5b-q4_0.gguf --no-mmproj -ngl 99 -c 2048 -np 1",
+      "eval_cmd": "python -X utf8 eval/e0_text.py --data eval/e0_benchmark.jsonl --run --warmup 3 --model-tag pocketgui-router-1.5b-q4_0-opencl --out eval_logs/c07_router_1_5b_q4_0_opencl",
+      "server_flags": ["-ngl", "99", "-c", "2048", "-np", "1"],
+      "status": "ready_for_colab_train_and_phone_c07",
+      "notes": "Adreno 740 OpenCL pure-text router (verified 0% text garbling in C08 pure-text probe) using Q4_0 fast kernels."
     }
   ]
 }

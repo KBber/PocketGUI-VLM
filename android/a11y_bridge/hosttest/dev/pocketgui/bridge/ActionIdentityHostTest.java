@@ -27,6 +27,22 @@ public final class ActionIdentityHostTest {
         failed += check("not clickable", "not_clickable".equals(click(nodes(
                 n("pkg", "时钟", "", "[50,300][250,500]", false, true, false, false)),
                 "pkg", "时钟", "[50,300][250,500]").error));
+        failed += check("composite clickable row", click(nodes(
+                nc("pkg", "", "", java.util.Collections.singletonList("我的设备"),
+                        "[0,100][1080,260]", true, true, false, false),
+                n("pkg", "我的设备", "", "[60,140][320,220]", false, true, false, false)),
+                "pkg", "我的设备", "[0,100][1080,260]").ok);
+        failed += check("composite row stale child bounds", "stale_control".equals(click(nodes(
+                nc("pkg", "", "", java.util.Collections.singletonList("我的设备"),
+                        "[0,100][1080,260]", true, true, false, false),
+                n("pkg", "我的设备", "", "[60,140][320,220]", false, true, false, false)),
+                "pkg", "我的设备", "[60,140][320,220]").error));
+        failed += check("duplicate composite rows", "ambiguous_target".equals(click(nodes(
+                nc("pkg", "", "", java.util.Collections.singletonList("开关"),
+                        "[0,100][1080,260]", true, true, false, false),
+                nc("pkg", "", "", java.util.Collections.singletonList("开关"),
+                        "[0,300][1080,460]", true, true, false, false)),
+                "pkg", "开关", "[0,100][1080,260]").error));
         failed += check("unique scroll", scroll(nodes(
                 n("pkg", "", "", "[0,0][100,100]", false, true, true, false)),
                 "pkg", "", "").ok);
@@ -67,6 +83,13 @@ public final class ActionIdentityHostTest {
     private static ActionIdentity.Node n(String pkg, String text, String desc, String bounds,
             boolean clickable, boolean enabled, boolean scrollable, boolean password) {
         return new ActionIdentity.Node(pkg, text, desc, bounds, clickable, enabled, scrollable, password);
+    }
+
+    private static ActionIdentity.Node nc(String pkg, String text, String desc,
+            List<String> childLabels, String bounds, boolean clickable, boolean enabled,
+            boolean scrollable, boolean password) {
+        return new ActionIdentity.Node(pkg, text, desc, childLabels, bounds, clickable, enabled,
+                scrollable, password);
     }
 
     private static int check(String name, boolean ok) {
