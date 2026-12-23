@@ -3,4 +3,6 @@
     <string name="app_name">PocketGUI Bridge</string>
     <string name="service_label">PocketGUI Bridge</string>
     <string name="service_description">只读：把当前屏幕的控件树提供给通过 USB 调试连接的电脑。不会点击、滑动或输入，也不联网。</string>
+    <string name="fg_channel">PocketGUI Bridge</string>
+    <string name="fg_text">正在向已授权的 USB 调试会话提供只读控件树</string>
 </resources>

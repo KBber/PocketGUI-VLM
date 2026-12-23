@@ -47,13 +47,33 @@ def _pct(values, p):
     return round(s[idx], 1)
 
 
-def main() -> None:
-    ap = argparse.ArgumentParser(description="Compare a11y_bridge vs uiautomator dump on current screen")
-    ap.add_argument("--runs", type=int, default=10, help="Alternating pairs to run")
-    ap.add_argument("--label", default="screen", help="Label for current screen")
-    ap.add_argument("--out", default="", help="Optional JSON output path")
-    args = ap.parse_args()
+def _launch_page(page: dict) -> None:
+    import ui_tree
 
+    kind = page.get("kind")
+    if kind == "home":
+        ui_tree.adb("shell", "input", "keyevent", "3")
+    elif kind == "intent":
+        ui_tree.adb("shell", "am", "start", "-a", page["action"])
+    elif kind == "pkg":
+        resolved = ui_tree.adb(
+            "shell", "cmd", "package", "resolve-activity", "--brief", page["pkg"], timeout=15
+        ).decode("utf-8", "replace")
+        component = ""
+        for line in reversed(resolved.splitlines()):
+            line = line.strip()
+            if "/" in line and not line.startswith("priority"):
+                component = line
+                break
+        if not component:
+            raise RuntimeError("no_launcher")
+        ui_tree.adb("shell", "am", "start", "-n", component, timeout=20)
+    else:
+        raise ValueError("unknown page kind: " + str(kind))
+    time.sleep(2.0)
+
+
+def bench_screen(label: str, runs: int) -> dict:
     width, height = get_screen_size()
     a11y_times, ui_times, rebind_times = [], [], []
     a11y_ok, ui_ok = 0, 0
@@ -61,7 +81,7 @@ def main() -> None:
     pkg_match, save_match, item_match = 0, 0, 0
     compared = 0
 
-    for i in range(args.runs):
+    for i in range(runs):
         order = ("a11y", "ui") if i % 2 == 0 else ("ui", "a11y")
         xml_a, xml_u = None, None
         for backend in order:
@@ -106,19 +126,19 @@ def main() -> None:
             if (ia.author, ia.caption, ia.is_live, ia.is_ad) == (iu.author, iu.caption, iu.is_live, iu.is_ad):
                 item_match += 1
 
-    report = {
-        "label": args.label,
-        "runs": args.runs,
+    return {
+        "label": label,
+        "runs": runs,
         "compared": compared,
         "a11y": {
             "ok": a11y_ok,
-            "success_rate": round(a11y_ok / max(1, args.runs), 4),
+            "success_rate": round(a11y_ok / max(1, runs), 4),
             "p50_ms": _pct(a11y_times, 50),
             "p90_ms": _pct(a11y_times, 90),
         },
         "uiautomator": {
             "ok": ui_ok,
-            "success_rate": round(ui_ok / max(1, args.runs), 4),
+            "success_rate": round(ui_ok / max(1, runs), 4),
             "p50_ms": _pct(ui_times, 50),
             "p90_ms": _pct(ui_times, 90),
         },
@@ -131,6 +151,58 @@ def main() -> None:
             "parse_feed_item": f"{item_match}/{compared}",
         },
     }
+
+
+def _suite_summary(pages: list) -> dict:
+    a11y_ok = sum(p["a11y"]["ok"] for p in pages)
+    ui_ok = sum(p["uiautomator"]["ok"] for p in pages)
+    attempts = sum(p["runs"] for p in pages)
+    a11y_p90 = [p["a11y"]["p90_ms"] for p in pages if p["a11y"]["p90_ms"] is not None]
+    recalls = [p["recall_actionable_mean"] for p in pages if p["recall_actionable_mean"] is not None]
+    return {
+        "pages": len(pages),
+        "attempts_per_backend": attempts,
+        "a11y_success_rate": round(a11y_ok / max(1, attempts), 4),
+        "uiautomator_success_rate": round(ui_ok / max(1, attempts), 4),
+        "a11y_p90_ms_max": max(a11y_p90) if a11y_p90 else None,
+        "recall_actionable_mean": round(statistics.mean(recalls), 4) if recalls else None,
+        "meets_c05": bool(
+            attempts
+            and a11y_ok / attempts >= 0.99
+            and a11y_p90
+            and max(a11y_p90) < 500
+            and recalls
+            and statistics.mean(recalls) >= 0.99
+        ),
+    }
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Compare a11y_bridge vs uiautomator dump on current screen")
+    ap.add_argument("--runs", type=int, default=10, help="Alternating pairs to run")
+    ap.add_argument("--label", default="screen", help="Label for current screen")
+    ap.add_argument("--pages", default="", help="C05 page catalog JSON; launches each page then benches")
+    ap.add_argument("--out", default="", help="Optional JSON output path")
+    args = ap.parse_args()
+
+    if args.pages:
+        catalog = json.loads(Path(args.pages).read_text(encoding="utf-8"))
+        page_reports = []
+        for page in catalog:
+            try:
+                _launch_page(page)
+            except Exception as e:
+                page_reports.append({"label": page.get("id"), "error": type(e).__name__, "runs": args.runs,
+                                     "a11y": {"ok": 0, "success_rate": 0, "p50_ms": None, "p90_ms": None},
+                                     "uiautomator": {"ok": 0, "success_rate": 0, "p50_ms": None, "p90_ms": None},
+                                     "compared": 0, "recall_all_mean": None, "recall_actionable_mean": None,
+                                     "rebind_p50_ms": None, "downstream_match": {}})
+                continue
+            page_reports.append(bench_screen(page.get("id") or "page", args.runs))
+        report = {"suite": "c05", "runs_per_page": args.runs, "pages": page_reports, "summary": _suite_summary(page_reports)}
+    else:
+        report = bench_screen(args.label, args.runs)
+
     text = json.dumps(report, ensure_ascii=False, indent=2)
     print(text)
     if args.out:

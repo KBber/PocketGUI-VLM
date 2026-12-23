@@ -25,6 +25,7 @@ import socket
 import statistics
 import subprocess
 import sys
+import threading
 import time
 from collections import Counter
 from typing import Dict, List, Optional, Tuple
@@ -40,6 +41,13 @@ _ADB_ERRORS = (subprocess.SubprocessError, OSError)
 _port: Optional[int] = None
 last_meta: Dict = {}
 """Header of the most recent reply, or {"ok": False, "error": ...} when there was none. For diagnostics."""
+
+# HyperOS Greeze re-freezes the bridge ~3 s after a thaw. In-process timers stop once frozen;
+# only an external `am start` from adb keeps ping reachable while a third-party app is foreground.
+_KEEP_INTERVAL_S = 1.0
+_keep_stop = threading.Event()
+_keep_lock = threading.Lock()
+_keep_thread: Optional[threading.Thread] = None
 
 
 class BridgeError(Exception):
@@ -89,12 +97,46 @@ def _roundtrip(port: int, line: str, timeout: float) -> Tuple[Dict, bytes]:
             return meta, body
 
 
-def request(command: str, timeout: float = 5.0, **args) -> Tuple[Dict, bytes]:
+def thaw() -> None:
+    """Ask HyperOS to unfreeze the bridge. A started service is the documented thaw path."""
+    try:
+        ui_tree.adb("shell", "am", "start-foreground-service", "-n", PACKAGE + "/.KeepAliveService")
+    except _ADB_ERRORS:
+        try:
+            ui_tree.adb("shell", "am", "startservice", "-n", PACKAGE + "/.KeepAliveService")
+        except _ADB_ERRORS:
+            pass
+
+
+def start_keep_loop() -> None:
+    """Keep issuing the adb thaw while this process is talking to the bridge."""
+    global _keep_thread
+    with _keep_lock:
+        if _keep_thread is not None and _keep_thread.is_alive():
+            return
+        _keep_stop.clear()
+
+        def _run() -> None:
+            thaw()
+            while not _keep_stop.wait(_KEEP_INTERVAL_S):
+                thaw()
+
+        _keep_thread = threading.Thread(target=_run, name="pocketgui-keepalive", daemon=True)
+        _keep_thread.start()
+
+
+def stop_keep_loop() -> None:
+    _keep_stop.set()
+
+
+def request(command: str, timeout: float = 5.0, retries: int = 2, **args) -> Tuple[Dict, bytes]:
     """Send one command. Raises BridgeError if the service is unreachable."""
     global _port, last_meta
+    start_keep_loop()
     line = " ".join([command] + [f"{k}={v}" for k, v in args.items()])
     error = "unreachable"
-    for attempt in range(2):
+    attempts = max(1, retries)
+    for attempt in range(attempts):
         try:
             meta, body = _roundtrip(_forward_port(), line, timeout)
             last_meta = meta
@@ -103,6 +145,8 @@ def request(command: str, timeout: float = 5.0, **args) -> Tuple[Dict, bytes]:
             error = str(e) or type(e).__name__
             # The forward disappears when adb restarts or the cable is replugged; rebuild it once.
             _port = None
+            if attempt + 1 < attempts:
+                thaw()
     last_meta = {"ok": False, "error": error}
     raise BridgeError(error)
 
@@ -116,6 +160,79 @@ def ping(timeout: float = 2.0) -> Optional[Dict]:
     except BridgeError:
         return None
     return meta if meta.get("ok") and meta.get("v") == PROTOCOL else None
+
+
+def timed_call(command: str, timeout: float = 2.0, retries: int = 1, **args) -> Dict:
+    """One command with wall time. Failures stay in the dict so a probe can keep going."""
+    t0 = time.perf_counter()
+    try:
+        meta, body = request(command, timeout=timeout, retries=retries, **args)
+        wall_ms = round((time.perf_counter() - t0) * 1000, 1)
+        ok = bool(meta.get("ok")) and (command != "ping" or meta.get("v") == PROTOCOL)
+        if command == "dump":
+            ok = ok and not meta.get("truncated") and b"<hierarchy" in body
+        return {
+            "ok": ok,
+            "wall_ms": wall_ms,
+            "handle_ms": meta.get("handle_ms"),
+            "queue_ms": meta.get("queue_ms"),
+            "lane": meta.get("lane"),
+            "error": None if ok else meta.get("error") or "not_ok",
+            "pid": meta.get("pid"),
+            "seq": meta.get("seq"),
+            "last_event_age_ms": meta.get("last_event_age_ms"),
+            "nodes": meta.get("nodes"),
+            "walk_ms": meta.get("ms"),
+            "pkg": meta.get("pkg"),
+            "bytes": len(body),
+        }
+    except BridgeError as e:
+        return {
+            "ok": False,
+            "wall_ms": round((time.perf_counter() - t0) * 1000, 1),
+            "handle_ms": None,
+            "queue_ms": None,
+            "lane": None,
+            "error": str(e) or last_meta.get("error") or "unreachable",
+            "pid": None,
+            "seq": None,
+            "last_event_age_ms": None,
+            "nodes": None,
+            "walk_ms": None,
+            "pkg": None,
+            "bytes": 0,
+        }
+
+
+def _skipped_dump(reason: str) -> Dict:
+    return {
+        "ok": False,
+        "wall_ms": 0.0,
+        "handle_ms": None,
+        "queue_ms": None,
+        "lane": None,
+        "error": reason,
+        "pid": None,
+        "seq": None,
+        "last_event_age_ms": None,
+        "nodes": None,
+        "walk_ms": None,
+        "pkg": None,
+        "bytes": 0,
+    }
+
+
+def probe_once(ping_timeout: float = 2.0, dump_timeout: float = 6.0) -> Dict:
+    """Ping then dump on the current screen, keeping the two timings apart.
+
+    A failed ping skips dump: repeating a 6 s dump timeout only hides the ping failure.
+    """
+    thaw()
+    ping_row = timed_call("ping", timeout=ping_timeout, retries=2)
+    if not ping_row["ok"]:
+        return {"ping": ping_row, "dump": _skipped_dump("skipped_after_ping_failure")}
+    dump_row = timed_call("dump", timeout=dump_timeout, retries=1, windows="active", fresh=1)
+    return {"ping": ping_row, "dump": dump_row}
 
 
 def dump_xml(retries: int = 3, windows: str = "active", fresh: bool = True, timeout: float = 6.0) -> Optional[str]:
@@ -190,6 +307,20 @@ def enable(wait_s: float = 10.0) -> bool:
         ui_tree.adb("shell", "appops", "set", PACKAGE, "ACCESS_RESTRICTED_SETTINGS", "allow")
     except _ADB_ERRORS:
         pass
+    try:
+        ui_tree.adb("shell", "pm", "grant", PACKAGE, "android.permission.POST_NOTIFICATIONS")
+    except _ADB_ERRORS:
+        pass
+    try:
+        ui_tree.adb("shell", "cmd", "appops", "set", PACKAGE, "RUN_ANY_IN_BACKGROUND", "allow")
+    except _ADB_ERRORS:
+        pass
+    try:
+        ui_tree.adb("shell", "cmd", "appops", "set", PACKAGE, "SCHEDULE_EXACT_ALARM", "allow")
+    except _ADB_ERRORS:
+        pass
+    thaw()
+    start_keep_loop()
     services = _enabled_services()
     if not any(_component_matches(s) for s in services):
         _write_enabled_services(services + [SERVICE])
@@ -203,6 +334,7 @@ def enable(wait_s: float = 10.0) -> bool:
 
 def disable() -> None:
     """Turn the service off, leaving other accessibility services as they were."""
+    stop_keep_loop()
     services = _enabled_services()
     kept = [s for s in services if not _component_matches(s)]
     if kept != services:
@@ -331,6 +463,7 @@ def main() -> int:
     p_check = sub.add_parser("selfcheck", help="latency, failure rate and agreement with uiautomator on this screen")
     p_check.add_argument("-n", type=int, default=20)
     p_check.add_argument("--no-compare", action="store_true", help="skip the uiautomator comparison")
+    sub.add_parser("probe", help="one ping then one dump, with wall / queue / handle times")
     args = ap.parse_args()
 
     if args.command == "status":
@@ -351,6 +484,10 @@ def main() -> int:
         sys.stdout.buffer.write(xml.encode("utf-8"))
     elif args.command == "selfcheck":
         print(json.dumps(selfcheck(args.n, compare=not args.no_compare), ensure_ascii=False, indent=2))
+    elif args.command == "probe":
+        row = probe_once()
+        print(json.dumps(row, ensure_ascii=False, indent=2))
+        return 0 if row["ping"]["ok"] and row["dump"]["ok"] else 1
     return 0
 
 

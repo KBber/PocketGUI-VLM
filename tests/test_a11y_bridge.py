@@ -78,6 +78,12 @@ class BridgeCase(unittest.TestCase):
         sleep = patch("a11y_bridge.time.sleep")
         sleep.start()
         self.addCleanup(sleep.stop)
+        thaw = patch("a11y_bridge.thaw")
+        thaw.start()
+        self.addCleanup(thaw.stop)
+        keep = patch("a11y_bridge.start_keep_loop")
+        keep.start()
+        self.addCleanup(keep.stop)
         return fake
 
 
@@ -121,6 +127,38 @@ class TestDump(BridgeCase):
     def test_ping_rejects_other_protocol_versions(self):
         self.phone({"ping": [({"v": 2}, b"")]})
         self.assertIsNone(a11y_bridge.ping())
+
+    def test_probe_keeps_ping_and_dump_timings_apart(self):
+        self.phone({
+            "ping": [({"handle_ms": 1, "queue_ms": 0, "lane": "ping", "pid": 42, "seq": 7}, b"")],
+            "dump": [({"handle_ms": 18, "queue_ms": 2, "lane": "work", "nodes": 2, "ms": 16.5, "pkg": PKG},
+                      XML.encode("utf-8"))],
+        })
+        row = a11y_bridge.probe_once()
+        self.assertTrue(row["ping"]["ok"])
+        self.assertTrue(row["dump"]["ok"])
+        a11y_bridge.thaw.assert_called()
+        self.assertEqual(row["ping"]["lane"], "ping")
+        self.assertEqual(row["dump"]["lane"], "work")
+        self.assertEqual(row["ping"]["handle_ms"], 1)
+        self.assertEqual(row["dump"]["nodes"], 2)
+        self.assertGreaterEqual(row["ping"]["wall_ms"], 0)
+        self.assertGreaterEqual(row["dump"]["wall_ms"], 0)
+
+    def test_timed_call_records_timeout_without_raising(self):
+        self.phone({})
+        row = a11y_bridge.timed_call("ping", timeout=0.2)
+        self.assertFalse(row["ok"])
+        self.assertEqual(row["error"], "not_listening")
+        self.assertIsNone(row["handle_ms"])
+
+    def test_probe_skips_dump_after_ping_failure(self):
+        fake = self.phone({})
+        row = a11y_bridge.probe_once()
+        self.assertFalse(row["ping"]["ok"])
+        self.assertFalse(row["dump"]["ok"])
+        self.assertEqual(row["dump"]["error"], "skipped_after_ping_failure")
+        self.assertEqual(fake.requests, ["ping", "ping"])
 
 
 class TestBackendSelection(BridgeCase):
@@ -169,7 +207,8 @@ class TestEnableDisable(unittest.TestCase):
 
     def run_with(self, services, fn):
         settings = FakeSettings(services)
-        with patch("ui_tree.adb", side_effect=settings), patch("a11y_bridge.ping", return_value={"ok": True}):
+        with patch("ui_tree.adb", side_effect=settings), patch("a11y_bridge.ping", return_value={"ok": True}), \
+                patch("a11y_bridge.start_keep_loop"), patch("a11y_bridge.thaw"):
             result = fn()
         return settings.values, result
 
@@ -201,7 +240,8 @@ class TestEnableDisable(unittest.TestCase):
     def test_enable_reports_failure_when_service_never_answers(self):
         settings = FakeSettings("")
         with patch("ui_tree.adb", side_effect=settings), patch("a11y_bridge.ping", return_value=None), \
-                patch("a11y_bridge.time.sleep"):
+                patch("a11y_bridge.time.sleep"), patch("a11y_bridge.start_keep_loop"), \
+                patch("a11y_bridge.thaw"):
             self.assertFalse(a11y_bridge.enable(wait_s=0.05))
 
 

@@ -25,8 +25,8 @@ HERE = Path(__file__).resolve().parent
 BUILD = HERE / "build"
 APK = BUILD / "pocketgui-bridge.apk"
 MIN_SDK = 30
-VERSION_CODE = 1
-VERSION_NAME = "0.1.0"
+VERSION_CODE = 8
+VERSION_NAME = "0.1.7"
 KEY_PASSWORD = "android"
 
 

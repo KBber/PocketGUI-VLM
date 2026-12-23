@@ -414,3 +414,31 @@ python eval/eval_t1.py --analyze \
 以上是 GitHub 创建 PR 的比较入口。核对时未发现对应 PR 引用。已通过 `git merge-tree` 预检当前开发分支与 main、工作流分支，均无内容冲突。T1、T3 已在 T6 历史中，无需另合。此轮本地日志更新未包含在远端 `f01caa4` 中。
 
 后续所有执行人将待合并项按「来源分支 → 目标分支、提交 SHA、PR 或比较链接、测试证据、风险与回退方式」追加至此文件，由项目负责人决定并执行合并。
+
+### 2026-12-23 15:44 +08:00｜Cursor｜C02 接手｜进行中，真机等待 Codex 释放
+
+- 工作目录 `D:\pocketgui_cursor`，分支 `feat/cursor-a11y`，基线 `b81ee2c`。已读三方 `log.md`：Codex 于 15:41 登记独占小米 13 做 C06 设置页 10 轮；当前前台为设置页。按交接约定，本轮先不切换应用、不改无障碍开关、不跑 `uiautomator dump`。
+- 现场只读观察：桥接包已安装，`pidof` 无进程，无障碍 Bound services 为空。未 enable，避免打断 Codex 的 C06。
+- 离线先做：把 ping 与 dump 的线程和耗时拆开，补 C02 探针脚本；等 Codex 在其日志登记释放后再复测桌面、设置、抖音、小红书各 20 次。
+
+### 2026-12-23 15:52 +08:00｜Cursor｜C02 离线探针与线程拆分｜待真机
+
+- Codex 日志仍停在 15:41 独占小米 13；Antigravity 15:46 已登记未碰真机。本轮继续不跑 ADB。
+- 代码：`BridgeServer` 的 accept 立刻把连接交给缓存线程；ping 走独立单线程，dump/wait 仍走 4 工作线程。回复增加 `queue_ms`、`handle_ms`、`lane`。版本升到 `0.1.1` / `versionCode 2`。
+- 客户端：`a11y_bridge.timed_call` / `probe_once`，CLI 增加 `probe`。新增 `eval/bench_c02_probe.py`（四场景 × ping/dump/切回桌面）和 C05 的 30 页目录 `eval/c05_pages.json`，`eval/bench_ui_backend.py --pages` 可按页交替。
+- 离线证据：`python -X utf8 -m unittest discover -s tests` 103 项通过、1 项跳过；`python android/a11y_bridge/build_apk.py` 已产出 APK。真机 C02/C05 未跑。
+- 下一步：Codex 登记释放后安装新 APK，先复测四场景各 20 次，再决定是否改保活策略。
+
+### 2026-12-23 16:02 +08:00｜Cursor｜占用小米 13｜C02 复测
+
+- Codex 15:51 已登记释放。Cursor 现占用小米 13，只做 C02 四场景 ping/dump/切回桌面，以及随后的 C05。不跑 C06 任务，不改深色模式。
+- 结束后回桌面并在本日志登记释放。
+
+### 2026-12-23 16:41 +08:00｜Cursor｜C02 四场景 20 轮｜已验证，待合并
+
+- 分支 `feat/cursor-a11y`，基线 `b81ee2c`。桥接升到 `0.1.7` / `versionCode 8`。`BridgeServer` 把 ping 放回各自连接线程（`lane=conn`），dump/wait 仍走连接线程并持 `dumpLock`；accept 上限 8，watchdog 关闭写入超过 3 s 或空闲超过 2 s 的残留连接。探针在 ping 失败后跳过 dump，场景首次 ping 失败即停。
+- 第三方前台仍超时的根因是 HyperOS Greeze：抖音/小红书前台会冻结桥接进程，`handle()` 收不到 ping。单次 `KeepAliveService` 只能解冻约 3 s。进程内定时器在冻结后停转。客户端在请求期间每 1 s 用 adb 再启动该前台服务，把进程保持解冻。原始 JSON 只留在本地 `eval_logs/`。
+- 真机：小米 13，先 `--runs 3` 再 `--runs 20`，场景 home / settings / douyin / xhs。`--runs 20` 四场景 ping 与 dump 均为 20/20，切回桌面均成功。ping P50/P90（ms）：home 17.2/26.4，settings 16.5/27.2，douyin 17.2/26.1，xhs 16.3/27.9。dump P50/P90：home 51.8/84.9，settings 148.4/166.8，douyin 337.6/387.8，xhs 73.4/84.0。第三方刚切到前台时首次 ping 仍可能到数百毫秒，未再出现 2 s 超时。桥接 pid 全程存活。
+- 离线：`python -X utf8 -m unittest discover -s tests` 105 项，104 通过、1 项跳过。`python android/a11y_bridge/build_apk.py` 已产出 APK。未把临时诊断脚本和 `eval_logs/` 纳入提交。
+- C05 的 30 页 × 每后端 10 次尚未跑。默认后端仍为 `uiautomator`。风险：保活依赖 USB 调试侧周期性 `am start-foreground-service`；回退可 revert 本分支提交并重装旧 APK。
+- 手机已回桌面。Cursor 释放小米 13。下一步由负责人合并 `feat/cursor-a11y`；C05 待合并后或设备再次空闲时继续。

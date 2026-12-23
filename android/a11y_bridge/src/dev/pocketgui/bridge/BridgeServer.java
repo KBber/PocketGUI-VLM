@@ -16,10 +16,16 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Serves the bridge protocol on an abstract Unix socket, reached from the computer with
@@ -32,6 +38,9 @@ import java.util.concurrent.Executors;
  * Protocol, UTF-8, any number of requests per connection:
  *   request:  COMMAND [key=value ...] LF
  *   response: one-line JSON object LF, then exactly `len` body bytes (the JSON carries `len`)
+ *
+ * Each accepted connection is handled on its own thread. Ping stays on that thread so one stalled
+ * write cannot queue every later ping behind a shared worker. Dump still takes {@code dumpLock}.
  */
 final class BridgeServer implements Runnable {
     static final String SOCKET_NAME = "pocketgui_a11y";
@@ -41,14 +50,32 @@ final class BridgeServer implements Runnable {
     private static final int UID_ROOT = 0;
     private static final int UID_SHELL = 2000;
     private static final int MAX_REQUEST_BYTES = 512;
-    private static final int READ_TIMEOUT_MS = 60_000;
+    private static final int MAX_CONNECTIONS = 8;
+    private static final int FIRST_READ_TIMEOUT_MS = 3_000;
+    private static final int READ_TIMEOUT_MS = 15_000;
+    /** After a reply the Python client closes; do not keep the socket for a second command. */
+    private static final int NEXT_READ_TIMEOUT_MS = 400;
+    private static final int WRITE_STALL_MS = 3_000;
+    private static final int IDLE_TIMEOUT_MS = 2_000;
+    private static final int WATCHDOG_PERIOD_MS = 500;
     private static final long MAX_WAIT_MS = 30_000;
     private static final long MAX_DUMP_BUDGET_MS = 10_000;
     private static final int MAX_NODES_CAP = 20_000;
 
     private final TreeService svc;
-    private final ExecutorService workers = Executors.newFixedThreadPool(4);
+    /** One thread per live connection; ping never leaves this thread. */
+    private final ExecutorService connections = new ThreadPoolExecutor(
+            0, MAX_CONNECTIONS, 30, TimeUnit.SECONDS, new SynchronousQueue<Runnable>(),
+            Executors.defaultThreadFactory(), new ThreadPoolExecutor.AbortPolicy());
     private final Thread acceptor = new Thread(this, "pocketgui-accept");
+    private final Thread watchdog = new Thread(new Runnable() {
+        @Override
+        public void run() {
+            watch();
+        }
+    }, "pocketgui-watch");
+    private final Object liveLock = new Object();
+    private final LinkedHashMap<LocalSocket, Session> live = new LinkedHashMap<>();
     private volatile boolean running = true;
     private volatile LocalServerSocket server;
 
@@ -58,6 +85,7 @@ final class BridgeServer implements Runnable {
 
     void start() {
         acceptor.start();
+        watchdog.start();
     }
 
     void stop() {
@@ -69,7 +97,9 @@ final class BridgeServer implements Runnable {
             // Nothing was listening.
         }
         closeServer();
-        workers.shutdownNow();
+        closeAllClients();
+        connections.shutdownNow();
+        watchdog.interrupt();
     }
 
     @Override
@@ -93,18 +123,23 @@ final class BridgeServer implements Runnable {
                 close(client);
                 break;
             }
+            evictIfFull();
+            final Session session = track(client);
             try {
-                workers.execute(new Runnable() {
+                connections.execute(new Runnable() {
                     @Override
                     public void run() {
-                        serve(client);
+                        serve(session);
                     }
                 });
-            } catch (RuntimeException e) {
+            } catch (RejectedExecutionException e) {
+                Log.w(TAG, "dropping connection: pool full");
+                untrack(client);
                 close(client);
             }
         }
         closeServer();
+        closeAllClients();
     }
 
     /** The name can stay taken for a moment when the service is rebound inside a live process. */
@@ -120,7 +155,8 @@ final class BridgeServer implements Runnable {
         return null;
     }
 
-    private void serve(LocalSocket client) {
+    private void serve(Session session) {
+        final LocalSocket client = session.socket;
         try {
             final int uid = client.getPeerCredentials().getUid();
             if (uid != UID_SHELL && uid != UID_ROOT) {
@@ -129,21 +165,161 @@ final class BridgeServer implements Runnable {
                 }
                 return;
             }
-            client.setSoTimeout(READ_TIMEOUT_MS);
+            client.setSoTimeout(FIRST_READ_TIMEOUT_MS);
             final InputStream in = new BufferedInputStream(client.getInputStream());
             final OutputStream out = client.getOutputStream();
-            String line;
-            while (running && (line = readLine(in)) != null) {
-                final Reply reply = handle(line.trim());
+            String line = readLine(in);
+            boolean first = true;
+            while (running && line != null) {
+                session.touch();
+                if (first) {
+                    client.setSoTimeout(READ_TIMEOUT_MS);
+                    first = false;
+                }
+                final long t0 = SystemClock.uptimeMillis();
+                session.handling = true;
+                final Reply reply;
+                try {
+                    reply = handle(line.trim());
+                } finally {
+                    session.handling = false;
+                }
+                reply.meta.put("queue_ms", 0);
+                reply.meta.put("handle_ms", SystemClock.uptimeMillis() - t0);
+                reply.meta.put("lane", line.trim().startsWith("ping") ? "conn" : "work");
                 reply.meta.put("len", reply.body.length);
-                out.write((reply.meta.toString() + "\n").getBytes(StandardCharsets.UTF_8));
-                out.write(reply.body);
-                out.flush();
+                session.writingSince = SystemClock.uptimeMillis();
+                try {
+                    out.write((reply.meta.toString() + "\n").getBytes(StandardCharsets.UTF_8));
+                    out.write(reply.body);
+                    out.flush();
+                } finally {
+                    session.writingSince = 0;
+                    session.touch();
+                }
+                if ("ping".equals(reply.meta.optString("cmd"))) {
+                    Log.i(TAG, "ping handle_ms=" + reply.meta.optLong("handle_ms")
+                            + " seq=" + reply.meta.optLong("seq")
+                            + " live=" + liveCount());
+                } else if ("dump".equals(reply.meta.optString("cmd"))) {
+                    Log.i(TAG, "dump ok=" + reply.meta.optBoolean("ok")
+                            + " nodes=" + reply.meta.optInt("nodes")
+                            + " walk_ms=" + reply.meta.opt("ms")
+                            + " handle_ms=" + reply.meta.optLong("handle_ms"));
+                }
+                // One-shot clients close after the reply. A short wait drops leftover sockets
+                // instead of holding a pool thread until READ_TIMEOUT_MS.
+                client.setSoTimeout(NEXT_READ_TIMEOUT_MS);
+                try {
+                    line = readLine(in);
+                } catch (IOException e) {
+                    break;
+                }
             }
         } catch (IOException | JSONException e) {
             Log.d(TAG, "connection ended: " + e);
         } finally {
+            untrack(client);
             close(client);
+        }
+    }
+
+    private void watch() {
+        while (running) {
+            SystemClock.sleep(WATCHDOG_PERIOD_MS);
+            final long now = SystemClock.uptimeMillis();
+            final ArrayList<LocalSocket> stale = new ArrayList<>();
+            synchronized (liveLock) {
+                for (Session session : live.values()) {
+                    final boolean writeStuck = session.writingSince > 0
+                            && now - session.writingSince > WRITE_STALL_MS;
+                    final boolean idleStuck = !session.handling
+                            && session.writingSince == 0
+                            && now - session.lastActivity > IDLE_TIMEOUT_MS;
+                    if (writeStuck || idleStuck) {
+                        stale.add(session.socket);
+                    }
+                }
+            }
+            for (LocalSocket socket : stale) {
+                Log.w(TAG, "closing stalled connection");
+                close(socket);
+            }
+        }
+    }
+
+    private Session track(LocalSocket client) {
+        final Session session = new Session(client);
+        synchronized (liveLock) {
+            live.put(client, session);
+        }
+        return session;
+    }
+
+    private void untrack(LocalSocket client) {
+        synchronized (liveLock) {
+            live.remove(client);
+        }
+    }
+
+    private int liveCount() {
+        synchronized (liveLock) {
+            return live.size();
+        }
+    }
+
+    private void evictIfFull() {
+        LocalSocket victim = null;
+        synchronized (liveLock) {
+            if (live.size() < MAX_CONNECTIONS) {
+                return;
+            }
+            Session idle = null;
+            Session oldest = null;
+            for (Session session : live.values()) {
+                if (oldest == null) {
+                    oldest = session;
+                }
+                if (!session.handling && session.writingSince == 0) {
+                    idle = session;
+                    break;
+                }
+            }
+            final Session drop = idle != null ? idle : oldest;
+            if (drop != null) {
+                victim = drop.socket;
+                live.remove(victim);
+            }
+        }
+        if (victim != null) {
+            Log.w(TAG, "evicting leftover connection");
+            close(victim);
+        }
+    }
+
+    private void closeAllClients() {
+        final ArrayList<LocalSocket> sockets;
+        synchronized (liveLock) {
+            sockets = new ArrayList<>(live.keySet());
+            live.clear();
+        }
+        for (LocalSocket socket : sockets) {
+            close(socket);
+        }
+    }
+
+    private static final class Session {
+        final LocalSocket socket;
+        volatile long lastActivity = SystemClock.uptimeMillis();
+        volatile long writingSince;
+        volatile boolean handling;
+
+        Session(LocalSocket socket) {
+            this.socket = socket;
+        }
+
+        void touch() {
+            lastActivity = SystemClock.uptimeMillis();
         }
     }
 

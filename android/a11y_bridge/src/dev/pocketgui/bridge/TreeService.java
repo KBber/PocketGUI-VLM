@@ -1,7 +1,12 @@
 package dev.pocketgui.bridge;
 
 import android.accessibilityservice.AccessibilityService;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
 import android.content.Intent;
+import android.content.pm.ServiceInfo;
+import android.os.Build;
 import android.os.SystemClock;
 import android.view.accessibility.AccessibilityEvent;
 
@@ -18,6 +23,8 @@ public final class TreeService extends AccessibilityService {
     private long lastEventUptime;
     private volatile long connectedAtUptime;
     private BridgeServer server;
+    private static final int FG_ID = 1;
+    private static final String FG_CHANNEL = "pocketgui_bridge";
 
     static boolean isConnected() {
         return connected;
@@ -30,9 +37,48 @@ public final class TreeService extends AccessibilityService {
             lastEventUptime = connectedAtUptime;
         }
         stopServer();
+        startBridgeForeground();
+        startKeepAlive();
         server = new BridgeServer(this);
         server.start();
         connected = true;
+    }
+
+    /** HyperOS freezes cached accessibility processes while a third-party app is foreground. */
+    private void startBridgeForeground() {
+        if (Build.VERSION.SDK_INT >= 26) {
+            final NotificationManager nm = getSystemService(NotificationManager.class);
+            if (nm != null && nm.getNotificationChannel(FG_CHANNEL) == null) {
+                nm.createNotificationChannel(new NotificationChannel(
+                        FG_CHANNEL, "PocketGUI Bridge", NotificationManager.IMPORTANCE_LOW));
+            }
+        }
+        final Notification.Builder b = Build.VERSION.SDK_INT >= 26
+                ? new Notification.Builder(this, FG_CHANNEL)
+                : new Notification.Builder(this);
+        final Notification notification = b
+                .setContentTitle("PocketGUI Bridge")
+                .setContentText("只读控件树，仅响应 USB 调试连接")
+                .setSmallIcon(android.R.drawable.ic_menu_view)
+                .setOngoing(true)
+                .build();
+        try {
+            if (Build.VERSION.SDK_INT >= 34) {
+                startForeground(FG_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+            } else {
+                startForeground(FG_ID, notification);
+            }
+        } catch (RuntimeException e) {
+            android.util.Log.w("PocketGuiBridge", "startForeground failed", e);
+        }
+    }
+
+    private void stopBridgeForeground() {
+        try {
+            stopForeground(true);
+        } catch (RuntimeException ignored) {
+            // Service already torn down.
+        }
     }
 
     /** Must stay O(1): apps with continuous animation deliver a steady stream of these. */
@@ -53,6 +99,8 @@ public final class TreeService extends AccessibilityService {
     public boolean onUnbind(Intent intent) {
         connected = false;
         stopServer();
+        stopKeepAlive();
+        stopBridgeForeground();
         return false;
     }
 
@@ -60,7 +108,30 @@ public final class TreeService extends AccessibilityService {
     public void onDestroy() {
         connected = false;
         stopServer();
+        stopKeepAlive();
+        stopBridgeForeground();
         super.onDestroy();
+    }
+
+    private void startKeepAlive() {
+        try {
+            final Intent intent = new Intent(this, KeepAliveService.class);
+            if (Build.VERSION.SDK_INT >= 26) {
+                startForegroundService(intent);
+            } else {
+                startService(intent);
+            }
+        } catch (RuntimeException e) {
+            android.util.Log.w("PocketGuiBridge", "KeepAlive start failed", e);
+        }
+    }
+
+    private void stopKeepAlive() {
+        try {
+            stopService(new Intent(this, KeepAliveService.class));
+        } catch (RuntimeException ignored) {
+            // Service already gone.
+        }
     }
 
     private synchronized void stopServer() {
