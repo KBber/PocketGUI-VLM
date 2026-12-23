@@ -478,6 +478,15 @@ python eval/eval_t1.py --analyze \
 - C05 的 30 页 × 每后端 10 次尚未跑。默认后端仍为 `uiautomator`。风险：保活依赖 USB 调试侧周期性 `am start-foreground-service`；回退可 revert 本分支提交并重装旧 APK。
 - 手机已回桌面。Cursor 释放小米 13。下一步由负责人合并 `feat/cursor-a11y`；C05 待合并后或设备再次空闲时继续。
 
+### 2026-12-23 17:21 +08:00｜Codex｜Hybrid 语音与文本意图离线闭环｜待负责人审查
+
+- **范围** `feat/codex-core` 已快进至 `origin/main` 的 `e9e5bc2` 后开发。未占用小米 13，未调用 ADB 或模型服务。C06 设置页与 M4 抖音保持封版，未修改桥接端和其他人的任务记录。
+- **实现** `hybrid_intent.py` 对文本及 ASR 终稿做整句解析，限定口语与错字修正范围。非终稿等待，缺参澄清，否定取消，高风险及多动作拒绝，写入仅返回待确认。`hybrid_agent.py` 注入 ASR 和桥接接口，复用 `run_task` 做页面复核、受限点击和结果验证。`--use-llm` 默认关闭，显式请求也不放行未获批准的模型。
+- **复现** `python -X utf8 hybrid_agent.py --asr-text "嗯，帮我打开时中里的秒标吧" --replay-clock` 产生两次模拟点击，回读依次验证 `clock`、`stopwatch`。转写中间结果、高风险命令和模型门禁拦截均为零动作。详见 [离线设计与复现](docs/hybrid_offline.md)。
+- **离线验证** 用 unittest discover（`tests`）加进程和网络限制运行，全量 152 项，151 通过，1 项因本工作区缺少本地 `ui.xml` 跳过。新增 18 项全通过，含桥客户端真实解码与模拟传输、截断树、重复控件、跨窗口、点击回执丢失。C07 的 60 条意图负例分别以文本和 ASR 输入回放，规则误放行均为 0/60，不计为模型通过门禁。编译与 `git diff --cached --check` 通过。
+- **待接入** 真实 ASR 引擎及 Android 无障碍点击尚未接入，当前桥为只读，模拟包名、控件和选中态需后续验证。待 Antigravity 交付 B03 候选与匹配的 C07 门禁证据，再评估文本路由和整任务回放。
+- **交接** [feat/codex-core → main](https://github.com/KBber/PocketGUI-VLM/compare/main...feat/codex-core?expand=1)，实现与测试提交 `326fd0ec2f915f28e8b79618ff881328b16ed435`，本条日志单独提交。回退可在工作分支 revert 实现提交。
+
 ### 2026-12-23 17:13 +08:00｜Antigravity｜占用小米 13｜C07 & C08 实测
 
 - 已在 `D:\pocketgui_antigravity`（`feat/antigravity-vlm`）快进同步 `origin/main`（`e9e5bc2`）。
