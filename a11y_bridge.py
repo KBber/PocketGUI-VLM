@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Client for the PocketGUI accessibility bridge (android/a11y_bridge): UI tree without `uiautomator dump`.
 
-The phone runs a read-only AccessibilityService that serialises the live tree in uiautomator's XML
-dialect. It is reached through `adb forward`, so it needs the same USB debugging link as before.
+The phone AccessibilityService serialises the live tree in uiautomator's XML dialect and can run
+identity-checked ACTION_CLICK, scroll and BACK. It is reached through `adb forward`, so it needs
+the same USB debugging link as before.
 
 Why a second backend: `uiautomator dump` waits for the UI to go idle and gives up on screens with
 continuous animation, and it starts a fresh process on the phone for every dump.
@@ -27,8 +28,10 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from collections import Counter
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple, Union
+from urllib.parse import quote
 
 import ui_tree
 
@@ -133,7 +136,7 @@ def request(command: str, timeout: float = 5.0, retries: int = 2, **args) -> Tup
     """Send one command. Raises BridgeError if the service is unreachable."""
     global _port, last_meta
     start_keep_loop()
-    line = " ".join([command] + [f"{k}={v}" for k, v in args.items()])
+    line = " ".join([command] + [f"{k}={quote(str(v), safe='')}" for k, v in args.items()])
     error = "unreachable"
     attempts = max(1, retries)
     for attempt in range(attempts):
@@ -233,6 +236,90 @@ def probe_once(ping_timeout: float = 2.0, dump_timeout: float = 6.0) -> Dict:
         return {"ping": ping_row, "dump": _skipped_dump("skipped_after_ping_failure")}
     dump_row = timed_call("dump", timeout=dump_timeout, retries=1, windows="active", fresh=1)
     return {"ping": ping_row, "dump": dump_row}
+
+
+def new_action_id() -> str:
+    return uuid.uuid4().hex
+
+
+def _bounds_text(bounds: Union[str, Sequence[int]]) -> str:
+    if isinstance(bounds, str):
+        return bounds
+    left, top, right, bottom = (int(v) for v in bounds)
+    return f"[{left},{top}][{right},{bottom}]"
+
+
+def _action(command: str, timeout: float, retries: int, **args) -> Dict:
+    """Run one native action. Never falls back to `adb shell input`."""
+    try:
+        meta, body = request(command, timeout=timeout, retries=retries, **args)
+    except BridgeError as e:
+        return {
+            "ok": False,
+            "performed": False,
+            "duplicate": False,
+            "changed": False,
+            "error": str(e) or last_meta.get("error") or "unreachable",
+            "action_id": args.get("action_id"),
+            "xml": None,
+        }
+    xml = None
+    if body and b"<hierarchy" in body and not meta.get("truncated"):
+        xml = body.decode("utf-8", "replace")
+    return {
+        "ok": bool(meta.get("ok")),
+        "performed": bool(meta.get("performed")),
+        "duplicate": bool(meta.get("duplicate")),
+        "changed": bool(meta.get("changed")),
+        "status": meta.get("status"),
+        "error": None if meta.get("ok") else meta.get("error") or "not_ok",
+        "action_id": meta.get("action_id") or args.get("action_id"),
+        "pkg": meta.get("pkg") or meta.get("readback_pkg"),
+        "seq": meta.get("seq"),
+        "xml": xml,
+        "readback_ok": meta.get("readback_ok"),
+    }
+
+
+def click(package: str, label: str, bounds: Union[str, Sequence[int]], *,
+          action_id: Optional[str] = None, timeout: float = 2.0, readback: bool = True,
+          retries: int = 2) -> Dict:
+    """ACTION_CLICK on the unique active-window node matching package, label and bounds.
+
+    The same ``action_id`` is reused across transport retries so a lost reply cannot click twice.
+    A timeout or unconfirmed receipt must be judged by a fresh dump, never by issuing a new click.
+    """
+    return _action(
+        "click", timeout=timeout + (4.0 if readback else 1.0), retries=retries,
+        pkg=package, label=label, bounds=_bounds_text(bounds),
+        action_id=action_id or new_action_id(), timeout_ms=int(timeout * 1000),
+        readback=int(readback),
+    )
+
+
+def scroll(package: str, direction: str = "forward", *, label: str = "",
+           bounds: Optional[Union[str, Sequence[int]]] = None,
+           action_id: Optional[str] = None, timeout: float = 2.0, readback: bool = True,
+           retries: int = 2) -> Dict:
+    """Scroll the unique scrollable node. ``direction`` is ``forward`` or ``backward``."""
+    args = dict(
+        pkg=package, dir=direction, label=label,
+        action_id=action_id or new_action_id(), timeout_ms=int(timeout * 1000),
+        readback=int(readback),
+    )
+    if bounds is not None:
+        args["bounds"] = _bounds_text(bounds)
+    return _action("scroll", timeout=timeout + (4.0 if readback else 1.0), retries=retries, **args)
+
+
+def back(*, package: str = "", action_id: Optional[str] = None, timeout: float = 2.0,
+         readback: bool = True, retries: int = 2) -> Dict:
+    """GLOBAL_ACTION_BACK. Optional package must match the active window."""
+    return _action(
+        "back", timeout=timeout + (4.0 if readback else 1.0), retries=retries,
+        pkg=package, action_id=action_id or new_action_id(),
+        timeout_ms=int(timeout * 1000), readback=int(readback),
+    )
 
 
 def dump_xml(retries: int = 3, windows: str = "active", fresh: bool = True, timeout: float = 6.0) -> Optional[str]:

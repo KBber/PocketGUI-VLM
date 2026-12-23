@@ -49,7 +49,8 @@ final class BridgeServer implements Runnable {
     private static final String TAG = "PocketGuiBridge";
     private static final int UID_ROOT = 0;
     private static final int UID_SHELL = 2000;
-    private static final int MAX_REQUEST_BYTES = 512;
+    private static final int MAX_REQUEST_BYTES = 1024;
+    private static final long MAX_ACTION_TIMEOUT_MS = 5_000;
     private static final int MAX_CONNECTIONS = 8;
     private static final int FIRST_READ_TIMEOUT_MS = 3_000;
     private static final int READ_TIMEOUT_MS = 15_000;
@@ -335,7 +336,7 @@ final class BridgeServer implements Runnable {
         for (int i = 1; i < parts.length; i++) {
             final int eq = parts[i].indexOf('=');
             if (eq > 0) {
-                args.put(parts[i].substring(0, eq), parts[i].substring(eq + 1));
+                args.put(parts[i].substring(0, eq), decode(parts[i].substring(eq + 1)));
             }
         }
 
@@ -353,6 +354,23 @@ final class BridgeServer implements Runnable {
                     break;
                 case "dump":
                     dump(args, reply);
+                    break;
+                case "click":
+                    act(svc.click(args.get("pkg"), args.get("label"), args.get("bounds"),
+                            args.get("action_id"),
+                            num(args, "timeout_ms", 2000, 50, MAX_ACTION_TIMEOUT_MS),
+                            !"0".equals(args.get("readback"))), reply);
+                    break;
+                case "scroll":
+                    act(svc.scroll(args.get("pkg"), args.get("label"), args.get("bounds"),
+                            args.get("dir"), args.get("action_id"),
+                            num(args, "timeout_ms", 2000, 50, MAX_ACTION_TIMEOUT_MS),
+                            !"0".equals(args.get("readback"))), reply);
+                    break;
+                case "back":
+                    act(svc.back(args.get("pkg"), args.get("action_id"),
+                            num(args, "timeout_ms", 2000, 50, MAX_ACTION_TIMEOUT_MS),
+                            !"0".equals(args.get("readback"))), reply);
                     break;
                 case "wait_event": {
                     final long since = num(args, "since", -1, -1, Long.MAX_VALUE);
@@ -409,6 +427,29 @@ final class BridgeServer implements Runnable {
         meta.put("h", r.height);
         meta.put("ms", Math.round(r.ms * 10) / 10.0);
         reply.body = r.xml;
+    }
+
+    private void act(ActionExecutor.Outcome outcome, Reply reply) throws JSONException {
+        final JSONObject src = outcome.meta;
+        final JSONObject meta = reply.meta;
+        final String[] keys = {
+            "ok", "error", "action_id", "duplicate", "performed", "changed", "status",
+            "pkg", "seq_before", "readback_ok", "readback_pkg", "readback_nodes", "readback_error"
+        };
+        for (String key : keys) {
+            if (src.has(key)) {
+                meta.put(key, src.get(key));
+            }
+        }
+        reply.body = outcome.body;
+    }
+
+    private static String decode(String raw) {
+        try {
+            return java.net.URLDecoder.decode(raw, "UTF-8");
+        } catch (Exception e) {
+            return raw;
+        }
     }
 
     private static long num(Map<String, String> args, String key, long fallback, long min, long max) {
