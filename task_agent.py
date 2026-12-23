@@ -424,22 +424,21 @@ def dark_mode_task(enable: bool = True, shell: Optional[Callable[[str], str]] = 
 
 def note_task(body: str) -> Task:
     """Create a note in MIUI Notes with deterministic literal body and post-save list verification."""
-    body_n = norm(body)
+    literal = body.strip()
 
     def _observe(nodes: Sequence[Node]) -> Observation:
-        if foreground_package(nodes) == HOME:
+        pkg = foreground_package(nodes)
+        if pkg == HOME:
             return Observation("home", frozenset({"home"}))
+        if pkg != NOTES:
+            return Observation("unknown", frozenset())
 
-        has_edit = any(n.attr.get("class", "").endswith("EditText") for n in nodes)
-        all_texts = [
-            n.attr.get(k, "").strip()
-            for n in nodes
-            for k in ("text", "content-desc")
-            if n.attr.get(k, "").strip()
-        ]
-        body_present = any(body_n and body_n in norm(t) for t in all_texts)
-
-        if has_edit:
+        visible = [n for n in nodes if n.area and n.attr.get("package") == NOTES]
+        editors = [n for n in visible if n.attr.get("class", "").endswith("EditText")]
+        # A matching toolbar label cannot verify typing. Keep punctuation and case:
+        # normalized substring matching would accept e.g. "C06-ab" for "C06a".
+        if editors:
+            body_present = any(literal and n.attr.get("text", "").strip() == literal for n in editors)
             facts = {"notes", "editor"}
             if body_present:
                 facts.add("typed")
@@ -447,7 +446,8 @@ def note_task(body: str) -> Task:
             return Observation("editor", frozenset(facts))
 
         facts = {"notes"}
-        if body_present:
+        values = (n.attr.get(k, "").strip() for n in visible for k in ("text", "content-desc"))
+        if literal and any(value == literal or literal in value.splitlines() for value in values):
             facts.add("saved")
             return Observation("notes", frozenset(facts), body)
         return Observation("notes", frozenset(facts))
