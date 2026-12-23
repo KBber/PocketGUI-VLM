@@ -22,8 +22,11 @@ Examples:
 import argparse
 import base64
 import json
+import math
 import random
 import re
+import statistics
+import subprocess
 import sys
 import time
 from datetime import datetime
@@ -315,6 +318,87 @@ def find_save_button(
     )
 
 
+def _same_app(nodes: Sequence[Node], pkg: str) -> bool:
+    return foreground_package(nodes) == pkg and all(
+        n.attr.get("package", "") in ("", pkg)
+        or (n.attr.get("package") == "com.android.systemui" and not n.actionable)
+        for n in nodes if n.area
+    )
+
+
+def _comment_panel(nodes: Sequence[Node], width: int, height: int) -> str:
+    """Only an empty Douyin composer plus a separate heading justifies Back."""
+    heading = composer = False
+    for n in nodes:
+        if n.attr.get("package") != APP_PACKAGE_MAP["抖音"] or not n.area:
+            continue
+        text = n.attr.get("text", "").strip()
+        label = text or n.attr.get("content-desc", "").strip()
+        if n.attr.get("class", "").endswith("EditText"):
+            if text or n.flag("focused"):
+                return "blocked"
+            composer |= n.center[1] >= height * 0.75
+        elif n.center[1] >= height * 0.75 and label in ("留下你的精彩评论吧", "说点什么吧", "发条评论"):
+            composer = True
+        elif n.center[0] < width * 0.75 and n.center[1] < height * 0.75:
+            heading |= bool(re.fullmatch(r"(?:全部评论|共?[\d.万+]+\s*条评论)", label))
+    if heading and composer:
+        return "empty"
+    return "blocked" if heading or composer else "none"
+
+
+def _player_controls(nodes, width, height):
+    """A package match alone also includes profile, search and message screens."""
+    return any(
+        n.attr.get("package") == APP_PACKAGE_MAP["抖音"]
+        and n.center[0] >= width * 0.72 and n.bounds[1] < height * 0.90
+        and (_save_control(n) or any(re.match(r"^(?:点赞|评论|分享)[，,\s\d]", s) for s in n.labels()))
+        for n in candidates(nodes, width, height)
+    )
+
+
+def _read_browse_page(pkg, width, height, dry_run):
+    """One bounded re-read for a missing tree. Package evidence alone never authorizes a swipe."""
+    for attempt in range(2):
+        try:
+            nodes = parse(dump_xml_safe(pkg, width, height, dry_run=dry_run) or "")
+        except (OSError, subprocess.SubprocessError):
+            nodes = []
+        if nodes:
+            actual = foreground_package(nodes)
+            if actual not in APP_PACKAGE_MAP.values() or not _same_app(nodes, pkg or actual):
+                return [], "app_changed"
+            return nodes, ""
+        if attempt or not pkg or dumpsys_foreground_package() != pkg:
+            break
+        time.sleep(0.4)
+    return [], "unreadable"
+
+
+def _browse_page(pkg, width, height, dry_run):
+    nodes, error = _read_browse_page(pkg, width, height, dry_run)
+    if error or foreground_package(nodes) != APP_PACKAGE_MAP["抖音"]:
+        return nodes, error
+    panel = _comment_panel(nodes, width, height)
+    if panel == "none":
+        return (nodes, "") if _player_controls(nodes, width, height) else ([], "not_feed")
+    if dry_run or panel != "empty":
+        return [], "comment_needs_human"
+    pkg = APP_PACKAGE_MAP["抖音"]
+    fresh, error = _read_browse_page(pkg, width, height, dry_run)
+    if error or _comment_panel(fresh, width, height) != "empty":
+        return [], error or "comment_changed"
+    try:
+        adb("shell", "input", "keyevent", "4", timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return [], "back_unconfirmed"
+    time.sleep(0.6)
+    feed, error = _read_browse_page(pkg, width, height, dry_run)
+    if error or _comment_panel(feed, width, height) != "none" or not _player_controls(feed, width, height):
+        return [], error or "back_unconfirmed"
+    return feed, "comment_recovered"
+
+
 def save_current_item(
     item: ContentItem,
     pkg: str,
@@ -327,6 +411,8 @@ def save_current_item(
     """Recheck content and button before a toggle, then verify without retrying the tap."""
     if decision.point is None:
         return "save_button_not_found"
+    if pkg == APP_PACKAGE_MAP["抖音"]:
+        allow_ambiguous_save = False
     st = save_state(decision.node)
     if st == "saved":
         return "already_saved"
@@ -340,10 +426,17 @@ def save_current_item(
     adapter = get_adapter(pkg)
 
     def observe_button() -> Optional[Node]:
-        nodes = parse(dump_xml(retries=2) or "")
-        if foreground_package(nodes) != pkg or not adapter.is_detail_page(nodes, width, height):
+        try:
+            nodes = parse(dump_xml(retries=2) or "")
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if not _same_app(nodes, pkg) or not adapter.is_detail_page(nodes, width, height):
+            return None
+        if pkg == APP_PACKAGE_MAP["抖音"] and _comment_panel(nodes, width, height) != "none":
             return None
         current = adapter.parse_feed_item(nodes, width, height)
+        if current.is_ad or current.is_live:
+            return None
         if (current.author, current.title, current.caption) != (item.author, item.title, item.caption):
             return None
         hits = [
@@ -360,16 +453,17 @@ def save_current_item(
         return "already_saved"
     if btn_st != "unsaved" and not allow_ambiguous_save:
         return "save_state_unknown"
-    before_labels = " ".join(button.labels())
     verdict = guard({"action": "click"}, button, pkg, allowed_pkgs={pkg})
     if verdict != "allow":
         return f"guard_{verdict}"
-    tap_point(*decision.point)
+    try:
+        tap_point(*decision.point)
+    except (OSError, subprocess.SubprocessError):
+        # The device may already have applied the toggle. Only read back.
+        pass
     time.sleep(0.6)
     after = observe_button()
     if is_already_saved(after):
-        return "saved"
-    if allow_ambiguous_save and after is not None and " ".join(after.labels()) != before_labels:
         return "saved"
     return "save_unconfirmed"
 
@@ -470,7 +564,7 @@ def main() -> None:
     p.add_argument("--max-dwell", type=float, default=3.5, help="Max human-like dwell seconds per video")
     p.add_argument("--dry-run", action="store_true", help="Inspect & log decisions without tapping or swiping")
     p.add_argument("--list-only", action="store_true", help="Curate matching items into candidate list without clicking save")
-    p.add_argument("--allow-ambiguous-save", action="store_true", help="Allow tapping ambiguous '收藏 N' controls (e.g. XHS) and verify label/count change")
+    p.add_argument("--allow-ambiguous-save", action="store_true", help="Allow ambiguous controls outside Douyin; success still requires explicit saved state")
     p.add_argument("--log", default="", help="Optional JSONL log path")
     args = p.parse_args()
 
@@ -522,30 +616,21 @@ def main() -> None:
 
     saved_count = 0
     inspected = 0
-    unreadable_streak = 0
+    feed_times = []
+    seen_feed = set()
+    stop_reason = "limit"
     seen_cards: set = set()
     curated: list = []
     with log_path.open("w", encoding="utf-8") as wf:
         for idx in range(1, args.max_videos + 1):
             t_step0 = time.perf_counter()
-            xml = dump_xml_safe(target_pkg, width, height, dry_run=args.dry_run)
-            if not xml:
-                fg = dumpsys_foreground_package()
-                if target_pkg and fg == target_pkg and not args.dry_run and unreadable_streak < 2:
-                    unreadable_streak += 1
-                    print(f"[{idx}/{args.max_videos}] 页面暂不可读（前台仍为 {fg}，第 {unreadable_streak}/3 次），跳过并上滑。")
-                    human_swipe_next(width, height, dry_run=False)
-                    time.sleep(0.9)
-                    continue
-                print(f"[{idx}/{args.max_videos}] 无法确认当前页面（fg={fg}, 连续不可读={unreadable_streak + 1}），停止操作。")
+            nodes, event = _browse_page(target_pkg, width, height, args.dry_run)
+            if not nodes:
+                stop_reason = event
+                wf.write(json.dumps({"step": idx, "package": target_pkg, "action_taken": "stop",
+                                     "reason": event, "step_ms": round((time.perf_counter() - t_step0) * 1000, 1)}) + "\n")
                 break
-            unreadable_streak = 0
-
-            nodes = parse(xml)
             pkg = foreground_package(nodes)
-            if pkg not in APP_PACKAGE_MAP.values() or (target_pkg and pkg != target_pkg):
-                print(f"[{idx}/{args.max_videos}] 前台包名 {pkg} 与任务不符，停止操作。")
-                break
             target_pkg = pkg
             adapter = get_adapter(pkg)
 
@@ -627,13 +712,19 @@ def main() -> None:
                 continue
 
             item = adapter.parse_feed_item(nodes, width, height)
+            identity = (item.author, item.title, item.caption)
+            duplicate = identity in seen_feed
+            if item.title or item.caption:
+                seen_feed.add(identity)
             texts = item.searchable_texts()
             inspected += 1
             llm_ms = 0.0
             should_save = False
             reason = ""
 
-            if item.is_live or item.is_ad:
+            if duplicate and not args.dry_run:
+                reason = "skip_duplicate"
+            elif item.is_live or item.is_ad:
                 reason = "skip_live" if item.is_live else "skip_ad"
             else:
                 if keywords and texts:
@@ -675,29 +766,42 @@ def main() -> None:
                 "llm_ms": llm_ms,
                 "step_ms": step_ms,
                 "content_fields": len(texts),
+                "recovery": event or None,
+                "distinct_items": len(seen_feed),
             }
-            wf.write(json.dumps(rec, ensure_ascii=False) + "\n")
-            wf.flush()
-
             preview = " | ".join(texts[:4])[:70]
             print(
                 f"[{idx}/{args.max_videos}] pkg={pkg} | save={should_save} ({reason}) | "
                 f"act={action_taken} | layer={rec['route_layer']} | {step_ms:.0f}ms | {preview}"
             )
-
             if action_taken in {"stale_target", "save_unconfirmed"} or action_taken.startswith("guard_"):
-                break
-            if idx < args.max_videos:
-                dwell = random.uniform(args.min_dwell, args.max_dwell)
-                if not args.dry_run:
-                    time.sleep(dwell)
-                    if foreground_package(parse(dump_xml() or "")) != target_pkg:
-                        print("滑动前无法确认目标应用，停止操作。")
-                        break
-                human_swipe_next(width, height, dry_run=args.dry_run)
-                if not args.dry_run:
+                stop_reason = action_taken
+            elif idx < args.max_videos and not args.dry_run:
+                time.sleep(random.uniform(args.min_dwell, args.max_dwell))
+                fresh, event = _browse_page(target_pkg, width, height, False)
+                if not fresh:
+                    stop_reason = event
+                else:
+                    rec["recovery"] = event or rec["recovery"]
+                    try:
+                        human_swipe_next(width, height)
+                    except (OSError, subprocess.SubprocessError):
+                        stop_reason = "swipe_unconfirmed"
                     time.sleep(0.9)
+            rec["elapsed_ms"] = round((time.perf_counter() - t_step0) * 1000, 1)
+            feed_times.append(rec["elapsed_ms"])
+            if stop_reason != "limit" or idx == args.max_videos:
+                rec["stop_reason"] = stop_reason
+            wf.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            wf.flush()
+            if stop_reason != "limit":
+                break
 
+    if feed_times:
+        p90 = sorted(feed_times)[math.ceil(len(feed_times) * 0.9) - 1]
+        print(f"Feed elapsed n={len(feed_times)} distinct={len(seen_feed)} "
+              f"P50={statistics.median(feed_times):.1f}ms P90={p90:.1f}ms")
+    print(f"结束原因={stop_reason}")
     print(f"\n共检查 {inspected} 次，命中候选 {len(curated)} 条，已验证收藏 {saved_count} 条 | 日志: {log_path}")
     if curated:
         print("候选清单:")
