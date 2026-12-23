@@ -1,0 +1,62 @@
+{
+  "track": "B03",
+  "updated": "2026-12-23",
+  "purpose": "Candidate weight, quantization, and inference configurations for C07 (text routing), C08 (20-image CPU/OpenCL comparison), and Codex end-to-end replay.",
+  "gates": {
+    "c07_text_router": {
+      "dataset": "eval/e0_benchmark.jsonl",
+      "min_negatives": 150,
+      "max_false_accept_ci95_upper": 0.02,
+      "policy": "Keep --use-llm disabled until a candidate passes c07_gate_pass=true."
+    },
+    "c08_vision_backend": {
+      "n_images": 20,
+      "temperature": 0.0,
+      "cache_prompt": false,
+      "max_tokens": 160,
+      "max_garbled_rate": 0.0
+    }
+  },
+  "candidates": [
+    {
+      "id": "pocketgui-3b-q4_k_m-cpu",
+      "role": "vision_grounding_baseline",
+      "weights": "pocketgui-3b-q4_k_m.gguf",
+      "mmproj": "mmproj-f16.gguf",
+      "backend": "cpu",
+      "server_flags": ["-t", "4", "-c", "2048", "-np", "1"],
+      "status": "verified_baseline",
+      "notes": "Verified on Xiaomi 13: 36-42s new-image ViT+prompt, 15 tok/s decode, ~2.2GB RSS; failed E0 text smoke (false_accept_rate=1.0) so DO NOT enable for text routing."
+    },
+    {
+      "id": "pocketgui-3b-q4_0-opencl",
+      "role": "vision_grounding_opencl_candidate",
+      "weights": "pocketgui-3b-q4_0.gguf",
+      "mmproj": "mmproj-f16.gguf",
+      "backend": "opencl",
+      "server_flags": ["-ngl", "99", "-c", "2048", "-np", "1"],
+      "status": "pending_q4_0_export_and_c08",
+      "notes": "Adreno 740 OpenCL kernels optimize Q4_0 rather than Q4_K_M; pure-text OpenCL verified garble-free (1.1-2.9s). Export Q4_0 GGUF then run eval/bench_c08_vision.py against CPU baseline."
+    },
+    {
+      "id": "qwen2.5-1.5b-instruct-q4_k_m-text",
+      "role": "text_router_candidate",
+      "weights": "qwen2.5-1.5b-instruct-q4_k_m.gguf",
+      "mmproj": null,
+      "backend": "cpu",
+      "server_flags": ["-t", "4", "-c", "2048", "-np", "1"],
+      "status": "pending_c07_eval",
+      "notes": "Unfinetuned general instruction model to test refusal calibration on eval/e0_benchmark.jsonl (180 pos + 180 neg) before enabling --use-llm."
+    },
+    {
+      "id": "qwen2.5-vl-3b-base-q4_k_m-text",
+      "role": "text_router_ablation_control",
+      "weights": "qwen2.5-vl-3b-instruct-q4_k_m.gguf",
+      "mmproj": null,
+      "backend": "cpu",
+      "server_flags": ["-t", "4", "-c", "2048", "-np", "1"],
+      "status": "pending_c07_eval",
+      "notes": "Same-size unfinetuned control to isolate how much GUI SFT degraded text refusal calibration."
+    }
+  ]
+}
