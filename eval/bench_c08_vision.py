@@ -133,13 +133,14 @@ def eval_one(item: Dict, manifest_dir: Path, base_url: str, max_tokens: int, tim
     error = None
     try:
         img_bytes = img_path.read_bytes()
+        mime = "image/jpeg" if img_path.suffix.lower() in (".jpg", ".jpeg") else "image/png"
         raw, timings, wall_s = infer_gui(
             img_bytes,
             item["instruction"],
             max_tokens=max_tokens,
-            temperature=0.0,
             cache_prompt=False,
             base_url=base_url,
+            mime=mime,
             timeout=timeout,
         )
         wall_ms = round(wall_s * 1000.0, 1)

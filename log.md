@@ -477,3 +477,40 @@ python eval/eval_t1.py --analyze \
 - 离线：`python -X utf8 -m unittest discover -s tests` 105 项，104 通过、1 项跳过。`python android/a11y_bridge/build_apk.py` 已产出 APK。未把临时诊断脚本和 `eval_logs/` 纳入提交。
 - C05 的 30 页 × 每后端 10 次尚未跑。默认后端仍为 `uiautomator`。风险：保活依赖 USB 调试侧周期性 `am start-foreground-service`；回退可 revert 本分支提交并重装旧 APK。
 - 手机已回桌面。Cursor 释放小米 13。下一步由负责人合并 `feat/cursor-a11y`；C05 待合并后或设备再次空闲时继续。
+
+### 2026-12-23 17:13 +08:00｜Antigravity｜占用小米 13｜C07 & C08 实测
+
+- 已在 `D:\pocketgui_antigravity`（`feat/antigravity-vlm`）快进同步 `origin/main`（`e9e5bc2`）。
+- 现占用小米 13 执行 C07（`eval/e0_benchmark.jsonl` 360 条、180 负例，`pocketgui-3b-q4_k_m` 及基座/1.5B 对照）与 C08（固定 20 图 CPU vs OpenCL 视觉对照）。不修改 `task_agent.py` / `social_agent.py` / `a11y_bridge.py`。
+- 完成后将关闭全部 `llama-server` 进程、恢复手机回桌面并在本日志登记释放。
+
+### 2026-12-23 19:12 +08:00｜Antigravity｜C07（360 条双模型）& C08（20 图 CPU vs OpenCL）实测完成｜小米 13 已释放
+
+- **真机环境与收尾**：小米 13（HyperOS 3.0 / Android 16，1080×2400），已关闭全部 `llama-server` 进程并恢复回桌面（`com.miui.home`），电量 `55%`、温度 `45.4°C`。**Antigravity 现释放小米 13**。
+- **C07 正式 E0 360 条全量实测**（`eval/e0_benchmark.jsonl`：180 正例 + 180 独立负例，CPU `-t 4 -c 2048 -np 1`，`--warmup 3`，`temperature=0`，`cache_prompt=False`，0 报错，原始产物留本地 `eval_logs/c07_*`）：
+
+| 模型 | 正例准确率 | 拒答率 | 误接受率 | **`false_accept_ci95_upper`** | **`c07_gate_pass`** | P50 / P90 (ms) |
+| :--- | ---: | ---: | ---: | ---: | :---: | ---: |
+| `pocketgui-3b-q4_k_m`（微调 3B） | 87.78% (158/180) | 17.78% (32/180) | 82.22% (148/180) | **0.8676** | **`false`** | 4743 / 5018 |
+| `qwen2.5-1.5b-instruct-q4_k_m`（基座 1.5B） | 49.44% (89/180) | 88.33% (159/180) | 11.67% (21/180) | **0.1636** | **`false`** | 2384 / 2594 |
+
+  - 分任务：`pocketgui-3b` 在 `intent / candidate / topic` 误接受分别为 `58/60`、`60/60`、`30/60`；`qwen2.5-1.5b` 分别为 `6/60`、**`0/60`**、`15/60`（`topic` 准确率 `81.67%`）。
+  - **明确结论**：**`--use-llm` 必须继续保持关闭**（双模型均未达 `CI95_upper ≤ 0.02` 门禁）；文本路由绝不能复用 GUI 坐标微调 3B 权重，后续优先基于 **`qwen2.5-1.5b-instruct`** 做正/负拒答校准微调。
+- **C08 固定 20 图 CPU vs OpenCL 视觉对照**（20 张真实小米 13 页面缩至训练分辨率 `364×812`，`pocketgui-3b-q4_k_m.gguf` + `mmproj-f16.gguf`，`--warmup 1`，`temperature=0`，`cache_prompt=False`，`max_tokens=160`，报告留本地 `eval_logs/c08_compare.md`）：
+
+| 指标 | Run A (`cpu`, `-t 4`) | Run B (`opencl`, `-ngl 99`) |
+| :--- | ---: | ---: |
+| 样本量 / JSON 合规 | 20 / 95.0% (19/20) | 20 / 95.0% (19/20) |
+| Point-in-BBox 命中率 | **65.0% (13/20)** | **70.0% (14/20)** |
+| 乱码/异常率 | 5.0%（1 次 180 s 超时，0 文本乱码） | **0.0% (0/20)** |
+| Wall P50 / P90 (ms) | **59,419.6 / 64,478.5** | 115,298.7 / 121,209.5 |
+| Prompt / Decode P50 (ms) | 53,922.0 / 5,206.7 | 108,534.5 / 6,194.5 |
+| 服务端 VmRSS (MB) | 3,065.8 | **1,909.5**（省 **1.16 GB**） |
+
+  - 配对一致性：均命中 `12`、仅 CPU 命中 `1` (`c08_06`)、仅 OpenCL 命中 `2` (`c08_04`, `c08_15`)；**归一化坐标欧氏距离中位数仅 `8.0`（0–1000 空间）**。
+  - **结论**：Adreno 740 OpenCL 视觉链路**完全无乱码且精度与 CPU 高度对齐（14/20 vs 13/20，省 1.16 GB 内存）**；当前 `Q4_K_M` 下 OpenCL 慢于 CPU（1.94×）源于 Adreno kernel 针对 `Q4_0` 优化。
+- **B03 最终候选配置**（已更新 `scripts/b03_candidates.json`）：
+  1. 文本路由：保持 `--use-llm` 关闭（L1 + 关键词）；下一轮用 `qwen2.5-1.5b-instruct` 做拒答校准冲刺 C07；
+  2. 视觉兜底（L3）：当前速度优先选 `pocketgui-3b-q4_k_m` CPU（59.4 s），内存受限优先选 OpenCL（1.91 GB、0 乱码）；下一步在 Colab 导出 `pocketgui-3b-q4_0.gguf` 跑 OpenCL 提速复测。
+- **改动与测试**：仅修复 `eval/bench_c08_vision.py` 调用 `infer_gui()` 参数与 JPEG MIME，更新 `scripts/b03_candidates.json` 与 `log.md`，未触碰 `task_agent.py` / `social_agent.py` / `a11y_bridge.py`；全套单测复跑通过。
+- **待合并信息**：`feat/antigravity-vlm` → `main` | PR 链接：[feat/antigravity-vlm → main](https://github.com/KBber/PocketGUI-VLM/compare/main...feat/antigravity-vlm?expand=1)（回退方式：`git revert <SHA>`）。

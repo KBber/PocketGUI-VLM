@@ -1,7 +1,13 @@
 {
   "track": "B03",
   "updated": "2026-12-23",
-  "purpose": "Candidate weight, quantization, and inference configurations for C07 (text routing), C08 (20-image CPU/OpenCL comparison), and Codex end-to-end replay.",
+  "purpose": "Verified Xiaomi 13 C07 (360-case E0) and C08 (20-image CPU vs OpenCL) candidate matrix for Codex end-to-end replay and next-stage deployment.",
+  "decisions": {
+    "use_llm_enabled": false,
+    "use_llm_reason": "Both pocketgui-3b-q4_k_m (false_accept_ci95_upper=0.8676) and qwen2.5-1.5b-instruct-q4_k_m (false_accept_ci95_upper=0.1636) failed C07 gate (<=0.02 at n>=150). Keep --use-llm disabled; rely on L1 rules + keyword matching until refusal-calibrated 1.5B/3B text router passes C07.",
+    "recommended_text_router_base": "qwen2.5-1.5b-instruct-q4_k_m",
+    "recommended_vision_fallback": "pocketgui-3b-q4_k_m-cpu (faster: 59.4s vs 115.3s P50) or pocketgui-3b-q4_k_m-opencl (lower RAM: 1909.5MB vs 3065.8MB, 0% garbled, 70% hit; next step export Q4_0 for Adreno OpenCL speedup)."
+  },
   "gates": {
     "c07_text_router": {
       "dataset": "eval/e0_benchmark.jsonl",
@@ -25,18 +31,60 @@
       "mmproj": "mmproj-f16.gguf",
       "backend": "cpu",
       "server_flags": ["-t", "4", "-c", "2048", "-np", "1"],
-      "status": "verified_baseline",
-      "notes": "Verified on Xiaomi 13: 36-42s new-image ViT+prompt, 15 tok/s decode, ~2.2GB RSS; failed E0 text smoke (false_accept_rate=1.0) so DO NOT enable for text routing."
+      "status": "verified_c07_failed_c08_passed",
+      "c07_result": {
+        "n": 360,
+        "positive_accuracy": 0.8778,
+        "reject_accuracy": 0.1778,
+        "false_accept_rate": 0.8222,
+        "false_accept_ci95_upper": 0.8676,
+        "c07_gate_pass": false,
+        "p50_ms": 4743.0
+      },
+      "c08_result": {
+        "n": 20,
+        "json_valid_rate": 0.95,
+        "hit_rate": 0.65,
+        "garbled_rate": 0.05,
+        "garbled_note": "1 timeout at 180s on c08_15; 0 text garbling",
+        "wall_p50_ms": 59419.6,
+        "wall_p90_ms": 64478.5,
+        "prompt_p50_ms": 53922.0,
+        "decode_p50_ms": 5206.7,
+        "rss_mb": 3065.8
+      }
+    },
+    {
+      "id": "pocketgui-3b-q4_k_m-opencl",
+      "role": "vision_grounding_opencl_verified",
+      "weights": "pocketgui-3b-q4_k_m.gguf",
+      "mmproj": "mmproj-f16.gguf",
+      "backend": "opencl",
+      "server_flags": ["-ngl", "99", "-c", "2048", "-np", "1"],
+      "status": "verified_c08_garble_free_low_rss",
+      "c08_result": {
+        "n": 20,
+        "json_valid_rate": 0.95,
+        "hit_rate": 0.7,
+        "garbled_rate": 0.0,
+        "wall_p50_ms": 115298.7,
+        "wall_p90_ms": 121209.5,
+        "prompt_p50_ms": 108534.5,
+        "decode_p50_ms": 6194.5,
+        "rss_mb": 1909.5,
+        "median_coord_dist_vs_cpu": 8.0
+      },
+      "notes": "0% garbled, +1 hit vs CPU (14/20 vs 13/20), saves 1.16GB RAM; ~1.94x slower than CPU due to Q4_K_M lacking Adreno Q4_0 fast kernels."
     },
     {
       "id": "pocketgui-3b-q4_0-opencl",
-      "role": "vision_grounding_opencl_candidate",
+      "role": "vision_grounding_opencl_next",
       "weights": "pocketgui-3b-q4_0.gguf",
       "mmproj": "mmproj-f16.gguf",
       "backend": "opencl",
       "server_flags": ["-ngl", "99", "-c", "2048", "-np", "1"],
-      "status": "pending_q4_0_export_and_c08",
-      "notes": "Adreno 740 OpenCL kernels optimize Q4_0 rather than Q4_K_M; pure-text OpenCL verified garble-free (1.1-2.9s). Export Q4_0 GGUF then run eval/bench_c08_vision.py against CPU baseline."
+      "status": "recommended_next_export",
+      "notes": "Export Q4_0 GGUF on Colab to unlock Adreno 740 OpenCL fast kernels while keeping 1.9GB RSS and 0% garbling."
     },
     {
       "id": "qwen2.5-1.5b-instruct-q4_k_m-text",
@@ -45,18 +93,19 @@
       "mmproj": null,
       "backend": "cpu",
       "server_flags": ["-t", "4", "-c", "2048", "-np", "1"],
-      "status": "pending_c07_eval",
-      "notes": "Unfinetuned general instruction model to test refusal calibration on eval/e0_benchmark.jsonl (180 pos + 180 neg) before enabling --use-llm."
-    },
-    {
-      "id": "qwen2.5-vl-3b-base-q4_k_m-text",
-      "role": "text_router_ablation_control",
-      "weights": "qwen2.5-vl-3b-instruct-q4_k_m.gguf",
-      "mmproj": null,
-      "backend": "cpu",
-      "server_flags": ["-t", "4", "-c", "2048", "-np", "1"],
-      "status": "pending_c07_eval",
-      "notes": "Same-size unfinetuned control to isolate how much GUI SFT degraded text refusal calibration."
+      "status": "verified_c07_failed_best_base_for_calibration",
+      "c07_result": {
+        "n": 360,
+        "positive_accuracy": 0.4944,
+        "reject_accuracy": 0.8833,
+        "false_accept_rate": 0.1167,
+        "false_accept_ci95_upper": 0.1636,
+        "c07_gate_pass": false,
+        "p50_ms": 2383.6,
+        "topic_accuracy": 0.8167,
+        "candidate_false_accept_n": 0
+      },
+      "notes": "2x faster than 3B, strong refusal (88.3%, 0/60 false accepts on candidate), best base model for small refusal-calibration SFT/DPO to pass C07."
     }
   ]
 }
