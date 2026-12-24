@@ -173,6 +173,37 @@ class TestOfflineLoop(unittest.TestCase):
         self.assertEqual(result["reason"], "asr_unavailable")
         self.assertFalse(bridge.mock_calls)
 
+    def test_miui_selected_child_and_scoped_timer_alias(self):
+        def screen(selected, bar="miuix_bottom_navigation_bar"):
+            def tab(label, x):
+                state = 'true' if label in selected else 'false'
+                attrs = f'package="{CLOCK}" enabled="true" selected="{state}" bounds="[{x},2100][{x+200},2300]"'
+                return (f'<node {attrs} clickable="true" content-desc="{label}">'
+                        f'<node {attrs} text="{label}" resource-id="{CLOCK}:id/miuix_navigation_bar_item_label_view"/>'
+                        '</node>')
+            return (f'<hierarchy><node package="{CLOCK}" resource-id="{CLOCK}:id/{bar}" '
+                    'bounds="[0,2100][1080,2300]">' + tab("秒表", 300) + tab("计时", 600) + '</node></hierarchy>')
+
+        clicks = []
+        bridge = AccessibilityBridge(lambda: screen(["计时"] if clicks else ["秒表"]), clicks.append, 1080, 2400)
+        result = run(Utterance("打开计时器"), bridge, poll_interval=0)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual([c.label for c in clicks], ["计时"])
+        for xml in (screen(["计时"], "other"), screen(["秒表", "计时"])):
+            click = Mock()
+            result = run(Utterance("打开计时器"), AccessibilityBridge(lambda: xml, click, 1080, 2400),
+                         poll_interval=0)
+            self.assertNotEqual(result["status"], "ok")
+            if "other" in xml:
+                click.assert_not_called()
+
+    def test_no_pager_scroll_after_ineffective_clock_click(self):
+        scroll = Mock()
+        xml = ClockReplay().dump_xml().replace('enabled="true"', 'enabled="true" scrollable="true"')
+        bridge = AccessibilityBridge(lambda: xml, Mock(), 1080, 2400, scroll=scroll)
+        self.assertEqual(run(Utterance("打开时钟"), bridge, poll_interval=0)["status"], "need_human")
+        scroll.assert_not_called()
+
     def test_selected_tab_required_and_wrong_tab_is_not_success(self):
         sim = ClockReplay()
         sim.page = "计时器"

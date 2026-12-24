@@ -78,6 +78,14 @@ def run_voice(audio: bytes, transcribe: Callable[[bytes], tuple[str, bool]],
     return session.push(Transcript(text, final))
 
 
+def _miui_tab(node):
+    while node is not None:
+        if node.attr.get("resource-id") == CLOCK + ":id/miuix_bottom_navigation_bar":
+            return True
+        node = node.parent
+    return False
+
+
 def _clock_state(nodes):
     if foreground_package(nodes) == HOME:
         return Observation("home", frozenset({"home"}))
@@ -85,6 +93,15 @@ def _clock_state(nodes):
         return Observation("unknown", frozenset())
     tabs = [(n, label) for n in nodes if n.area and n.attr.get("package") == CLOCK
             for label in (n.attr.get("text") or n.attr.get("content-desc"),) if label in TABS.values()]
+    # MIUI mirrors selection on both the tab and its child. Count only the
+    # navigation label view, never a page title or a timer start control.
+    if any(n.attr.get("resource-id") == CLOCK + ":id/miuix_bottom_navigation_bar" for n in nodes):
+        tabs = [(n, n.attr.get("text")) for n in nodes if n.area and _miui_tab(n)
+                and n.attr.get("resource-id") == CLOCK + ":id/miuix_navigation_bar_item_label_view"
+                and n.attr.get("package") == CLOCK]
+        if not any(label == "秒表" for _, label in tabs):
+            return Observation("unknown", frozenset())
+        tabs = [(n, "计时器" if label == "计时" else label) for n, label in tabs]
     if not tabs:
         return Observation("unknown", frozenset())
     selected = [label for n, label in tabs if n.flag("selected")]
@@ -103,6 +120,8 @@ def _navigation_task(goal: str) -> Task:
     steps = [Route("home", "clock", "时钟")]
     if goal in TABS:
         steps.append(Route("clock", goal, TABS[goal]))
+    if goal == "timer":
+        steps.append(Route("clock", goal, "计时"))
     return Task(goal, frozenset({HOME, CLOCK}), tuple(steps), _clock_state)
 
 
@@ -133,6 +152,8 @@ def _execute(task: Task, bridge: AccessibilityBridge, poll_interval: float) -> P
         if len(hits) != 1 or sum(label == hits[0][1] for _, label in matches) != 1:
             raise Blocked("unbound_target")
         node, label = hits[0]
+        if label == "计时" and (pkg != CLOCK or not _miui_tab(node)):
+            raise Blocked("unbound_target")
         attempts += 1
         try:
             bridge.click(Click(pkg, label, node.bounds))
@@ -162,7 +183,8 @@ def _execute(task: Task, bridge: AccessibilityBridge, poll_interval: float) -> P
                         scroll=do_scroll if bridge.scroll is not None else None,
                         back=do_back if bridge.back is not None else None,
                         max_actions=5 if bridge.scroll is not None else 4,
-                        max_scrolls=2 if bridge.scroll is not None else 0,
+                        # Scrolling the launcher or clock pager may switch tabs unrelated to the goal.
+                        max_scrolls=2 if bridge.scroll is not None and CLOCK not in task.packages else 0,
                         max_nav_retries=1,
                         timeout=20 if bridge.scroll is not None else 15,
                         poll_interval=poll_interval)
