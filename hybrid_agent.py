@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 from typing import Callable, Optional
 
+from asr_adapter import ASRSession, Transcript, no_action, recognize_file
 from hybrid_intent import (
     C07GateError,
     Intent,
@@ -67,13 +68,14 @@ def run_voice(audio: bytes, transcribe: Callable[[bytes], tuple[str, bool]],
               router: Optional[TextRouter] = None) -> dict:
     """Injected ASR returns (transcript, is_final). Never persist audio or intermediate text."""
     if not isinstance(audio, bytes) or not audio:
-        return run(Utterance("", "asr"))
+        return no_action("clarify", "empty")
     try:
         text, final = transcribe(audio)
     except (OSError, ValueError, TypeError):
         return dict(source="asr", status="reject", reason="asr_unavailable",
                     goal=None, actions=0, verified=[])
-    return run(Utterance(text, "asr", final), bridge, use_llm=use_llm, router=router)
+    session = ASRSession(lambda value: run(Utterance(value, "asr"), bridge, use_llm=use_llm, router=router))
+    return session.push(Transcript(text, final))
 
 
 def _clock_state(nodes):
@@ -172,6 +174,8 @@ def run(utterance: Utterance, bridge: Optional[AccessibilityBridge] = None, *,
         use_llm: bool = False, poll_interval: float = 0.2,
         router: Optional[TextRouter] = None) -> dict:
     """Only a finalized, ready navigation goal can read the bridge."""
+    if utterance.final is not True:
+        return no_action("pending", "await_final")
     intent: Intent = route(utterance, use_llm=use_llm, router=router)
     result = dict(source=utterance.source, status=intent.status, goal=intent.goal,
                   reason=intent.reason, actions=0, verified=[])
@@ -219,6 +223,8 @@ def main():
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--instruction", help="Text command")
     source.add_argument("--asr-text", help="Speech transcript, not raw audio")
+    source.add_argument("--audio-file", type=Path, help="Local mono 16 kHz PCM16 WAV, up to 30 seconds")
+    parser.add_argument("--asr-model-dir", type=Path, help="Local SenseVoice int8 directory")
     parser.add_argument("--partial", action="store_true", help="Unfinished ASR hypothesis")
     mode_group = parser.add_mutually_exclusive_group()
     mode_group.add_argument("--replay-clock", action="store_true", help="Use the simulated clock, never ADB")
@@ -230,10 +236,23 @@ def main():
     parser.add_argument("--model-tag", default="", help="Expected model_tag in --c07-report/run.json")
     parser.add_argument("--base-url", default="http://127.0.0.1:8080", help="Local llama-server URL when --c07-report passes")
     args = parser.parse_args()
-    if args.instruction is not None and args.partial:
+    if args.asr_text is None and args.partial:
         parser.error("--partial requires --asr-text")
-    utterance = (Utterance(args.instruction) if args.instruction is not None
-                 else Utterance(args.asr_text, "asr", not args.partial))
+    if (args.audio_file is None) != (args.asr_model_dir is None):
+        parser.error("--audio-file and --asr-model-dir must be used together")
+    if args.instruction is not None:
+        result = _dispatch(args, Utterance(args.instruction))
+    else:
+        event = (recognize_file(args.audio_file, args.asr_model_dir) if args.audio_file is not None
+                 else Transcript(args.asr_text, not args.partial))
+        session = ASRSession(lambda text: _dispatch(args, Utterance(text, "asr")))
+        result = session.push(event) if event is not None else no_action("reject", "asr_unavailable")
+    result.setdefault("mode", "parse_only")
+    print(json.dumps(result, ensure_ascii=False))
+    return 0 if result["status"] in ("ok", "ready") else 2
+
+
+def _dispatch(args, utterance):
     router: Optional[TextRouter] = None
     if args.use_llm and args.c07_report is not None:
         try:
@@ -244,8 +263,7 @@ def main():
             out = dict(source=utterance.source, status="reject", goal=None,
                        reason="c07_gate_closed", gate_detail=str(exc), actions=0, verified=[],
                        mode="live_a11y" if args.live_a11y else ("offline_clock" if args.replay_clock else "parse_only"))
-            print(json.dumps(out, ensure_ascii=False))
-            return 2
+            return out
 
     if args.replay_clock:
         bridge = ClockReplay().bridge()
@@ -262,8 +280,7 @@ def main():
 
     result = run(utterance, bridge, use_llm=args.use_llm, poll_interval=poll_interval, router=router)
     result["mode"] = mode_name
-    print(json.dumps(result, ensure_ascii=False))
-    return 0 if result["status"] in ("ok", "ready") else 2
+    return result
 
 
 if __name__ == "__main__":
