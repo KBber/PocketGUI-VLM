@@ -117,6 +117,38 @@ class TestC08VisionBenchmarkAndB03(unittest.TestCase):
         self.assertGreaterEqual(len(cfg["candidates"]), 3)
         self.assertEqual(cfg["gates"]["c07_text_router"]["min_negatives"], 150)
 
+    def test_logprob_extract_and_offline_threshold_sweep(self):
+        lp_payload = {
+            "content": [
+                {"token": "{", "logprob": 0.0},
+                {"token": "\"id\": ", "logprob": 0.0},
+                {"token": "0", "logprob": -0.05, "top_logprobs": [
+                    {"token": "0", "logprob": -0.05},
+                    {"token": "-", "logprob": -3.05},
+                ]},
+                {"token": "}", "logprob": 0.0},
+            ]
+        }
+        conf = e0_text.extract_confidence(lp_payload)
+        self.assertAlmostEqual(conf["answer_logprob"], -0.05, places=4)
+        self.assertGreater(conf["answer_prob"], 0.95)
+        self.assertAlmostEqual(conf["reject_margin"], 3.0, places=4)
+
+        # 180 positives (prob 0.99) + 178 true negatives + 2 low-confidence false accepts (prob 0.72)
+        rows = (
+            [{"key": f"p{i}", "task": "intent", "gold": 0, "prediction": 0, "error": None, "wall_ms": 100.0, "answer_prob": 0.99} for i in range(180)]
+            + [{"key": f"n{i}", "task": "intent", "gold": -1, "prediction": -1, "error": None, "wall_ms": 100.0, "answer_prob": 0.99} for i in range(178)]
+            + [{"key": f"fa{i}", "task": "intent", "gold": -1, "prediction": 0, "error": None, "wall_ms": 100.0, "answer_prob": 0.72} for i in range(2)]
+        )
+        rep = e0_text.sweep_confidence_thresholds(rows, metric="answer_prob", thresholds=(0.0, 0.80, 0.995))
+        self.assertTrue(rep["any_gate_pass"])
+        self.assertEqual(rep["best_passing"]["threshold"], 0.80)
+        self.assertEqual(rep["best_passing"]["false_accept_n"], 0)
+        self.assertEqual(rep["best_passing"]["positive_accuracy"], 1.0)
+        md = e0_text.format_sweep_markdown(rep)
+        self.assertIn("c07_gate_pass", md)
+        self.assertIn("0.8", md)
+
 
 if __name__ == "__main__":
     unittest.main()
