@@ -9,6 +9,24 @@
 3. 回车保留，P 回听，R 重录，Q 退出。再次输入同一代号从未保存处继续。约 2 分半钟净录音时间。WAV、清单、`report.json` 仅保存在 `data/asr/recordings/session_代号/`，该目录由 Git 忽略，不上传。
 4. 完成后自动跑本地模型和模拟桥。另开同一场次可复评。没有语音时可直接运行单测，单测不使用麦克风。
 
+## 社媒 5 句
+
+双击 `tools/record_asr.cmd`，输入 `social_p01_quiet` 等以 `social_` 开头的新代号，按提示录制。每句 5 秒，退出后同名续录。[机器可读清单](../tools/asr_social.json) 与原 30 句分开。
+
+|文件|口语指令|
+|---|---|
+|s01.wav|打开抖音刷五条视频|
+|s02.wav|抖音刷一条端侧视觉模型视频，相关的帮我收藏|
+|s03.wav|去小红书搜端侧大模型，点进相关笔记收藏并返回|
+|s04.wav|打开抖音刷五条视频，算了，停下|
+|s05.wav|小红书搜端侧大模型，别收藏|
+
+录完自动离线校验完整计划和负例误路由，不操作手机，`verified` 为 null。先核对识别计划，尤其是撤回句。实测需已连接手机、启用桥和本地 B03 服务。仅对已核对的正例将 `--dry-run` 换成 `--live-a11y --social-llm --base-url http://127.0.0.1:18083`，端口与实际服务一致。实测会改变收藏状态。
+
+```powershell
+.venv\Scripts\python.exe -X utf8 hybrid_agent.py --audio-file data/asr/recordings/session_social_p01_quiet/s03.wav --asr-model-dir data/asr --dry-run
+```
+
 ## 录音清单
 
 只读第二列。第 19–24 句中途改口，本轮按保守策略整句停止，需重新发出清晰指令。脚本以 [JSON 清单](../tools/asr_prompts.json) 为准。

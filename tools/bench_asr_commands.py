@@ -48,9 +48,13 @@ def score(text, goal):
     session = ASRSession(lambda final: run(Utterance(final, "asr"), sim.bridge(), poll_interval=0))
     result = session.push(Transcript(text, True))
     routed = result["status"] in ("ok", "ready", "need_human")
-    correct = routed and result["goal"] == goal
+    if isinstance(goal, dict):
+        # No social executor in the recorder. Score every requested slot.
+        correct = routed and result.get("plan") == goal
+    else:
+        correct = routed and result["goal"] == goal
     return dict(positive=goal is not None, intent=correct if goal else not routed,
-                verified=bool(correct and result["status"] == "ok" and goal in result["verified"]),
+                verified=None if isinstance(goal, dict) else bool(correct and result["status"] == "ok" and goal in result["verified"]),
                 triggered=routed, clicked=bool(sim.clicks))
 
 
@@ -60,7 +64,7 @@ def summarize(rows):
     def metric(items, key):
         return f"{sum(r[key] for r in items)}/{len(items)}" if items else None
     chars = sum(r["chars"] for r in rows)
-    return dict(n=len(rows), intent=metric(pos, "intent"), verified=metric(pos, "verified"),
+    return dict(n=len(rows), intent=metric(pos, "intent"), verified=metric([r for r in pos if r["verified"] is not None], "verified"),
                 false_route=metric(neg, "triggered"), false_click=metric(neg, "clicked"),
                 cer=round(sum(r["errors"] for r in rows)/chars, 4) if chars else None,
                 ms=stats([r["ms"] for r in rows]))

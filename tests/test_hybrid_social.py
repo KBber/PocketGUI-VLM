@@ -120,7 +120,8 @@ class TestSocialExecution(unittest.TestCase):
         def missed(*args):
             args[5]["items"].append({"outcome": "skip_relevance"})
         with patch.object(social, "_dump_tree", return_value=xml), patch.object(social, "_social_loop", missed):
-            result = social.run_social(task, 1080, 2400)
+            with patch.object(social, "health", return_value=(True, "ok")):
+                result = social.run_social(task, 1080, 2400, model_url="http://127.0.0.1:8080")
             self.assertEqual((result["status"], result["reason"]), ("partial", "no_verified_save"))
             self.assertNotIn("saved", result["verified"])
 
@@ -140,3 +141,117 @@ class TestSocialExecution(unittest.TestCase):
                                                label="视频", readback=False)
         finally:
             social._SESSION.reset(token)
+
+
+class TestSocialB03(unittest.TestCase):
+    def test_runtime_training_contract_and_cache(self):
+        from scripts.build_b03_text_data import format_social_prompt
+        text = "端侧大模型" + "推理实测" * 60
+        expected = format_social_prompt("端侧大模型", ["正文与标签: " + text, "作者: @匿名"])
+        token = social._SESSION.set((lambda: False, {"actions": 0}))
+        try:
+            with patch.object(social, "chat", return_value=('{"save": true}', {}, .2)) as model:
+                self.assertTrue(social._relevance(text, "端侧大模型", "local", {}))
+                args = model.call_args.kwargs
+                self.assertEqual(args["messages"], [{"role": "user", "content": expected}])
+                self.assertFalse(args["cache_prompt"])
+                self.assertEqual(args["grammar"], social.SAVE_DECISION_GRAMMAR)
+        finally:
+            social._SESSION.reset(token)
+
+    def test_no_model_no_live_save(self):
+        with patch.object(social, "_dump_tree") as dump:
+            result = social.run_social(route(Utterance(B)).social, 1080, 2400)
+            self.assertEqual((result["reason"], result["actions"]), ("social_model_required", 0))
+            dump.assert_not_called()
+
+    def test_relevance_gate_for_both_apps(self):
+        for app, topic, caption in [
+            ("小红书", "端侧大模型", "端侧大模型部署，实测手机量化推理"),
+            ("抖音", "端侧视觉模型", "端侧视觉模型的离线应用与性能"),
+        ]:
+            task = SocialTask(app, "browse", topic, 1, True, True)
+            pkg = social.APP_PACKAGE_MAP[app]
+            for text, answer, expected in [
+                (caption, True, "saved"), (caption, False, "skip_relevance"),
+                ("周末看海与旅行摄影", True, "skip_relevance"),
+                ("旅行摄影" * 30 + topic, True, "skip_relevance"),
+            ]:
+                with self.subTest(app=app, answer=answer, expected=expected):
+                    adapter = Mock()
+                    adapter.parse_feed_item.return_value = social.ContentItem(app_mode="feed", caption=text)
+                    button = Mock(candidate_count=1)
+                    button.node.bounds = (602, 2200, 850, 2356)
+                    with patch.object(social, "get_adapter", return_value=adapter), \
+                            patch.object(social, "judge_content_llm", return_value=(answer, "ok", 5)), \
+                            patch.object(social, "find_save_button", return_value=button), \
+                            patch.object(social, "save_current_item", return_value="saved") as save:
+                        result = social._assess(task, [], pkg, 1080, 2400, "local", {})
+                        self.assertEqual(result, expected)
+                        self.assertEqual(save.call_count, int(expected == "saved"))
+
+    def test_douyin_caption_only_and_promotion_veto(self):
+        pkg = social.APP_PACKAGE_MAP["抖音"]
+        adapter = social.get_adapter(pkg)
+        task = route(Utterance(A)).social
+        for marker, expected in [("广告", "skip_ad"), ("直播中", "skip_live"), ("", "skip_relevance")]:
+            nodes = parse(f'<hierarchy><node package="{pkg}" text="旅行日记" resource-id="{pkg}:id/desc" '
+                          f'bounds="[0,1400][600,1640]"/><node package="{pkg}" text="端侧大模型{marker}" '
+                          'bounds="[0,1700][610,1880]"/></hierarchy>')
+            self.assertEqual(social._social_item(adapter, nodes, 1080, 2400).caption, "旅行日记")
+            with patch.object(social, "judge_content_llm", return_value=(True, "", 1)) as model, \
+                    patch.object(social, "save_current_item") as save:
+                self.assertEqual(social._assess(task, nodes, pkg, 1080, 2400, "local", {}), expected)
+                self.assertEqual(model.call_count, int(not marker))
+                save.assert_not_called()
+
+    def test_xhs_dark_star_requires_outline_and_empty_core(self):
+        icon = Mock()
+        vertices = {(54, 46), (65, 62), (85, 69), (72, 85), (75, 106),
+                    (54, 99), (34, 106), (36, 85), (23, 69), (44, 63)}
+        icon.getpixel.side_effect = lambda xy: (220, 220, 220) if xy in vertices else (28, 28, 28)
+        self.assertEqual(social._star_pixels(icon), "unsaved")
+        vertices.remove((54, 46))
+        self.assertEqual(social._star_pixels(icon), "unknown")
+        for color in ((0, 0, 0), (255, 192, 0), (255, 255, 255)):
+            icon.getpixel.side_effect = lambda xy: color
+            self.assertEqual(social._star_pixels(icon), "unknown")
+
+    def test_xhs_visual_before_native_after(self):
+        pkg = social.APP_PACKAGE_MAP["小红书"]
+        def screen(label):
+            return parse(f'<hierarchy><node package="{pkg}" text="端侧大模型部署" bounds="[30,900][800,1400]"/>'
+                         f'<node package="{pkg}" class="android.widget.Button" content-desc="{label}" '
+                         'clickable="true" enabled="true" bounds="[682,2202][869,2356]"/></hierarchy>')
+        before, after = screen("收藏 93"), screen("已收藏 94")
+        task = route(Utterance(B)).social
+        token = social._SESSION.set((lambda: False, {"actions": 0}))
+        try:
+            for star, final, expected, clicks in [
+                ("unknown", after, "save_state_unknown", 0), ("unsaved", after, "saved", 1),
+                ("unsaved", before, "save_unconfirmed", 1),
+            ]:
+                with patch.object(social, "_xhs_star_state", return_value=star), \
+                        patch.object(social, "_dump_tree", return_value="xml"), \
+                        patch.object(social, "parse", side_effect=[before, before, final, final, final]), \
+                        patch.object(social, "_click_node", return_value=(True, "ok")) as click, \
+                        patch.object(social, "judge_content_llm", return_value=(True, "ok", 1)), \
+                        patch.object(social.time, "sleep"):
+                    row = {}
+                    self.assertEqual(social._assess(task, before, pkg, 1080, 2400, "local", row), expected)
+                    self.assertEqual(click.call_count, clicks)
+                    if expected == "saved":
+                        self.assertEqual((row["before"], row["after"]), ("unsaved", "saved"))
+        finally:
+            social._SESSION.reset(token)
+
+    def test_social_recording_plan_slots(self):
+        from tools.record_asr import prompts
+        from tools.bench_asr_commands import score
+        rows = prompts(social=True)
+        self.assertEqual(len(rows), 5)
+        for item in rows:
+            outcome = score(item["text"], item["goal"])
+            self.assertTrue(outcome["intent"], item["id"])
+            self.assertFalse(outcome["clicked"])
+        self.assertFalse(score(rows[0]["text"], rows[1]["goal"])["intent"])
