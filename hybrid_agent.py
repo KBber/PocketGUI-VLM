@@ -1,6 +1,7 @@
 """Offline-default Hybrid entry point, with opt-in live `a11y_bridge` v0.2.x and C07-gated TextRouter."""
 import argparse
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from threading import Event
 import json
 from pathlib import Path
 from typing import Callable, Optional
@@ -65,7 +66,8 @@ def live_a11y_bridge(width: int = 1080, height: int = 2400) -> AccessibilityBrid
 
 def run_voice(audio: bytes, transcribe: Callable[[bytes], tuple[str, bool]],
               bridge: Optional[AccessibilityBridge] = None, *, use_llm: bool = False,
-              router: Optional[TextRouter] = None) -> dict:
+              router: Optional[TextRouter] = None, social_executor=None,
+              control=None) -> dict:
     """Injected ASR returns (transcript, is_final). Never persist audio or intermediate text."""
     if not isinstance(audio, bytes) or not audio:
         return no_action("clarify", "empty")
@@ -74,7 +76,8 @@ def run_voice(audio: bytes, transcribe: Callable[[bytes], tuple[str, bool]],
     except (OSError, ValueError, TypeError):
         return dict(source="asr", status="reject", reason="asr_unavailable",
                     goal=None, actions=0, verified=[])
-    session = ASRSession(lambda value: run(Utterance(value, "asr"), bridge, use_llm=use_llm, router=router))
+    session = ASRSession(lambda value: run(Utterance(value, "asr"), bridge, use_llm=use_llm, router=router,
+                                           social_executor=social_executor, control=control))
     return session.push(Transcript(text, final))
 
 
@@ -192,15 +195,32 @@ def _execute(task: Task, bridge: AccessibilityBridge, poll_interval: float) -> P
         return Progress(task.goal, reason=str(exc), actions=attempts)
 
 
+class SocialControl:
+    """Per-run stop latch. Feed additional finalized transcripts from the ASR listener."""
+    def __init__(self):
+        self.stopped = Event()
+
+    def accept(self, utterance: Utterance):
+        if route(utterance).status == "cancelled":
+            self.stopped.set()
+
+
 def run(utterance: Utterance, bridge: Optional[AccessibilityBridge] = None, *,
         use_llm: bool = False, poll_interval: float = 0.2,
-        router: Optional[TextRouter] = None) -> dict:
-    """Only a finalized, ready navigation goal can read the bridge."""
+        router: Optional[TextRouter] = None, social_executor=None,
+        control: Optional[SocialControl] = None) -> dict:
+    """Only finalized, ready plans may reach their designated executor."""
     if utterance.final is not True:
         return no_action("pending", "await_final")
     intent: Intent = route(utterance, use_llm=use_llm, router=router)
     result = dict(source=utterance.source, status=intent.status, goal=intent.goal,
                   reason=intent.reason, actions=0, verified=[])
+    if intent.status == "ready" and intent.social is not None:
+        result["plan"] = asdict(intent.social)
+        if social_executor is not None:
+            latch = control or SocialControl()
+            result.update(social_executor(intent.social, cancelled=latch.stopped.is_set))
+        return result
     if intent.status != "ready" or not intent.goal or bridge is None:
         return result
     progress = _execute(_navigation_task(intent.goal), bridge, poll_interval)
@@ -251,6 +271,8 @@ def main():
     mode_group = parser.add_mutually_exclusive_group()
     mode_group.add_argument("--replay-clock", action="store_true", help="Use the simulated clock, never ADB")
     mode_group.add_argument("--live-a11y", action="store_true", help="Execute on live phone via a11y_bridge v0.2.x")
+    mode_group.add_argument("--dry-run", action="store_true", help="Print plan without phone or server access")
+    parser.add_argument("--social-llm", action="store_true", help="Local content relevance only, independent of C07")
     parser.add_argument("--width", type=int, default=1080, help="Screen width for --live-a11y")
     parser.add_argument("--height", type=int, default=2400, help="Screen height for --live-a11y")
     parser.add_argument("--use-llm", action="store_true", help="Enable C07-gated TextRouter check")
@@ -300,7 +322,16 @@ def _dispatch(args, utterance):
         poll_interval = 0.0
         mode_name = "parse_only"
 
-    result = run(utterance, bridge, use_llm=args.use_llm, poll_interval=poll_interval, router=router)
+    executor = None
+    if args.live_a11y:
+        from functools import partial
+        from social_agent import run_social
+        executor = partial(run_social, width=args.width, height=args.height,
+                           model_url=args.base_url if args.social_llm else None)
+    elif args.dry_run:
+        mode_name = "dry_run"
+    result = run(utterance, bridge, use_llm=args.use_llm, poll_interval=poll_interval,
+                 router=router, social_executor=executor)
     result["mode"] = mode_name
     return result
 
