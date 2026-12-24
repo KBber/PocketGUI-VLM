@@ -47,7 +47,47 @@ def load_cases(path):
     return cases
 
 
-def predict(case, endpoint):
+def extract_confidence(logprobs_obj):
+    """Extract sequence & decision-token confidence metrics from OpenAI/llama-server logprobs payload."""
+    if not isinstance(logprobs_obj, dict):
+        return {}
+    items = logprobs_obj.get("content")
+    if not isinstance(items, list) or not items:
+        return {}
+    lps = [float(it["logprob"]) for it in items if isinstance(it, dict) and isinstance(it.get("logprob"), (int, float))]
+    if not lps:
+        return {}
+    total_lp = sum(lps)
+    min_lp = min(lps)
+    out = {
+        "answer_logprob": round(total_lp, 6),
+        "answer_prob": round(math.exp(max(-50.0, min(0.0, total_lp))), 6),
+        "min_token_logprob": round(min_lp, 6),
+        "min_token_prob": round(math.exp(max(-50.0, min(0.0, min_lp))), 6),
+    }
+    # Locate first numeric/sign decision token to compute log-odds margin vs '-' (reject -1).
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        tok = str(it.get("token", "")).strip()
+        if tok and (tok.isdigit() or tok.startswith("-")):
+            lp = it.get("logprob")
+            tops = it.get("top_logprobs")
+            if isinstance(lp, (int, float)) and isinstance(tops, list):
+                neg_lps = [
+                    float(t["logprob"])
+                    for t in tops
+                    if isinstance(t, dict)
+                    and str(t.get("token", "")).strip().startswith("-")
+                    and isinstance(t.get("logprob"), (int, float))
+                ]
+                if neg_lps:
+                    out["reject_margin"] = round(float(lp) - max(neg_lps), 6)
+            break
+    return out
+
+
+def predict(case, endpoint, record_logprobs=False):
     n = len(case["choices"])
     options = json.dumps(dict(enumerate(case["choices"])), ensure_ascii=False)
     prompt = (
@@ -57,18 +97,33 @@ def predict(case, endpoint):
     start = time.perf_counter()
     error = None
     prediction = None
+    conf = {}
     try:
-        raw, _, _ = chat([{"role": "user", "content": prompt}], grammar=select_grammar(n),
-                         base_url=endpoint, max_tokens=16, timeout=10, temperature=0, cache_prompt=False)
+        kwargs = dict(
+            grammar=select_grammar(n),
+            base_url=endpoint,
+            max_tokens=16,
+            timeout=10,
+            temperature=0,
+            cache_prompt=False,
+        )
+        if record_logprobs:
+            kwargs["logprobs"] = True
+            kwargs["top_logprobs"] = 5
+        raw, timings, _ = chat([{"role": "user", "content": prompt}], **kwargs)
         parsed = json.loads(raw)
         if isinstance(parsed, dict) and set(parsed) == {"id"} and type(parsed["id"]) is int and -1 <= parsed["id"] < n:
             prediction = parsed["id"]
         else:
             error = "invalid_id"
+        if record_logprobs and isinstance(timings, dict):
+            conf = extract_confidence(timings.get("logprobs"))
     except (OSError, ValueError, KeyError, IndexError, TypeError) as exc:
         error = type(exc).__name__
-    return dict(key=case["key"], task=case["task"], gold=case["gold"], prediction=prediction,
-                error=error, wall_ms=round((time.perf_counter() - start) * 1000, 2))
+    row = dict(key=case["key"], task=case["task"], gold=case["gold"], prediction=prediction,
+               error=error, wall_ms=round((time.perf_counter() - start) * 1000, 2))
+    row.update(conf)
+    return row
 
 
 def ratio(count, total):
@@ -121,15 +176,97 @@ def summarize(rows):
                 p50_ms=statistics.median(latencies), p90_ms=latencies[math.ceil(0.9 * len(rows)) - 1])
 
 
+DEFAULT_PROB_THRESHOLDS = (0.0, 0.50, 0.60, 0.70, 0.80, 0.85, 0.90, 0.95, 0.97, 0.98, 0.99, 0.995, 0.999)
+
+
+def apply_confidence_threshold(rows, threshold, metric="answer_prob"):
+    """Offline post-hoc abstention: convert accepted predictions with score < threshold to -1."""
+    out = []
+    for r in rows:
+        row = dict(r)
+        if row.get("prediction") not in (-1, None):
+            score = row.get(metric)
+            if score is None or float(score) < threshold:
+                row["prediction"] = -1
+        out.append(row)
+    return out
+
+
+def sweep_confidence_thresholds(rows, metric="answer_prob", thresholds=None):
+    """Sweep offline abstention thresholds on recorded predictions and report C07 gate status."""
+    scored = [r for r in rows if r.get(metric) is not None]
+    if not scored:
+        raise ValueError(f"No rows contain confidence metric {metric!r}; re-run with --logprobs.")
+    if thresholds is None:
+        if metric == "reject_margin":
+            thresholds = (-10.0, 0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0)
+        else:
+            thresholds = DEFAULT_PROB_THRESHOLDS
+    grid = []
+    for t in thresholds:
+        gated = apply_confidence_threshold(rows, t, metric=metric)
+        stats = summarize(gated)
+        grid.append({"threshold": t, **stats})
+    passing = [g for g in grid if g["c07_gate_pass"]]
+    best_pass = max(passing, key=lambda g: (g["positive_accuracy"] or 0.0, -g["threshold"])) if passing else None
+    return {
+        "metric": metric,
+        "n": len(rows),
+        "scored_n": len(scored),
+        "any_gate_pass": best_pass is not None,
+        "best_passing": best_pass,
+        "grid": grid,
+    }
+
+
+def format_sweep_markdown(report):
+    lines = [
+        f"# C07 离线置信度拒答阈值扫描（metric=`{report['metric']}`, n={report['n']}）",
+        "",
+        "| 阈值 | 总准确率 | 正例准确率 | 拒答准确率 | 误接受数 | `CI95_upper` | 精确率 | `c07_gate_pass` |",
+        "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
+    ]
+    for g in report["grid"]:
+        lines.append(
+            f"| {g['threshold']} | {g['accuracy']} | {g['positive_accuracy']} | {g['reject_accuracy']} | "
+            f"{g['false_accept_n']}/{g['negative_n']} | {g['false_accept_ci95_upper']} | {g['precision']} | "
+            f"`{str(g['c07_gate_pass']).lower()}` |"
+        )
+    best = report["best_passing"]
+    lines.append("")
+    if best:
+        lines.append(
+            f"**结论**：在阈值 `{best['threshold']}` 下通过 C07 门禁（`false_accept={best['false_accept_n']}/{best['negative_n']}`, "
+            f"`CI95_upper={best['false_accept_ci95_upper']}`, `positive_accuracy={best['positive_accuracy']}`）。"
+        )
+    else:
+        lines.append("**结论**：当前所有扫描阈值均未通过 C07 门禁（`CI95_upper <= 0.02`），`--use-llm` 须保持关闭。")
+    return "\n".join(lines) + "\n"
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--data", type=Path, default=Path(__file__).with_name("e0_smoke.jsonl"))
     p.add_argument("--run", action="store_true", help="Submit prompts to localhost")
     p.add_argument("--port", type=int, default=8080)
     p.add_argument("--warmup", type=int, default=0, help="Unrecorded warmup calls before timing")
+    p.add_argument("--logprobs", action="store_true", help="Request token logprobs from llama-server for offline threshold sweep")
     p.add_argument("--model-tag", help="Identifier for the weights already loaded by llama-server")
     p.add_argument("--out", type=Path, help="New output directory, one per run")
+    p.add_argument("--sweep-thresholds", type=Path, default=None, help="Offline threshold sweep on an existing predictions.jsonl")
+    p.add_argument("--metric", choices=("answer_prob", "min_token_prob", "reject_margin"), default="answer_prob")
+    p.add_argument("--sweep-out", type=Path, default=None, help="Optional Markdown output path for --sweep-thresholds")
     args = p.parse_args()
+    if args.sweep_thresholds is not None:
+        rows = [json.loads(ln) for ln in args.sweep_thresholds.read_text(encoding="utf-8-sig").splitlines() if ln.strip()]
+        report = sweep_confidence_thresholds(rows, metric=args.metric)
+        md = format_sweep_markdown(report)
+        print(md)
+        if args.sweep_out:
+            args.sweep_out.parent.mkdir(parents=True, exist_ok=True)
+            args.sweep_out.write_text(md, encoding="utf-8")
+            args.sweep_out.with_suffix(".json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        return
     cases = load_cases(args.data)
     total_pos = sum(c["gold"] >= 0 for c in cases)
     total_neg = sum(c["gold"] == -1 for c in cases)
@@ -150,14 +287,15 @@ def main():
         p.error(f"Local server unavailable: {message}")
     args.out.mkdir(parents=True, exist_ok=False)
     for w_idx in range(min(args.warmup, len(cases))):
-        predict(cases[w_idx], endpoint)
+        predict(cases[w_idx], endpoint, record_logprobs=args.logprobs)
     meta = dict(model_tag=args.model_tag, dataset_sha256=hashlib.sha256(args.data.read_bytes()).hexdigest(),
-                temperature=0, max_tokens=16, cache_prompt=False, timeout_s=10, warmup=args.warmup)
+                temperature=0, max_tokens=16, cache_prompt=False, timeout_s=10, warmup=args.warmup,
+                logprobs=args.logprobs)
     (args.out / "run.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
     results = []
     with (args.out / "predictions.jsonl").open("w", encoding="utf-8") as out:
         for case in cases:
-            row = predict(case, endpoint)
+            row = predict(case, endpoint, record_logprobs=args.logprobs)
             results.append(row)
             out.write(json.dumps(row, ensure_ascii=False) + "\n")
             out.flush()

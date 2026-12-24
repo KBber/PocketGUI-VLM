@@ -50,6 +50,8 @@ def chat(
     cache_prompt: bool = True,
     base_url: str = DEFAULT_BASE_URL,
     timeout: float = 180.0,
+    logprobs: bool = False,
+    top_logprobs: int = 0,
 ) -> Tuple[str, Dict[str, Any], float]:
     """
     Send a chat completion request to llama-server.
@@ -66,6 +68,10 @@ def chat(
     }
     if grammar:
         body["grammar"] = grammar
+    if logprobs:
+        body["logprobs"] = True
+        if top_logprobs > 0:
+            body["top_logprobs"] = top_logprobs
 
     req = urllib.request.Request(
         url,
@@ -76,8 +82,11 @@ def chat(
     with urllib.request.urlopen(req, timeout=timeout) as r:
         data = json.load(r)
     elapsed = time.perf_counter() - t0
-    content = data["choices"][0]["message"]["content"]
-    timings = data.get("timings", {})
+    choice = data["choices"][0]
+    content = choice["message"]["content"]
+    timings = dict(data.get("timings", {}))
+    if logprobs and "logprobs" in choice:
+        timings["logprobs"] = choice["logprobs"]
     return content, timings, elapsed
 
 
