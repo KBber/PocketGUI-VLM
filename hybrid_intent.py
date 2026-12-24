@@ -252,6 +252,9 @@ def route(utterance: Utterance, *, use_llm: bool = False,
         return Intent("reject", "unsafe")
     if _NEGATION.search(text) or text in ("停", "停下", "打住"):
         return Intent("cancelled", "negation_or_stop")
+    if utterance.source == "asr":
+        # Pause immediately after a navigation verb, never join separate actions.
+        text = re.sub(r"^(打开|进入|查看|查一下)(?:,|…|\.)+(?:嗯,?)?", r"\1", text)
     if _CHAIN.search(text):
         return Intent("reject", "multiple_actions")
     note = _NOTE.fullmatch(raw)

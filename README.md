@@ -16,7 +16,37 @@ Windows 在仓库根目录运行 [`tools/start.cmd`](tools/start.cmd)，用 Pyth
 
 ---
 
-## 核心特性与架构
+## 当前进展与离线入口
+
+Hybrid 将文本或语音终稿转换为结构化目标，先检查拒绝和澄清条件，再规划、执行并回读验证。默认只解析，不连接手机。以下回放无需模型或麦克风。
+
+```powershell
+python -X utf8 hybrid_agent.py --instruction "帮我打开秒表"
+python -X utf8 hybrid_agent.py --asr-text "嗯，打开……时中里的秒标吧" --replay-clock
+python -X utf8 hybrid_agent.py --asr-text "打开秒表" --partial
+python -X utf8 -m unittest discover -s tests
+```
+
+依次预期得到 `ready`、两次模拟点击后 `ok`、零动作 `pending`。本地 WAV 入口见 [ASR 选型与安装](docs/asr_design.md)，执行接口见 [Hybrid 回放](docs/hybrid_offline.md)。
+
+### 小米 13 已核验结果
+
+[实验日志](log.md) 记录了各轮配置和样本范围。取树耗时和整任务耗时分开统计。
+
+| 项目 | 实测与结论 |
+| --- | --- |
+| C02 无障碍桥 | v0.1.7 复测桌面、设置、抖音、小红书，ping 与取树每场景各 20/20。取树 P50 分别为 51.8、148.4、337.6、73.4 ms，约 52–338 ms。早期桌面和设置相对 uiautomator 分别提速 42.8×、14.8×（约 15–43×）。 |
+| C06 系统任务 | 版本查询和深色模式切换各 10/10，误完成均为 0。P50 分别为 28.76、25.58 秒，独立核对系统属性和夜间模式。 |
+| C07 文本 E0 | 两模型各测 360 条（正负各 180）。微调 3B Q4_K_M 正例正确 158/180，负例误接受 148/180，误接受率单侧 95% 上界 86.76%。基座 Qwen2.5 1.5B Instruct Q4_K_M 分别为 89/180、21/180、16.36%。两者均未通过 2% 门禁。 |
+| C08 视觉 | 固定 20 图，3B Q4_K_M 搭配 F16 投影。CPU / OpenCL 分别命中 13/20、14/20，均零文本乱码，CPU 有一次 180 秒超时。OpenCL 将服务端 VmRSS 从 3065.8 降至 1909.5 MB，省约 1.16 GB，但 P50 从 59.42 增至 115.30 秒。速度优先用 CPU。 |
+
+**保持 `--use-llm` 关闭。** Hybrid 只有在 `--c07-report` 指向匹配数据集的有效报告、负例至少 150、错误数为 0、上界 ≤2% 且 `c07_gate_pass=true` 时才允许模型复核。使用 `--model-tag` 核对模型。B03 新权重需单独复测。
+
+### 无障碍桥 v0.2.1
+
+[动作协议](docs/a11y_actions.md) 支持身份校验点击、滚动和返回，v0.2.1 接线已离线验证，仍待整机复测。Hybrid 显式加 `--live-a11y` 才进入真机模式，不能与 `--replay-clock` 同用。`demo_auto_tap.py` 和 `social_agent.py` 可指定 `--ui-backend a11y` 或设置 `POCKETGUI_UI_BACKEND=a11y`，未设置时默认 `uiautomator`。切换后端请另开会话。桥接模式不回退到 ADB 坐标点击，未确认动作只回读。真机前须安装并启用匹配版本的桥，核对设备、分辨率和目标应用并获得授权。
+
+## 视觉定位路径与模型下载
 
 ```text
 [用户指令]

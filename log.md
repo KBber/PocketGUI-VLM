@@ -552,3 +552,7 @@ python eval/eval_t1.py --analyze \
   - `python -X utf8 -m unittest discover -s tests`：**169 项测试（168 通过、1 跳过、0 失败）**，含新增 `tests/test_a11y_wiring.py` 与 `tests/test_b03_pipeline.py` 共 10 个综合测试方法及桌面 JVM `ActionIdentityHostTest`；
   - `git diff --check` 与全模块 `py_compile` 均零告警通过。
 - **待合并与明日执行清单**：`feat/antigravity-vlm` → `main` | PR 链接：[feat/antigravity-vlm → main](https://github.com/KBber/PocketGUI-VLM/compare/main...feat/antigravity-vlm?expand=1)（回退方式：`git revert <SHA>`）。明日接机/开 Colab 后依次执行：① 安装 `0.2.1` 桥接 APK 跑 `demo_auto_tap.py / hybrid_agent.py / social_agent.py` 的 `a11y` 真机验收与 C05；② Colab 跑 `scripts/run_b03.py --stage all`；③ 小米 13 跑 B03 1.5B C07 门禁与 3B `Q4_0` OpenCL C08 提速对照。
+
+## 协作约定
+
+自本轮起改为 `logs/<agent>.md` 分文件记录。Codex、Cursor、Antigravity 分别只追加 `logs/codex.md`、`logs/cursor.md`、`logs/antigravity.md`，本文件保留历史，不再追加并行日志。

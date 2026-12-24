@@ -18,6 +18,11 @@ bin_opencl/
 *.xml
 eval_logs/
 logs/
+!/logs/
+/logs/*
+!/logs/codex.md
+!/logs/cursor.md
+!/logs/antigravity.md
 data/
 images/
 
