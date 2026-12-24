@@ -40,6 +40,15 @@ class TestIntent(unittest.TestCase):
                 self.assertEqual(route(Utterance(text, "asr")).goal, goal)
                 self.assertNotEqual(route(Utterance(text)).status, "ready")
 
+    def test_spoken_clock_and_unpunctuated_filler(self):
+        for text, goal in (("进入十钟里的计时器", "timer"), ("打开嗯秒表", "stopwatch")):
+            self.assertEqual(route(Utterance(text, "asr")).goal, goal)
+            self.assertNotEqual(route(Utterance(text)).status, "ready")
+        for text in ("不要打开嗯秒表", "进入十钟里的计时器取消", "打开嗯秒表不对改成时钟",
+                     "打开嗯秒表然后转账", "设置十钟倒计时", "打开嗯秒表还是设置"):
+            self.assertNotEqual(route(Utterance(text, "asr")).status, "ready")
+        self.assertEqual(route(Utterance("新建便签：打开嗯秒表", "asr")).body, "打开嗯秒表")
+
     def test_note_preserves_literal_never_echoes_or_executes(self):
         body = "秒标  Beta=０.01，时中！"
         utterance = Utterance("帮我新建一条便签，内容是" + body, "asr")

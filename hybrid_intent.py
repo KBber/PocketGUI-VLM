@@ -160,7 +160,7 @@ def _model_check(text: str, intent: Intent, router: Optional[TextRouter] = None)
 # ASR corrections apply only within an anchored noun slot. In particular
 # never repair a verb, a negation, a number, or arbitrary dictated content.
 _ASR_NOUNS = {
-    "时中": "时钟", "时忠": "时钟", "实钟": "时钟",
+    "十钟": "时钟", "时中": "时钟", "时忠": "时钟", "实钟": "时钟",
     "秒标": "秒表", "秒裱": "秒表",
     "计时气": "计时器", "记时器": "计时器",
     "设制": "设置", "设至": "设置", "安桌版本": "安卓版本",
@@ -186,6 +186,10 @@ def _navigation(text: str, asr: bool) -> Intent:
 
     # Only explicit navigation may open a clock tab. Starting or resetting
     # a timer is a different task and must not be silently reduced to opening it.
+    if asr:
+        # A spoken filler can lose both commas. Only strip it before a complete
+        # navigation target, never inside a note, a negation or a second action.
+        text = re.sub(r"^(打开|进入)嗯,?(?=(?:时钟|秒表|计时器|设置)$)", r"\1", text)
     opened = re.fullmatch(_OPEN + r"(?:手机(?!信息)(?:上|里)?的?)?(.+?)(?:页面|界面)?", text)
     if not opened:
         opened = re.fullmatch(r"把(.+?)(?:给我)?(?:打开|调出来)", text)
