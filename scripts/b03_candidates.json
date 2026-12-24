@@ -6,7 +6,7 @@
     "use_llm_enabled": false,
     "use_llm_reason": "Both pocketgui-3b-q4_k_m (false_accept_ci95_upper=0.8676) and base qwen2.5-1.5b-instruct-q4_k_m (false_accept_ci95_upper=0.1636) failed C07 gate (<=0.02 at n>=150). Keep --use-llm closed by default; hybrid_agent.py now unlocks TextRouter ONLY when supplied a verified --c07-report matching eval/e0_benchmark.jsonl SHA-256 with overall.c07_gate_pass=true.",
     "recommended_text_router_base": "Qwen/Qwen2.5-1.5B-Instruct -> pocketgui-router-1.5b-q4_k_m.gguf (via scripts/run_b03.py --stage text)",
-    "recommended_vision_fallback": "pocketgui-3b-q4_k_m-cpu (59.4s P50) or pocketgui-3b-q4_0-opencl (1.9GB RSS, 0% garbled, Adreno 740 Q4_0 fast kernels via scripts/run_b03.py --stage vision)"
+    "recommended_vision_fallback": "pocketgui-3b-q4_0-opencl (75% hit, 100% JSON, 0% garbled, 48.8s P50, 1.30GB RSS with -ngl 99 --no-mmproj-offload; locked as slow L3 fallback ONLY when a11y_bridge fails)."
   },
   "gates": {
     "c07_text_router": {
@@ -86,15 +86,40 @@
     },
     {
       "id": "pocketgui-3b-q4_0-opencl",
-      "role": "vision_grounding_opencl_b03_target",
+      "role": "vision_grounding_opencl_recommended_l3_fallback",
       "weights": "pocketgui-3b-q4_0.gguf",
       "mmproj": "mmproj-q8_0.gguf",
       "backend": "opencl",
-      "launch_cmd": "python scripts/start_phone_server.py --backend opencl --model pocketgui-3b-q4_0.gguf --mmproj mmproj-q8_0.gguf -ngl 99 -c 2048 -np 1",
-      "eval_cmd": "python -X utf8 eval/bench_c08_vision.py --manifest eval_logs/c08_20/manifest.jsonl --run --backend opencl --model-tag pocketgui-3b-q4_0 --mmproj-tag mmproj-q8_0 --warmup 1 --out eval_logs/c08_opencl_q4_0",
-      "server_flags": ["-ngl", "99", "-c", "2048", "-np", "1"],
-      "status": "ready_for_colab_export_and_phone_bench",
-      "notes": "Exported by scripts/run_b03.py --stage vision to unlock Adreno 740 OpenCL fast Q4_0 kernels while keeping ~1.8GB RSS and 0% garbling."
+      "launch_cmd": "python scripts/start_phone_server.py --backend opencl --model pocketgui-3b-q4_0.gguf --mmproj mmproj-q8_0.gguf -ngl 99 --no-mmproj-offload -t 4 -c 2048 -np 1",
+      "eval_cmd": "python -X utf8 eval/bench_c08_vision.py --manifest eval_logs/c08_images/c08_20.jsonl --run --backend opencl --model-tag pocketgui-3b-q4_0 --mmproj-tag mmproj-q8_0 --warmup 1 --out eval_logs/c08_q4_0_opencl",
+      "server_flags": ["-ngl", "99", "--no-mmproj-offload", "-t", "4", "-c", "2048", "-np", "1"],
+      "status": "verified_c08_recommended_slow_fallback",
+      "c08_result": {
+        "n": 20,
+        "json_valid_rate": 1.0,
+        "hit_rate": 0.75,
+        "garbled_rate": 0.0,
+        "wall_p50_ms": 48830.9,
+        "wall_p90_ms": 50784.6,
+        "prompt_p50_ms": 44499.2,
+        "decode_p50_ms": 4139.3,
+        "rss_mb": 1300.0,
+        "hwm_mb": 1541.7,
+        "median_coord_dist_vs_cpu": 0.0
+      },
+      "c08_cpu_pair": {
+        "n": 20,
+        "json_valid_rate": 0.95,
+        "hit_rate": 0.6,
+        "garbled_rate": 0.05,
+        "wall_p50_ms": 46575.4,
+        "wall_p90_ms": 50529.9,
+        "prompt_p50_ms": 40996.6,
+        "decode_p50_ms": 4640.2,
+        "rss_mb": 2784.5,
+        "hwm_mb": 3588.7
+      },
+      "notes": "2.36x faster than Q4_K_M OpenCL (48.8s vs 115.3s), 100% JSON, 75% hit, 0% garbled, 1.30GB RSS. Must pass --no-mmproj-offload (offloading mmproj-q8_0 to Adreno OpenCL stalls ViT to 316s/img). Since wall P50 > 15s (44.5s in ViT/prefill), locked as slow L3 fallback only when A11y fails."
     },
     {
       "id": "qwen2.5-1.5b-instruct-q4_k_m-text",

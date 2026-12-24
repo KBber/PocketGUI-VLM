@@ -38,3 +38,26 @@
   - 在 `answer_prob` 与 `min_token_prob` 两条指标上扫描 `0.0 ~ 0.999` 全部 13 档阈值，均**无法在不重训的情况下通过 `CI95_upper <= 0.02` 门禁**：即使拉高到 `0.999`，误接受仍剩余 `3/180`（`CI95_upper = 0.0425`），同时正例召回从 `86.67%` 跌至 `45.56%` / `51.11%`；
   - **结论**：剩余 3 条误接受属于高置信度（`>0.999`）边界错误，单纯靠推理时 logprob 阈值无法压到 `0/180`；**`--use-llm` 继续保持默认关闭**，后续需通过 DPO/ORPO 或更强对比负例重训（B03-Text v2）冲刺门禁。
 - **代码改动与回归**：仅更新 `llm_client.py`、`eval/e0_text.py`、`tests/test_e0_c07_c08.py` 与本日志（未碰 `android/` 与 `log.md`），全套离线单测回归通过。
+
+### 2026-12-24 18:50 +08:00｜Antigravity｜B03-Vision 3B `Q4_0 + mmproj-q8_0` 小米 13 C08 CPU vs OpenCL 20 图复测与主线视觉定位定案｜已验证（手机已释放）
+
+- **环境与校验**：`feat/antigravity-vlm` 已快进同步 `origin/main`（`590ef41`），未启动 Colab，未动 `android/`、`log.md` 与 `main`。从 Google Drive `b03_artifacts/` 拉取并推入小米 13 `/data/local/tmp/pocketgui/`，本机与手机端 `sha256sum` 一致：
+  - `pocketgui-3b-q4_0.gguf`（1738.41 MB，`f25218ee58ce3fc0a161479bba02b7f31cca95b60b65deaed97b05fd90d3693a`）
+  - `mmproj-q8_0.gguf`（805.63 MB，`7aafb2ee17bc704f4d8cc8fb3db386fefa63743d5a5296522e5d2f143f8d2b90`）
+- **关键底层发现（`mmproj-q8_0` OpenCL 阻塞诊断）**：
+  - 将 `mmproj-q8_0.gguf` 直接 offload 到 Adreno 740 OpenCL（`-ngl 99` 且不加 `--no-mmproj-offload`）时，ViT 编码单图高达 **316 s** 触发 180 s 超时；
+  - 改为 **`-ngl 99 --no-mmproj-offload`**（3B `Q4_0` LLM 走 Adreno 740 OpenCL + `mmproj-q8_0` ViT 走 CPU `-t 4`）后，单图骤降至 **48.83 s**，较此前 `Q4_K_M` OpenCL（115.30 s）提速 **2.36×**，已在 `scripts/start_phone_server.py` 补齐 `--no-mmproj-offload` 开关。
+- **同口径 20 图四组对比**（`eval_logs/c08_images/c08_20.jsonl`，364×812，`warmup=1, temperature=0, cache_prompt=False, max_tokens=160, -c 2048 -np 1`，报告留本地 `eval_logs/c08_q4_0_compare.md`）：
+
+| 配置 | JSON 合规 | Point-in-BBox 命中 | 乱码/超时率 | Wall P50 / P90 (ms) | Prompt / Decode P50 (ms) | VmRSS / VmHWM (MB) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Q4_K_M + f16` CPU (`-t 4`) | 95.0% (19/20) | 65.0% (13/20) | 5.0% (1 超时) | 59,419.6 / 64,478.5 | 53,922.0 / 5,206.7 | 3,065.8 / — |
+| `Q4_K_M + f16` OpenCL (`-ngl 99`) | 95.0% (19/20) | 70.0% (14/20) | **0.0% (0/20)** | 115,298.7 / 121,209.5 | 108,534.5 / 6,194.5 | 1,909.5 / — |
+| `Q4_0 + q8_0` CPU (`-t 4`) | 95.0% (19/20) | 60.0% (12/20) | 5.0% (1 超时) | **46,575.4 / 50,529.9** | **40,996.6** / 4,640.2 | 2,784.5 / 3,588.7 |
+| **`Q4_0 + q8_0` OpenCL (`-ngl 99 --no-mmproj-offload`)** | **100.0% (20/20)** | **75.0% (15/20)** | **0.0% (0/20)** | **48,830.9 / 50,784.6** | 44,499.2 / **4,139.3** | **1,300.0 / 1,541.7** |
+
+  - 配对一致性（`Q4_0` CPU vs OpenCL）：均命中 `12`，仅 CPU `0`，仅 OpenCL **`3`**（`c08_03, c08_08, c08_17`），归一化坐标欧氏距离中位数 **`0.0`**。
+- **定案结论**：
+  1. **`Q4_0` OpenCL 能否反超 CPU？** 整图 Wall P50 与 CPU 基本持平但未反超（`48.83 s` vs `46.58 s`，仅慢 `2.25 s`），但 **Decode 已反超 CPU（`4.14 s` vs `4.64 s`）**，且在内存（**`1.30 GB` vs `2.78 GB`，省 `1.48 GB`**）、零超时（`0/20`）与命中率（**`75%` vs `60%`**）全面胜出；瓶颈 91% 在 ViT/Prefill（44.5 s）。
+  2. **视觉模型主线定位定案**：因单图仍远超 15 s（48.8 s），**正式定为「仅在 A11y 失败/无语义控件时的慢速 L3 兜底」**，绝不进入高频常规循环；推荐 L3 配置锁定为 **`pocketgui-3b-q4_0.gguf + mmproj-q8_0.gguf` + OpenCL (`-ngl 99 --no-mmproj-offload`)**（已更新 `scripts/b03_candidates.json`）。
+- **收尾**：已停服 `llama-server`、撤销端口转发并恢复小米 13 回桌面（电量 **`65%`**，温度 **`43.5°C`**）。

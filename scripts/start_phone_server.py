@@ -91,6 +91,7 @@ def build_server_script(
     model: str,
     mmproj: str = "mmproj-f16.gguf",
     no_mmproj: bool = False,
+    no_mmproj_offload: bool = False,
     threads: int = 4,
     ctx_size: int = 2048,
     parallel: int = 1,
@@ -109,6 +110,8 @@ def build_server_script(
         flags.append(f"--mmproj {mmproj}")
     if backend in ("opencl", "vulkan"):
         flags.append(f"-ngl {n_gpu_layers}")
+        if has_mm and no_mmproj_offload:
+            flags.append("--no-mmproj-offload")
     else:
         flags.append("-ngl 0")
         if has_mm:
@@ -154,6 +157,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--model", default="pocketgui-3b-q4_k_m.gguf")
     p.add_argument("--mmproj", default="mmproj-f16.gguf", help="Projector GGUF (ignored when --no-mmproj is set)")
     p.add_argument("--no-mmproj", action="store_true", help="Pure-text router mode without multimodal projector")
+    p.add_argument("--no-mmproj-offload", action="store_true", help="Keep mmproj ViT on CPU while offloading LLM to OpenCL/Vulkan")
     p.add_argument("--backend", choices=["cpu", "opencl", "vulkan"], default="cpu")
     p.add_argument("-t", "--threads", type=int, default=4)
     p.add_argument("-c", "--ctx-size", type=int, default=2048)
@@ -177,6 +181,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         model=args.model,
         mmproj=args.mmproj,
         no_mmproj=args.no_mmproj,
+        no_mmproj_offload=args.no_mmproj_offload,
         threads=args.threads,
         ctx_size=args.ctx_size,
         parallel=args.parallel,
