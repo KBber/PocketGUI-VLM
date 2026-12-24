@@ -83,6 +83,8 @@ class TestASR(unittest.TestCase):
 
     @unittest.skipUnless(importlib.util.find_spec("numpy"), "optional NumPy dependency")
     def test_local_decoder_normalizes_and_reuses_model_with_new_stream(self):
+        # Load native NumPy before patch.dict restores sys.modules on exit.
+        import numpy  # noqa: F401
         with tempfile.TemporaryDirectory() as tmp:
             model = Path(tmp)
             for name in ("tokens.txt", "model.int8.onnx"):
