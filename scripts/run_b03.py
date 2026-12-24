@@ -102,7 +102,7 @@ def build_text_sft_command(
         f"--use_hf true "
         f"--model {base_model} "
         f"--template qwen2_5 "
-        f"--train_type lora "
+        f"--tuner_type lora "
         f"--torch_dtype {dtype} "
         f"--dataset {train_jsonl} "
         f"--val_dataset {val_jsonl} "
