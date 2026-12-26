@@ -186,3 +186,128 @@
      - **3B 泛化强于 1.5B 但仍缺两项关键能力**：3B OpenCL 在任务 2 展现出令人惊喜的零样本跨页启动能力（桌面无抖音图标时主动点 `[3 '搜索']` → 全局搜索 `[11 '抖音']` 启动抖音），但在设置页仍误选 `蓝牙` 后陷入死循环未 `back`；在抖音直播页因 `500` token 预算按树序仅保留前 `14–16` 节点（被弹幕/福袋占满，遮掉右上角搜索入口）且未主动 `swipe_up` 离开直播间。
   3. **架构定论**：纯零样本 1.5B/3B 通用编号树规划在工程提速与零格式错后，真实多步成功率仍为 **0/2**；现阶段主线应继续坚持 **Hybrid 确定性状态机 + 1.5B 语义路由/相关性判断**，若后续探索通用 A11y 规划器，需重点解决：① GBNF 仅允许 `click` 作用在 `clk` 节点（过滤纯 `txt` 标题）；② 精简策略优先保留顶栏/底栏稳定导航控件而非高频刷新的直播弹幕；③ 使用多步轨迹 + `back`/`swipe_up` 脱困数据做专门 SFT。
 - **清理与回归**：已停服 `llama-server`（`ps -A` 残留 `0`）、撤除全部 ADB 端口转发、关闭无障碍服务（`enabled_accessibility_services=null, accessibility_enabled=0`）、强停设置与抖音并恢复桌面 `com.miui.home`（结束电量 **`20%`**，温度 **`42.6°C`**）。`tools\start.cmd` 通过，`python -m py_compile scripts/exp_a11y_tree_planner.py` 通过，全量 `python -X utf8 -m unittest discover -s tests` 共 `235` 项（`234` 通过，`1` 项缺本地 `ui.xml` 跳过），`git diff --check origin/main HEAD` 通过。回滚可按相反顺序 `git revert` 本日志提交与 `3939629e33dda78b6f8685dd3ce2fe76ed6502ea`。
+
+### 2026-12-26 17:32 +08:00｜Antigravity｜B04-Planner 第一阶段：通用前端升级 + AndroidControl/中文多步数据管线 + Colab 训练入口｜离线验收通过（待人工审阅样本后上 Colab）
+
+- **基线与边界**：`feat/antigravity-vlm` 已快进同步最新 `origin/main`（`438f1aa`）；实现提交 `2d715d4f055a3912d8a7731869f0c7154e5d39e1`，本日志另提交，比较链接 [feat/antigravity-vlm → main](https://github.com/KBber/PocketGUI-VLM/compare/main...feat/antigravity-vlm?expand=1)。全程未碰小米 13 真机、未启动 Colab 训练，未改动 `social_agent.py`、`hybrid_agent.py`、`hybrid_intent.py`、`android/` 或 `log.md`。大体积原始分片与 `.jsonl` 保持在 `.gitignore` 忽略目录内，仓库仅追踪脚本、单元测试、`.gitignore`、本日志与 [data/b04_planner_manifest.json](../data/b04_planner_manifest.json)。
+- **1. 通用前端升级（[scripts/exp_a11y_tree_planner.py](../scripts/exp_a11y_tree_planner.py)，零 App 硬编码）**：
+  - **精细动态 GBNF (`build_action_grammar`)**：区分可点击节点集 `clk` 与可编辑节点集 `edt`；语法层物理锁定 `click` 仅允许 `clkid`、`type` 仅允许 `edtid`，当前屏无 `edt` 时语法自动禁用 `type`。
+  - **导航优先通用剪枝 (`prune_ui_tree` + `select_budgeted_elements`)**：在 `≤500` token 预算内按通用几何与控件类型分级（Tier 0：编辑框 `edt` 及顶栏 `y<0.16H`/底栏 `y>0.86H` 稳定导航控件；Tier 1：中部主交互控件；Tier 2：短可读文本；Tier 3：高频滚动列表/弹幕项），裁剪后按空间顺序连续重编 `[0]..[K-1]`，彻底避免搜索框与返回键被弹幕挤出。
+  - **历史状态差分 (`format_history_entry`)**：每步强制记录 `changed` / `unchanged` / `error(...)`，并导出统一 `PLANNER_SYSTEM_PROMPT` 与 `build_planner_messages` 供训练管线 1:1 复用。
+- **2. 数据管线与门禁清单（[scripts/build_b04_planner_data.py](../scripts/build_b04_planner_data.py) + [data/b04_planner_manifest.json](../data/b04_planner_manifest.json)）**：
+  - **开源底座**：经国内直连镜像 `hf-mirror.com` 探测并拉取 `ckg/AndroidControlParsed-20k`（MIT 协议，无图纯文本无障碍树 Parquet 分片：`train-00000-of-00006.parquet` 53.99 MB 仅用于训练集、`test-00000-of-00001.parquet` 35.87 MB 仅用于验证集），保证官方 Episode 级严格隔离。
+  - **门禁核验（`gates_passed=true`, `leakage_hits=0`：`episode_overlap=0`, `prompt_overlap=0`, `eval_benchmark_overlap=0`）**：
+
+| 切分 | 总步数 | 独立 Episode | 底座 / 中文占比 | `click` | `type` (≥8%) | `swipe_up` (≥10%) | `back` (≥8%) | `done` (≥8%) | Token P50 / P95 / Max |
+| :--- | ---: | ---: | :---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| `train` (`data/b04_planner_train.jsonl`) | `3,860` | `3,224` | `72.54%` / **`27.46%`** | `50.78%` (1960) | **`10.26%`** (396) | **`15.54%`** (600) | **`10.57%`** (408) | **`12.85%`** (496) | **`445 / 486 / 499`** |
+| `val` (`data/b04_planner_val.jsonl`) | `300` | `271` | `70.00%` / **`30.00%`** | `49.00%` (147) | **`11.00%`** (33) | **`15.00%`** (45) | **`12.00%`** (36) | **`13.00%`** (39) | **`427 / 486 / 489`** |
+
+- **3. 6 条代表性原始样本（供人工审阅，审核通过后再上 Colab）**：
+  - 公共 `system`（SHA-256 `c7beb572bb176049...`，与 `exp_a11y_tree_planner.PLANNER_SYSTEM_PROMPT` 字节一致）：
+    > `你是手机无障碍控件树多步规划助手。仅输出单步JSON动作：{"action":"click","id":n} | {"action":"type","id":n,"text":"词"} | {"action":"swipe_up"} | {"action":"back"} | {"action":"done","result":"结果"}。规则：click仅选clk编号，type仅选edt编号(输入并回车)；若历史出现unchanged/error或误入无关/弹窗/直播页，用back或swipe_up脱困；目标达成或已见目标信息立即输出done。`
+
+  1. **样本 1 · 常规点击 (`zh_train_ep0034_set`, `est_tokens=329`)**：
+     ```text
+     [user]
+     目标:请帮我查看手机内存扩展开关状态并结束
+     包:com.miui.home
+     历史:无
+     控件:
+     [0] 录音机|Text|clk
+     [1] 计算器|Text|clk
+     [2] 设置|Text|clk
+     [3] 相机|Text|clk
+     [4] 音乐|Text|clk
+     [5] 搜索|Box|clk
+     [6] 便签|Text|clk
+     [7] 电话|Text|clk
+     动作:
+     [assistant]
+     {"action":"click","id":2}
+     ```
+  2. **样本 2 · 中文搜索输入 (`zh_train_ep0127_feed`, `est_tokens=337`)**：
+     ```text
+     [user]
+     目标:打开视频站，搜索“手机量化部署”，浏览相关内容并收藏后结束
+     包:com.demo.videotube
+     历史:1:click(3:视频站)->changed; 2:click(4:搜索)->changed
+     控件:
+     [0] 输入关键词搜索|Input|edt,clk,foc
+     [1] 搜索|Text|txt
+     [2] 返回|Img|clk
+     [3] 猜你想搜|Text|txt
+     动作:
+     [assistant]
+     {"action":"type","id":0,"text":"手机量化部署"}
+     ```
+  3. **样本 3 · 收藏已选中 → 上滑 (`zh_train_ep0042_savednext`, `est_tokens=366`)**：
+     ```text
+     [user]
+     目标:打开短视频，搜索“极客桌面改造”，继续刷下一条未收藏的相关内容
+     包:com.demo.shortvideo
+     历史:1:type(1,"极客桌面改造")->changed; 2:click(4:首条视频)->changed
+     控件:
+     [0] 返回|ImgBtn|clk
+     [1] 搜索|Btn|clk
+     [2] 已选中，收藏256，按钮|Box|clk,sel
+     [3] 极客桌面改造深度复盘：实测对比记录|Text|txt
+     [4] 首页|Text|clk
+     动作:
+     [assistant]
+     {"action":"swipe_up"}
+     ```
+  4. **样本 4 · 连续 `unchanged` → `back` 脱困 (`zh_train_ep0131_recover`, `est_tokens=375`)**：
+     ```text
+     [user]
+     目标:查看手机内存扩展开关状态并结束
+     包:com.android.settings
+     历史:1:click(2:设置)->changed; 2:click(5:声音)->changed; 3:click(3:静音模式)->unchanged; 4:click(3:静音模式)->unchanged
+     控件:
+     [0] 返回|ImgBtn|clk
+     [1] 声音与触感|Text|txt
+     [2] 铃声设置|Box|clk
+     [3] 静音模式|Btn|clk
+     [4] 刷新列表|Btn|clk
+     动作:
+     [assistant]
+     {"action":"back"}
+     ```
+  5. **样本 5 · 直播间/弹幕错误 → `swipe_up` (`zh_train_ep0109_live`, `est_tokens=425`)**：
+     ```text
+     [user]
+     目标:打开笔记社区，搜索“轻量化视觉识别”，浏览相关内容并收藏后结束
+     包:com.demo.notefeed
+     历史:1:click(3:笔记社区)->changed; 2:click(4:弹幕)->error(target_missing)
+     控件:
+     [0] 搜索|Btn|clk
+     [1] 正在直播 · 福袋倒计时30秒|Text|txt
+     [2] 点击进入直播间|Btn|clk
+     [3] 粉丝送出助力票|Text|txt
+     [4] 前排围观打卡|Text|txt
+     [5] 福袋倒计时28秒|Text|txt
+     [6] 点关注领福利|Text|txt
+     [7] 新人刚进直播间|Text|txt
+     [8] 首页|Text|clk
+     动作:
+     [assistant]
+     {"action":"swipe_up"}
+     ```
+  6. **样本 6 · 目标达成 → `done` (`zh_train_ep0004_save`, `est_tokens=373`)**：
+     ```text
+     [user]
+     目标:打开音乐电台，搜索“开源机械臂”，浏览相关内容并收藏后结束
+     包:com.demo.musicapp
+     历史:1:type(1,"开源机械臂")->changed; 2:click(4:首条视频)->changed; 3:click(4:未选中，收藏128)->changed
+     控件:
+     [0] 返回|ImgBtn|clk
+     [1] 搜索|Btn|clk
+     [2] 已选中，收藏129，按钮|Box|clk,sel
+     [3] 开源机械臂实测笔记：本地运行完整步骤|Text|txt
+     动作:
+     [assistant]
+     {"action":"done","result":"已收藏开源机械臂相关内容"}
+     ```
+
+- **4. Colab 训练入口（[scripts/run_b04_planner.py](../scripts/run_b04_planner.py)）**：面向 Colab L4 (`bfloat16`, `ms-swift 4.x --tuner_type lora`)，内置 `assert_clean_base_model` 护栏严禁使用 `VL`/`pocketgui` 视觉权重；默认从干净原版 `Qwen/Qwen2.5-3B-Instruct` 起训并导出 `pocketgui-planner-3b-q4_0.gguf`，支持 `--model-size 1.5b` 从 `Qwen/Qwen2.5-1.5B-Instruct` 导出对照组 `pocketgui-planner-1.5b-q4_0.gguf`。
+- **5. 离线回归与回滚**：`tools\start.cmd` 通过；`py_compile` 全部通过；新增 [tests/test_b04_planner.py](../tests/test_b04_planner.py) 7/7 通过；全量 `python -X utf8 -m unittest discover -s tests` 共 `242` 项（`241` 通过，`1` 项缺本地 `ui.xml` 跳过）；`git diff --check origin/main HEAD` 通过。回滚可按相反顺序 `git revert` 本日志提交与 `2d715d4f055a3912d8a7731869f0c7154e5d39e1`。当前停下等待人工审阅上述 6 条样本与清单，确认后再上 Colab L4 启动训练。
