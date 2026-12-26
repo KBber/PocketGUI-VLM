@@ -828,7 +828,7 @@ def _social_item(adapter, nodes, w, h):
     return item
 
 
-def _assess(task, nodes, pkg, w, h, url, row):
+def _assess(task, nodes, pkg, w, h, url, row, *, verify_existing=False):
     adapter = get_adapter(pkg)
     item = _social_item(adapter, nodes, w, h)
     if item.is_live or item.is_ad:
@@ -847,6 +847,10 @@ def _assess(task, nodes, pkg, w, h, url, row):
         return "ambiguous_control"
     if pkg == APP_PACKAGE_MAP["小红书"] and button.node.bounds[1] < h * .82:
         return "outside_detail_bar"
+    if verify_existing:
+        state = save_state(button.node)
+        row["favorite_state"] = state
+        return "already_saved" if state == "saved" else "read_only"
     return save_current_item(item, pkg, button, w, h, False, ui_backend="a11y", evidence=row)
 
 
@@ -889,7 +893,7 @@ def _social_cards(adapter, nodes, w, h):
     return cards
 
 
-_SAFE_OUTCOMES = {"view", "saved", "already_saved", "skip_ad", "skip_live",
+_SAFE_OUTCOMES = {"read_only", "view", "saved", "already_saved", "skip_ad", "skip_live",
                   "skip_relevance", "skip_overlay", "skip_no_caption"}
 
 
@@ -933,7 +937,7 @@ def _social_loop(task, pkg, w, h, url, report, cancelled):
                     raise SocialStop("not_detail")
                 row["detail"] = True
                 try:
-                    row["outcome"] = _assess(task, nodes, pkg, w, h, url, row)
+                    row["outcome"] = _assess(task, nodes, pkg, w, h, url, row, verify_existing=report["verify_existing"])
                 except SocialStop as exc:
                     if str(exc) != "model_unavailable":
                         raise
@@ -961,7 +965,7 @@ def _social_loop(task, pkg, w, h, url, report, cancelled):
                 if key in seen:
                     raise SocialStop("same_item")
                 seen.add(key)
-                row["outcome"] = "skip_overlay" if panel else _assess(task, nodes, pkg, w, h, url, row)
+                row["outcome"] = "skip_overlay" if panel else _assess(task, nodes, pkg, w, h, url, row, verify_existing=report["verify_existing"])
                 if index + 1 < task.limit and row["outcome"] in _SAFE_OUTCOMES:
                     ok, reason = _advance_page(_social_read(pkg), pkg, w, h, ui_backend="a11y")
                     if not ok:
@@ -973,9 +977,9 @@ def _social_loop(task, pkg, w, h, url, report, cancelled):
             row["ms"] = round((time.perf_counter() - start) * 1000)
 
 
-def run_social(task, width, height, *, model_url=None, cancelled=lambda: False):
+def run_social(task, width, height, *, model_url=None, cancelled=lambda: False, verify_existing=False):
     """Live only. The Hybrid caller supplies a parsed plan, never model-generated actions."""
-    report = dict(actions=0, verified=[], items=[], status="need_human")
+    report = dict(actions=0, verified=[], items=[], status="need_human", verify_existing=verify_existing)
     if (task.app not in ("抖音", "小红书", "B站") or task.action not in ("browse", "search")
             or not 1 <= task.limit <= 10 or ((task.save or task.action == "search") and not task.topic)
             or (task.topic and not re.fullmatch(r"[一-鿿a-zA-Z0-9+#./、-]{1,48}", task.topic))
@@ -1020,7 +1024,15 @@ def run_social(task, width, height, *, model_url=None, cancelled=lambda: False):
             report.update(status="ok", reason="search_submitted")
         else:
             _social_loop(task, pkg, width, height, model_url, report, cancelled)
-            if task.save and not any(r.get("outcome") in ("saved", "already_saved") for r in report["items"]):
+            if verify_existing and task.save:
+                observed = [r["favorite_state"] for r in report["items"] if "favorite_state" in r]
+                if "saved" in observed:
+                    report["verified"].append("already_saved")
+                if observed and "unknown" not in observed:
+                    report.update(status="ok", reason="favorite_state_read")
+                else:
+                    report.update(status="partial", reason="no_verified_state")
+            elif task.save and not any(r.get("outcome") in ("saved", "already_saved") for r in report["items"]):
                 report.update(status="partial", reason="no_verified_save")
             else:
                 report.update(status="ok", reason="limit_reached")

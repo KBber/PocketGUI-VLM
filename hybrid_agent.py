@@ -272,6 +272,8 @@ def main():
     mode_group.add_argument("--replay-clock", action="store_true", help="Use the simulated clock, never ADB")
     mode_group.add_argument("--live-a11y", action="store_true", help="Execute on live phone via a11y_bridge v0.2.x")
     mode_group.add_argument("--dry-run", action="store_true", help="Print plan without phone or server access")
+    parser.add_argument("--verify-existing", action="store_true",
+                        help="Social replay: read favorite state without toggling it")
     parser.add_argument("--social-llm", action="store_true", help="Local content relevance only, independent of C07")
     parser.add_argument("--width", type=int, default=1080, help="Screen width for --live-a11y")
     parser.add_argument("--height", type=int, default=2400, help="Screen height for --live-a11y")
@@ -326,7 +328,7 @@ def _dispatch(args, utterance):
     if args.live_a11y:
         from functools import partial
         from social_agent import run_social
-        executor = partial(run_social, width=args.width, height=args.height,
+        executor = partial(run_social, width=args.width, height=args.height, verify_existing=args.verify_existing,
                            model_url=args.base_url if args.social_llm else None)
     elif args.dry_run:
         mode_name = "dry_run"

@@ -255,3 +255,58 @@ class TestSocialB03(unittest.TestCase):
             self.assertTrue(outcome["intent"], item["id"])
             self.assertFalse(outcome["clicked"])
         self.assertFalse(score(rows[0]["text"], rows[1]["goal"])["intent"])
+
+
+class TestRecordedSocial(unittest.TestCase):
+    def test_asr_repairs_only_complete_technical_topics(self):
+        for text, topic in (("抖音刷一条端测视觉模型视频相关的帮我收藏", "端侧视觉模型"),
+                            ("去小红书搜端测大模型点进相关笔记收藏并返回", "端侧大模型")):
+            self.assertEqual(route(Utterance(text, "asr")).social.topic, topic)
+            self.assertIn("端测", route(Utterance(text)).social.topic)
+        self.assertEqual(route(Utterance("小红书搜端测大模型性能", "asr")).social.topic, "端测大模型性能")
+
+    def test_corrupted_withdrawals_fail_closed(self):
+        executor = Mock()
+        for text in ("打开抖音刷五条视频看看听看", "小红书搜专测大模型您收藏",
+                     "小红书搜端测大模型被收藏", "抖音刷一条观客视觉模型视频相关的帮我收藏",
+                     "打开抖音 shop 五条视频", "小红书搜端测大模型别收藏"):
+            result = hybrid.run(Utterance(text, "asr"), social_executor=executor)
+            self.assertEqual(result["actions"], 0)
+            self.assertNotEqual(result["status"], "ready")
+        executor.assert_not_called()
+
+    def test_verify_existing_never_toggles(self):
+        task = route(Utterance(A)).social
+        pkg = social.APP_PACKAGE_MAP["抖音"]
+        for label, expected in (("已选中，收藏10，按钮", "saved"), ("未选中，收藏10，按钮", "unsaved"),
+                                ("收藏10", "unknown")):
+            nodes = parse(f'<hierarchy><node package="{pkg}" text="AI部署" bounds="[0,1700][800,1900]"/>'
+                          f'<node package="{pkg}" content-desc="{label}" clickable="true" enabled="true" '
+                          'bounds="[910,1550][1080,1750]"/></hierarchy>')
+            with patch.object(social, "judge_content_llm", return_value=(True, "", 1)), \
+                    patch.object(social, "save_current_item") as toggle:
+                row = {}
+                social._assess(task, nodes, pkg, 1080, 2400, "local", row, verify_existing=True)
+                self.assertEqual(row["favorite_state"], expected)
+                toggle.assert_not_called()
+
+    def test_external_manifest_uses_exact_plan(self):
+        import hashlib
+        import tempfile
+        from pathlib import Path
+        from tools.bench_asr_commands import social_cases, score
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "social_tts_example"
+            folder.mkdir()
+            audio = folder / "01.wav"
+            audio.write_bytes(b"pcm")
+            row = dict(text="打开抖音刷五条视频", goal="social", file=audio.name,
+                       sha256=hashlib.sha256(audio.read_bytes()).hexdigest())
+            (folder / "manifest.jsonl").write_text(json.dumps(row), encoding="utf8")
+            _, ref, plan, _ = next(social_cases(Path(tmp)))
+            self.assertTrue(score(ref, plan)["intent"])
+            self.assertTrue(score("打开抖音刷两条视频", plan)["wrong_plan"])
+            self.assertTrue(score(A, plan)["wrong_save"])
+            audio.write_bytes(b"changed")
+            with self.assertRaises(ValueError):
+                list(social_cases(Path(tmp)))

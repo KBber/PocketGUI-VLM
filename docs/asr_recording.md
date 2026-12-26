@@ -89,3 +89,15 @@
 .venv\Scripts\python.exe -X utf8 tools/bench_asr_commands.py --cancellations --noise
 .venv\Scripts\python.exe -X utf8 tools/bench_asr_commands.py --recordings data/asr/recordings/session_p01_sichuan_quiet
 ```
+
+## 合成社媒语音回归
+
+将每组 WAV 和 `manifest.jsonl` 放在 `data/asr/recordings/social_tts_*`。旧清单中的 `"goal":"social"` 按原句匹配 `tools/asr_social.json` 的独立目标，未知正例报错。清单提供 SHA256 时先校验。执行下列命令，去掉 `--noise` 可跳过雨声和吸尘器混音。
+
+```powershell
+.venv\Scripts\python.exe -X utf8 tools/bench_asr_commands.py --social-tts --noise
+```
+
+`intent` 核对全部计划字段。`wrong_plan` 统计正例被路由到错误计划，`wrong_save` 统计产生收藏授权但计划不符的样本，`false_route` 统计负例误路由。离线不访问手机。加噪复用相同音频，不计作独立说话人。
+
+只读验收收藏时在 `--live-a11y --social-llm` 后追加 `--verify-existing`。仍会启动应用、翻页、搜索、进入详情并返回，跳过收藏切换。仅在相关性通过且控件唯一时读取状态。`no_verified_state` 代表未能确认，不能当作未收藏。此开关仅限制社媒收藏。
