@@ -108,3 +108,27 @@
   3. **缓存开关**：**继续强制锁定 `cache_prompt=False`**，以消除已实证的跨请求 KV 缓存翻转漂移。
   4. **B03 模型侧后续**：需针对同主题广告、云端/集群难负例及后置注入构造对比拒答数据做 B03-Text v2 校准，再评估是否启用更长上下文模板。
 - **清理与回归**：已停止手机端 `llama-server` 并确认 `ps -A` 残留进程为 `0`，撤除 `tcp:18083` 端口转发并确认 `adb forward --list` 为空，恢复小米 13 至桌面 `com.miui.home`（结束电量 **`26%`**，温度 **`43.5°C`**；开始前 `29%` / `38.7°C`）。`tools\start.cmd` 通过，`python -X utf8 -m unittest tests/test_social_relevance_eval.py -v` 6/6 通过，全量 `python -X utf8 -m unittest discover -s tests` 共 `230` 项（`229` 通过，`1` 项缺本地 `ui.xml` 跳过），`git diff --cached --check` 通过。
+
+### 2026-12-26 15:02 +08:00｜Antigravity｜小米 13 抖音一句话冷桌面全自动主流程（搜索直达 → 进竖滑流 → 连续刷 5 条 + 自动收藏）｜双关键词一镜到底验收通过（手机已释放）
+
+- **基线与提交**：`feat/antigravity-vlm` 已快进同步 `origin/main`（`143e07d`）；实现提交 `53d4a4dac5fb1942e12cdef2b6cf8e34d5ac51a0`，本日志另提交，比较链接 [feat/antigravity-vlm → main](https://github.com/KBber/PocketGUI-VLM/compare/main...feat/antigravity-vlm?expand=1)。仅改动 `hybrid_intent.py`、`hybrid_agent.py`、`social_agent.py`、`tests/test_hybrid_social.py` 与本日志，未触碰小红书/B站/时钟逻辑、`android/` 或 `log.md`，系统 `--use-llm` 保持关闭。
+- **核心改动（抖音端到端全自动链路）**：
+  1. `hybrid_intent.py`：支持「搜主题 + 刷 N 条视频 + 相关的帮我收藏」复合口令（如 `打开抖音搜端侧大模型，刷 5 条视频，相关的帮我收藏` → `SocialTask("抖音", "search", topic, 5, save=True, detail=True)`），保持所有否定/撤回/高风险拦截不变。
+  2. `social_agent.py`：
+     - 冷启动自动等待并安全跳过抖音开屏/升级/青少年弹窗（`_find_douyin_popup_dismiss` / `_prepare_douyin_ready`）；
+     - 解决抖音 `a11y` 模式下顶部 `搜索` TextView `clickable=false` 卡点：输入校验后发送 `KEYCODE_ENTER (66)`（必要时回退 `KEYCODE_SEARCH (84)`）直达搜索结果页，自动切换「视频」Tab 并点进首条真实双列视频卡（过滤直播/广告/图文/商品），核验进入全屏播放器（`_douyin_enter_search_video`）；
+     - 放行抖音全屏视频页底栏未聚焦 `:id/exa` 随机占位文案（仍严格拦截聚焦输入与已打开评论抽屉）；
+     - 抖音搜后视频页内层 `ViewPager` 在 `a11y_bridge.scroll` 返回 `target_missing` 且外层 `DmtViewPager` 为横向作者主页时，在已核验抖音全屏播放器控件下安全回退至竖向上滑 `human_swipe_next`；
+     - 补充 `端侧视觉模型` 对称词面证据，并在 `report["summary"]` 与每条 `item["caption"]` 中记录浏览清单与耗时汇总。
+  3. `hybrid_agent.py`：保持 `stdout` 严格 JSON 输出不变，真机模式结束时向 `stderr` 打印可读汇总（浏览条数、新收藏/已收藏/跳过、逐条标题与总耗时）。
+- **小米 13 真机一镜到底验收**（`fuxi` / 1080×2400，`a11y_bridge` v0.2.1，手机端纯文本 `pocketgui-router-1.5b-q4_k_m.gguf` `-t 4 -c 2048 -np 1 --port 18083`，每次均 `am force-stop com.ss.android.ugc.aweme` 并从冷桌面 `com.miui.home` 单命令零人工干预启动）：
+  - **验收 #1（关键词：`端侧大模型`）**：`python -X utf8 hybrid_agent.py --asr-text "打开抖音搜端侧大模型，刷 5 条视频，相关的帮我收藏" --live-a11y --social-llm --base-url http://127.0.0.1:18083`
+    - 结果：`status="ok"`, `reason="limit_reached"`, `exit=0`, `actions=12`, `verified=["app", "search_submitted", "entered_video_feed", "saved"]`，总耗时 **`42,770 ms`**（42.8 s）。
+    - 5 条明细：浏览 `5` 条、新收藏 **`2`** 条（#1 `YOLO天塌了... #端侧ai #大模型` `unsaved→saved`、`model=True 2364.5 ms`；#3 `开集检测加区域OCR的端侧具身定位模型` `unsaved→saved`、`model=True 2707.1 ms`）、跳过 `3` 条（#2 `MOE模型结构在端侧的落地...` 因抖音 UI 省略号截断为 `端侧大模...` 触发 `kw=False`；#4 本地推理引擎 `kw=False`；#5 云端 AI 对比 `model=False, kw=False`）。
+  - **验收 #2（关键词：`端侧视觉模型`）**：`python -X utf8 hybrid_agent.py --asr-text "打开抖音搜端侧视觉模型，刷 5 条视频，相关的帮我收藏" --live-a11y --social-llm --base-url http://127.0.0.1:18083`
+    - 结果：`status="ok"`, `reason="limit_reached"`, `exit=0`, `actions=12`, `verified=["app", "search_submitted", "entered_video_feed", "saved"]`，总耗时 **`42,208 ms`**（42.2 s）。
+    - 5 条明细：浏览 `5` 条、新收藏 **`2`** 条（#2 `开源VLX端侧流式多模态模型...` `unsaved→saved`、`model=True 2221.4 ms`；#4 `具身视觉模型圈又杀出一匹黑马... #VLX #端侧` `unsaved→saved`、`model=True 2418.3 ms`）、跳过 `3` 条（#1/#3/#5 `model=True, kw=False`）。
+- **清理与回归**：已停止 `llama-server` 并确认 `ps -A` 残留 `0`、清空全部端口转发、关闭无障碍服务（`enabled_accessibility_services=null`, `accessibility_enabled=0`）、核验原输入法未变并回到桌面 `com.miui.home`（结束电量 **`26%`**，温度 **`41.4°C`**）。`tools\start.cmd` 通过，`tests/test_hybrid_social.py` 29/29 通过（新增 5 项覆盖复合口令、弹窗跳过、搜后进视频流、底栏 `:id/exa` 与竖滑回退及汇总），全量 `python -X utf8 -m unittest discover -s tests` 共 `235` 项（`234` 通过，`1` 项缺本地 `ui.xml` 跳过），`git diff --check origin/main HEAD` 通过。
+- **风险与回滚**：
+  - 风险：抖音改版若修改 `:id/exa` 资源名或「视频」Tab 文本需同步适配；实测新收藏的 4 条视频保留在测试账号收藏夹中；部分抖音长文案在界面层即被省略号截断（如 `端侧大模...`），仍受前 73 字门禁约束。
+  - 回滚：按相反顺序 `git revert` 本日志提交与实现提交 `53d4a4dac5fb1942e12cdef2b6cf8e34d5ac51a0`。

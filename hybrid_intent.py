@@ -280,6 +280,12 @@ def _social(text: str, *, asr: bool = False) -> Optional[Intent]:
         return Intent("reject", "unsupported_social")
     action = "search" if verb[1].startswith("搜") else "browse"
     body = rest[verb.end():]
+    search_browse = False
+    if action == "search":
+        sb_pat = r"[,。]?(?:刷一刷|刷|浏览|看|看看)(?:一下|下)?(?=" + _NUM + r")"
+        if re.search(sb_pat, body):
+            search_browse = True
+            body = re.sub(sb_pat, "", body, count=1)
     counts = re.findall(_NUM, body)
     limit = 1
     if counts:
@@ -293,7 +299,7 @@ def _social(text: str, *, asr: bool = False) -> Optional[Intent]:
     suffix = re.search(r"[,。]?(?:(点进|进入|打开)(?:去)?(?:相关的?)?(?:干货)?(?:笔记|视频)?)?"
                        r"(?:相关的|符合的|匹配的)?(?:帮我|给我|就|并)?收藏(?:起来|一下)?(?:并返回|后返回)?$", body)
     save = suffix is not None
-    detail = save or bool(re.search(r"[,。]点进相关(?:笔记|视频)并返回$", body))
+    detail = save or search_browse or bool(re.search(r"[,。]点进相关(?:笔记|视频)并返回$", body))
     if save:
         body = body[:suffix.start()]
     elif detail:

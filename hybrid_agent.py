@@ -4,6 +4,7 @@ from dataclasses import asdict, dataclass
 from threading import Event
 import json
 from pathlib import Path
+import sys
 from typing import Callable, Optional
 
 from asr_adapter import ASRSession, Transcript, no_action, recognize_file
@@ -295,6 +296,21 @@ def main():
         result = session.push(event) if event is not None else no_action("reject", "asr_unavailable")
     result.setdefault("mode", "parse_only")
     print(json.dumps(result, ensure_ascii=False))
+    summary = result.get("summary")
+    if args.live_a11y and isinstance(summary, dict):
+        print(
+            f"[Summary] {summary.get('app')} {summary.get('action')}「{summary.get('topic')}」"
+            f" | 浏览 {summary.get('viewed')} 条 | 新收藏 {summary.get('saved')} 条"
+            f" | 已收藏 {summary.get('already_saved')} 条 | 跳过 {summary.get('skipped')} 条"
+            f" | 总耗时 {summary.get('total_ms')} ms",
+            file=sys.stderr,
+        )
+        for it in summary.get("items", []):
+            print(
+                f"  #{it.get('index')} [{it.get('outcome')}] model={it.get('model')} kw={it.get('keyword')} "
+                f"({it.get('ms')} ms) {it.get('caption') or '(无正文)'}",
+                file=sys.stderr,
+            )
     return 0 if result["status"] in ("ok", "ready") else 2
 
 
