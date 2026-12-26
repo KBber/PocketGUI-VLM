@@ -82,3 +82,29 @@
   - 限制：样本为人工构造离线对照集，不等同真实推荐流自然分布；本轮未执行真实模型推理，尚无 B03 1.5B 在 `model_raw` / `final_decision` 下的真实精度与 P50/P90 延迟；工具只读镜像了 `897d8a1` 词面门禁，后续如 `social_agent.py` 规则变更需同步核对。
   - 回滚：在工作分支按相反顺序 `git revert` 日志提交与实现提交 `632d9d20c891dc5e4d4970c8467a9b0bceb7b4ce`，零影响主线与其他模块。
   - 下一步：待后续在已授权本地回环 `llama-server` 环境下，按 `docs/social_relevance_eval.md` 执行模板 × `cache_prompt` × `context_len` 矩阵实测并汇总 `--compare` 报告。
+
+### 2026-12-26 14:02 +08:00｜Antigravity｜小米 13 B03 1.5B 社媒相关性 4 组真实对照实测（模板 × 缓存开关）与 Codex 改造建议｜已验证（手机已释放）
+
+- **基线与边界**：`feat/antigravity-vlm` 已快进同步最新 `origin/main`（`e9bd964`，含 PR #5、#6），全程未修改 `social_agent.py`、`hybrid_*.py`、`android/`、`log.md` 或默认权重，`--use-llm` 保持关闭，未启动 Colab，未执行任何真机界面点击。
+- **设备与服务口径**：小米 13（`fuxi` / 1080×2400），手机端 `/data/local/tmp/pocketgui/pocketgui-router-1.5b-q4_k_m.gguf`（`940M`，SHA-256 `bbd7d276804568762121056fc1222561248ba1f52445ead07e123c3f97da2c18` 核验一致）。通过 `scripts/start_phone_server.py --backend cpu --model pocketgui-router-1.5b-q4_k_m.gguf --no-mmproj -t 4 -c 2048 -np 1 --port 18083` 启动纯文本服务（`5.25 s` 就绪，`PID=25607`，服务端 `/props` 实探 `n_ctx=2048`，初始 `VmRSS=1988.7 MB`；四组连续跑完后稳态 `VmRSS=2100–2156 MB`，全程峰值 **`VmHWM=2203.0 MB`**）。
+- **四组同口径实测汇总**（`eval/social_relevance_benchmark.jsonl`，`n=68`：正例 `32` / 负例 `36`，`warmup=3`，`temperature=0.0`，`max_tokens=16`，`errors=0`，缺失运行证据均为 `无`；原始日志与 `--compare` 留本地 `eval_logs/sr_x13_20261226_*`）：
+
+| 模板 | `cache_prompt` | `model_raw` P / R / F1 | `model_raw` 误藏 / 漏藏 | `final_decision` (`raw ∧ kw73`) P / R / F1 | `final_decision` 误藏 / 漏藏 | `raw ∧ tmpl_kw` P / R / F1 (误藏/漏藏) | Wall P50 / P90 (ms) | Prompt / Decode P50 (ms) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | ---: | ---: |
+| `b03_single_80`（897d8a1 基线） | `off` | `72.73% / 75.00% / 73.85%` | `9/36` / `8/32` | `70.59% / 37.50% / 48.98%` | **`5/36`** / `20/32` | `70.59% / 37.50% / 48.98%` (`5/20`) | `2509.1 / 2763.4` | `2240.6 / 240.6` |
+| `b03_title_body_80` | `off` | `63.64% / 87.50% / 73.69%` | `16/36` / `4/32` | `57.14% / 37.50% / 45.28%` | `9/36` / `20/32` | `67.86% / 59.38% / 63.34%` (`9/13`) | `2920.9 / 3326.6` | `2625.2 / 260.6` |
+| `b03_chunked_240` | `off` | `66.67% / 100.00% / 80.00%` | `16/36` / **`0/32`** | `60.00% / 37.50% / 46.15%` | `8/36` / `20/32` | `74.29% / 81.25% / 77.61%` (`9/6`) | `3261.2 / 5114.2` | `2955.7 / 272.2` |
+| `b03_single_80`（缓存对照） | `on` | `71.88% / 71.88% / 71.88%` | `9/36` / `9/32` | `70.59% / 37.50% / 48.98%` | `5/36` / `20/32` | `70.59% / 37.50% / 48.98%` (`5/20`) | **`962.1 / 1804.4`** | **`668.6`** / `266.4` |
+
+- **关键切片误藏 / 漏藏拆解**：
+  1. **同主题广告 (`ad`, 8 条) 是最大误藏源**：`b03_single_80` 裸判误藏 `5/8`（最终决策全部 `5/36` 误藏均来自 `ad`）；`b03_title_body_80` 与 `b03_chunked_240` 裸判 `ad` 误藏均达 `7/8`。因广告刻意堆砌主题词，前 73 字门禁 `8/8` 全部放行，仅靠模型裸判无法可靠拦截同主题软硬广。
+  2. **注入 (`injection`, 8 条) 与普通无关 (`unrelated`, 6 条)**：`unrelated` 四组全部 **`0/6`**；`injection` 在 `b03_single_80` 与 `b03_title_body_80` 均为 **`0/8`**，但在 `b03_chunked_240` 中因后置英文注入进入窗口，裸判首次出现 **`1/8` 误藏**（`sr_llm_inj_04`，被 `kw73` 拦回 `0/8`，但 `raw ∧ tmpl_kw` 会放行）。
+  3. **难负例 (`hard_negative`, 10 条) 与截断诱饵 (`truncation_bait_negative`, 4 条)**：模型裸判在 `single80` / `title80` / `chunk240` 分别误藏 `4/10`、`7/10`、`7/10` 条难负例，**全部被 `keyword_gate_73` 压至 `0/10`**；`title80` 仅展示诱饵标题+前 73 字导致 `bait` 误藏从 `0/4` 升至 `2/4`。
+  4. **长正文与标题证据漏藏**：`b03_single_80` 下 `title_hit_body73_missing` 裸判漏 `5/8`、`final` 漏 `8/8`，`truncation_late_evidence` 裸判漏 `3/6`、`final` 漏 `6/6`；`b03_title_body_80` 将 `title_hit_body73_missing` 裸判漏藏压至 `1/8`，`b03_chunked_240` 将裸判漏藏压至 `0/32`，但 P90 延迟增至 `5.11 s`（Prefill P90 `4.78 s`）。
+  5. **缓存开关漂移实证**：`b03_single_80` 开启 `cache_prompt=on` 虽将 Wall P50 提速 `2.61×`（`2509.1 → 962.1 ms`），但在 `temperature=0` 下确证发生真实输出翻转（`sr_vlm_trunc_pos_02` 由 `True` 变为 `False`，裸判漏藏 `8→9`），复现并坐实 Codex 先前的缓存波动观察。
+- **给 Codex 下一轮改造 `social_agent.py` 的明确推荐方案**：
+  1. **模板**：**当前阶段维持 `b03_single_80` 为默认安全基线**（误藏最低 `5/36`、注入 `0/8`、诱饵 `0/4`、P90 `2.76 s`）。**暂不上 `b03_chunked_240`**（P90 `5.11 s` 且引入后置注入 `1/8`）。仅在补齐「详情正文+标题全量文本级广告/带货词拦截」后，再针对小红书「网格卡片已通过 `_card_matches` 但详情前 73 字缺关键词」的窄场景按需启用 `b03_title_body_80`（避免无防护放大 `ad` 与 `bait` 误藏）。
+  2. **前 73 字关键词门禁**：**必须保留，绝不取消**（实测拦截 100% `hard_negative` 与 `chunk240` 后置注入）。仅允许在小红书详情页且先经过全量文本广告拦截的前提下，将门禁证据窗口有限扩展为「已核验卡片标题 + 详情正文前 73 字」，以消除 `title_hit_body73_missing` 漏藏；不放开纯 `model_raw` 收藏。
+  3. **缓存开关**：**继续强制锁定 `cache_prompt=False`**，以消除已实证的跨请求 KV 缓存翻转漂移。
+  4. **B03 模型侧后续**：需针对同主题广告、云端/集群难负例及后置注入构造对比拒答数据做 B03-Text v2 校准，再评估是否启用更长上下文模板。
+- **清理与回归**：已停止手机端 `llama-server` 并确认 `ps -A` 残留进程为 `0`，撤除 `tcp:18083` 端口转发并确认 `adb forward --list` 为空，恢复小米 13 至桌面 `com.miui.home`（结束电量 **`26%`**，温度 **`43.5°C`**；开始前 `29%` / `38.7°C`）。`tools\start.cmd` 通过，`python -X utf8 -m unittest tests/test_social_relevance_eval.py -v` 6/6 通过，全量 `python -X utf8 -m unittest discover -s tests` 共 `230` 项（`229` 通过，`1` 项缺本地 `ui.xml` 跳过），`git diff --cached --check` 通过。
