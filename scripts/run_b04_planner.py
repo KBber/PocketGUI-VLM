@@ -117,24 +117,26 @@ def build_sft_command(
     dtype: str = "bfloat16",
     epochs: Optional[int] = None,
     lr: Optional[str] = None,
-    max_length: int = 1024,
+    max_length: int = 640,
 ) -> str:
     spec = MODEL_SPECS[model_size]
     base_model = str(spec["base_model"])
     assert_clean_base_model(base_model)
     return (
-        f"USE_HF=1 HF_HUB_ENABLE_HF_TRANSFER=1 "
+        f"USE_HF=1 HF_XET_HIGH_PERFORMANCE=1 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True "
         f"swift sft "
         f"--use_hf true "
         f"--model {base_model} "
         f"--template qwen2_5 "
         f"--tuner_type lora "
         f"--torch_dtype {dtype} "
+        f"--attn_impl sdpa "
+        f"--gradient_checkpointing false "
         f"--dataset {train_jsonl} "
         f"--val_dataset {val_jsonl} "
         f"--num_train_epochs {epochs or spec['epochs']} "
         f"--per_device_train_batch_size {spec['batch_size']} "
-        f"--per_device_eval_batch_size {spec['batch_size']} "
+        f"--per_device_eval_batch_size {int(spec['batch_size']) * 2} "
         f"--gradient_accumulation_steps {spec['grad_accum']} "
         f"--learning_rate {lr or spec['lr']} "
         f"--lora_rank {spec['lora_rank']} "
@@ -142,10 +144,13 @@ def build_sft_command(
         f"--target_modules all-linear "
         f"--max_length {max_length} "
         f"--warmup_ratio 0.05 "
-        f"--logging_steps 10 "
-        f"--eval_steps 50 "
-        f"--save_steps 50 "
+        f"--dataloader_num_workers 4 "
+        f"--logging_steps 20 "
+        f"--eval_steps 120 "
+        f"--save_steps 120 "
         f"--save_total_limit 2 "
+        f"--load_best_model_at_end true "
+        f"--metric_for_best_model eval_loss "
         f"--output_dir {output_dir}"
     )
 
@@ -229,7 +234,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--llama-dir", type=Path, default=Path(DEFAULT_LLAMA_DIR))
     p.add_argument("--epochs", type=int, default=3)
     p.add_argument("--lr", default="1e-4")
-    p.add_argument("--max-length", type=int, default=1024)
+    p.add_argument("--max-length", type=int, default=640)
     p.add_argument("--dry-run", action="store_true", help="Print resolved Colab plan offline without GPU")
     args = p.parse_args(argv)
 

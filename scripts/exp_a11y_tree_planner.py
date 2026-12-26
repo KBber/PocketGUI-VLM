@@ -164,7 +164,7 @@ def _compute_priority(
     _, y1, _, y2 = bounds
     cy = (y1 + y2) / 2.0
     in_top_nav = y1 < height * 0.16 or cy < height * 0.16
-    in_bot_nav = y2 > height * 0.86 or cy > height * 0.86
+    in_bot_nav = y2 > height * 0.78 or cy > height * 0.78
 
     # Tier 0: editable inputs anywhere, plus top/bottom stable navigation bar controls
     if editable:
@@ -235,7 +235,7 @@ def prune_ui_tree(
         seen.add(sig)
 
         in_scroll = _inside_scroll_list(n)
-        in_mid = height * 0.16 <= cy <= height * 0.86
+        in_mid = height * 0.16 <= cy <= height * 0.78
         rank = mid_scroll_counter if (in_scroll and in_mid) else 0
         if in_scroll and in_mid:
             mid_scroll_counter += 1
@@ -517,12 +517,21 @@ def _input_text_generic(text: str, submit_enter: bool = True) -> Tuple[bool, str
     return False, "chinese_input_requires_adbkeyboard"
 
 
+def _bounds_center(bounds: Tuple[int, int, int, int]) -> Optional[Tuple[int, int]]:
+    x1, y1, x2, y2 = bounds
+    if x2 <= x1 or y2 <= y1:
+        return None
+    return (x1 + x2) // 2, (y1 + y2) // 2
+
+
 def execute_action(
     action: Dict[str, Any],
     elements: Sequence[IndexedElement],
     pkg: str,
+    width: int = 1080,
+    height: int = 2400,
 ) -> Dict[str, Any]:
-    """Execute one parsed action strictly via generic `a11y_bridge` (zero app hardcoding)."""
+    """Execute one parsed action via generic `a11y_bridge` with generic ADB gesture fallback."""
     act = action["action"]
     if act == "done":
         return {"ok": True, "detail": f"done({action.get('result', '')})", "error": "", "result": action.get("result", "")}
@@ -530,22 +539,39 @@ def execute_action(
     if act == "back":
         res = a11y_bridge.back(package=pkg or None, readback=False)
         ok = bool(res.get("ok") and res.get("performed"))
-        err = "" if ok else str(res.get("error") or "not_performed")
+        if ok:
+            return {
+                "ok": True,
+                "error": "",
+                "detail": f"back:ok={res.get('ok')},chg={res.get('changed')},err={res.get('error')}",
+                "bridge": res,
+            }
+        adb("shell", "input", "keyevent", "4", timeout=8)
         return {
-            "ok": ok,
-            "error": err,
-            "detail": f"back:ok={res.get('ok')},chg={res.get('changed')},err={res.get('error')}",
+            "ok": True,
+            "error": "",
+            "detail": f"back:bridge_err={res.get('error')},fallback=adb_keyevent_4",
             "bridge": res,
         }
 
     if act == "swipe_up":
         res = a11y_bridge.scroll(pkg, "forward", readback=False)
         ok = bool(res.get("ok") and res.get("performed"))
-        err = "" if ok else str(res.get("error") or "not_performed")
+        if ok:
+            return {
+                "ok": True,
+                "error": "",
+                "detail": f"swipe_up:ok={res.get('ok')},chg={res.get('changed')},err={res.get('error')}",
+                "bridge": res,
+            }
+        cx = max(1, int(width * 0.5))
+        y_from = max(1, int(height * 0.78))
+        y_to = max(1, int(height * 0.24))
+        adb("shell", "input", "swipe", str(cx), str(y_from), str(cx), str(y_to), "320", timeout=10)
         return {
-            "ok": ok,
-            "error": err,
-            "detail": f"swipe_up:ok={res.get('ok')},chg={res.get('changed')},err={res.get('error')}",
+            "ok": True,
+            "error": "",
+            "detail": f"swipe_up:bridge_err={res.get('error')},fallback=adb_swipe({cx},{y_from}->{y_to})",
             "bridge": res,
         }
 
@@ -554,9 +580,25 @@ def execute_action(
     if act == "click":
         res = a11y_bridge.click(target_pkg, el.primary_label, el.bounds, readback=False)
         ok = bool(res.get("ok") and res.get("performed"))
-        err = "" if ok else str(res.get("error") or "not_performed")
+        if ok:
+            return {
+                "ok": True,
+                "error": "",
+                "detail": f"click[{el.idx} '{el.label[:16]}']:ok={res.get('ok')},chg={res.get('changed')},err={res.get('error')}",
+                "bridge": res,
+            }
+        center = _bounds_center(el.bounds)
+        if center is not None:
+            adb("shell", "input", "tap", str(center[0]), str(center[1]), timeout=8)
+            return {
+                "ok": True,
+                "error": "",
+                "detail": f"click[{el.idx} '{el.label[:16]}']:bridge_err={res.get('error')},fallback=adb_tap({center[0]},{center[1]})",
+                "bridge": res,
+            }
+        err = str(res.get("error") or "not_performed")
         return {
-            "ok": ok,
+            "ok": False,
             "error": err,
             "detail": f"click[{el.idx} '{el.label[:16]}']:ok={res.get('ok')},chg={res.get('changed')},err={res.get('error')}",
             "bridge": res,
@@ -564,13 +606,21 @@ def execute_action(
 
     if act == "type":
         res = a11y_bridge.click(target_pkg, el.primary_label, el.bounds, readback=False)
+        foc_ok = bool(res.get("ok") and res.get("performed"))
+        foc_mode = "bridge"
+        if not foc_ok:
+            center = _bounds_center(el.bounds)
+            if center is not None:
+                adb("shell", "input", "tap", str(center[0]), str(center[1]), timeout=8)
+                foc_ok = True
+                foc_mode = f"adb_tap({center[0]},{center[1]})"
         time.sleep(0.4)
         ok_in, mode = _input_text_generic(action["text"], submit_enter=True)
         err = "" if ok_in else mode
         return {
             "ok": bool(ok_in),
             "error": err,
-            "detail": f"type[{el.idx} '{action['text']}']:foc={res.get('ok')},in={ok_in}({mode})",
+            "detail": f"type[{el.idx} '{action['text']}']:foc={foc_ok}({foc_mode}),in={ok_in}({mode})",
             "bridge": res,
         }
 
@@ -600,14 +650,19 @@ def run_task_loop(
     final_result = ""
 
     for step in range(1, max_steps + 1):
-        xml = a11y_bridge.dump_xml(retries=3, windows="active", fresh=True)
-        raw_nodes = parse(xml or "")
+        raw_nodes: List[Node] = []
+        for _attempt in range(3):
+            xml = a11y_bridge.dump_xml(retries=3, windows="active", fresh=True)
+            raw_nodes = parse(xml or "")
+            if raw_nodes:
+                break
+            time.sleep(1.5)
         pkg = foreground_package(raw_nodes) or ""
         pruned_all = prune_ui_tree(raw_nodes, width, height, max_nodes=max_nodes)
         messages, elements = build_planner_messages(
             goal, pkg, history, pruned_all, max_prompt_tokens=max_prompt_tokens
         )
-        sig_before = tree_signature(elements, pkg)
+        sig_before = tree_signature(pruned_all, pkg)
         full_text = messages[0]["content"] + "\n" + messages[1]["content"]
         est_tok = estimate_tokens(full_text)
         grammar = build_action_grammar(elements) if use_grammar else None
@@ -651,7 +706,7 @@ def run_task_loop(
             seen_state_actions[(sig_before, act_key)] = repeat_cnt
 
             try:
-                exec_res = execute_action(act, elements, pkg)
+                exec_res = execute_action(act, elements, pkg, width=width, height=height)
             except Exception as exc:
                 exec_res = {"ok": False, "error": type(exc).__name__, "detail": f"exec_exception:{type(exc).__name__}:{exc}"}
 

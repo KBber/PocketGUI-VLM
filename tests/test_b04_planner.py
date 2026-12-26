@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import sys
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -137,6 +138,33 @@ class TestB04PlannerFrontend(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             planner.format_history_entry(1, {"action": "back"}, "unknown_state")
+
+    def test_generic_adb_gesture_fallback_on_bridge_errors(self):
+        nodes = [
+            _make_node("android.widget.Button", (920, 120, 1040, 220), text="搜索", clickable=True),
+        ]
+        elems = planner.prune_ui_tree(nodes, 1080, 2400)
+
+        with mock.patch.object(planner.a11y_bridge, "click", return_value={"ok": False, "performed": False, "error": "stale_control"}), \
+             mock.patch.object(planner, "adb", return_value=b"") as mock_adb:
+            res = planner.execute_action({"action": "click", "id": 0}, elems, "com.demo.app", width=1080, height=2400)
+            self.assertTrue(res["ok"])
+            self.assertIn("fallback=adb_tap(980,170)", res["detail"])
+            mock_adb.assert_called_once_with("shell", "input", "tap", "980", "170", timeout=8)
+
+        with mock.patch.object(planner.a11y_bridge, "scroll", return_value={"ok": False, "performed": False, "error": "ambiguous_target"}), \
+             mock.patch.object(planner, "adb", return_value=b"") as mock_adb:
+            res = planner.execute_action({"action": "swipe_up"}, elems, "com.demo.app", width=1080, height=2400)
+            self.assertTrue(res["ok"])
+            self.assertIn("fallback=adb_swipe", res["detail"])
+            mock_adb.assert_called_once_with("shell", "input", "swipe", "540", "1872", "540", "576", "320", timeout=10)
+
+        with mock.patch.object(planner.a11y_bridge, "back", return_value={"ok": False, "performed": False, "error": "not_performed"}), \
+             mock.patch.object(planner, "adb", return_value=b"") as mock_adb:
+            res = planner.execute_action({"action": "back"}, elems, "com.demo.app", width=1080, height=2400)
+            self.assertTrue(res["ok"])
+            self.assertIn("fallback=adb_keyevent_4", res["detail"])
+            mock_adb.assert_called_once_with("shell", "input", "keyevent", "4", timeout=8)
 
 
 class TestB04DatasetAndColabRunner(unittest.TestCase):
