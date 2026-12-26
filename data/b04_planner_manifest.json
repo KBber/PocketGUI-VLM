@@ -1,0 +1,269 @@
+{
+  "track": "B04-Planner",
+  "format_source": "scripts/exp_a11y_tree_planner.py",
+  "system_prompt_sha256": "c7beb572bb176049c5b0677cae348c47da5f0bc6c93c7f337ea5962f80d680df",
+  "open_source_base": {
+    "repo": "ckg/AndroidControlParsed-20k",
+    "license": "MIT",
+    "train_shard": "train-00000-of-00006.parquet",
+    "val_shard": "test-00000-of-00001.parquet"
+  },
+  "max_prompt_tokens": 500,
+  "seed": 20261226,
+  "files": {
+    "train_jsonl": "data/b04_planner_train.jsonl",
+    "train_sha256": "a915bed56460d840dfeaf09c086939a7578205f33dc208bf81f434a8f7633d89",
+    "val_jsonl": "data/b04_planner_val.jsonl",
+    "val_sha256": "ef252f96b08c4f0ee3c971febda1e2cae0341dad33a4e3584131afedcd6d3ade"
+  },
+  "audit": {
+    "gates_passed": true,
+    "errors": [],
+    "leakage_hits": 0,
+    "episode_overlap": 0,
+    "prompt_overlap": 0,
+    "eval_benchmark_overlap": 0,
+    "train": {
+      "n": 3860,
+      "unique_episodes": 3224,
+      "action_counts": {
+        "click": 1960,
+        "type": 396,
+        "swipe_up": 600,
+        "back": 408,
+        "done": 496
+      },
+      "action_ratios": {
+        "click": 0.5078,
+        "type": 0.1026,
+        "swipe_up": 0.1554,
+        "back": 0.1057,
+        "done": 0.1285
+      },
+      "lang_counts": {
+        "en": 2800,
+        "zh": 1060
+      },
+      "lang_ratios": {
+        "en": 0.7254,
+        "zh": 0.2746
+      },
+      "source_counts": {
+        "android_control": 2800,
+        "zh_domestic": 1060
+      },
+      "token_p50": 445.0,
+      "token_p95": 486.0,
+      "token_max": 499
+    },
+    "val": {
+      "n": 300,
+      "unique_episodes": 271,
+      "action_counts": {
+        "click": 147,
+        "type": 33,
+        "swipe_up": 45,
+        "back": 36,
+        "done": 39
+      },
+      "action_ratios": {
+        "click": 0.49,
+        "type": 0.11,
+        "swipe_up": 0.15,
+        "back": 0.12,
+        "done": 0.13
+      },
+      "lang_counts": {
+        "zh": 90,
+        "en": 210
+      },
+      "lang_ratios": {
+        "zh": 0.3,
+        "en": 0.7
+      },
+      "source_counts": {
+        "zh_domestic": 90,
+        "android_control": 210
+      },
+      "token_p50": 427.0,
+      "token_p95": 486.0,
+      "token_max": 489
+    }
+  },
+  "review_samples": [
+    {
+      "review_category": "1_regular_click",
+      "sample": {
+        "messages": [
+          {
+            "role": "system",
+            "content": "你是手机无障碍控件树多步规划助手。仅输出单步JSON动作：{\"action\":\"click\",\"id\":n} | {\"action\":\"type\",\"id\":n,\"text\":\"词\"} | {\"action\":\"swipe_up\"} | {\"action\":\"back\"} | {\"action\":\"done\",\"result\":\"结果\"}。规则：click仅选clk编号，type仅选edt编号(输入并回车)；若历史出现unchanged/error或误入无关/弹窗/直播页，用back或swipe_up脱困；目标达成或已见目标信息立即输出done。"
+          },
+          {
+            "role": "user",
+            "content": "目标:请帮我查看手机内存扩展开关状态并结束\n包:com.miui.home\n历史:无\n控件:\n[0] 录音机|Text|clk\n[1] 计算器|Text|clk\n[2] 设置|Text|clk\n[3] 相机|Text|clk\n[4] 音乐|Text|clk\n[5] 搜索|Box|clk\n[6] 便签|Text|clk\n[7] 电话|Text|clk\n动作:"
+          },
+          {
+            "role": "assistant",
+            "content": "{\"action\":\"click\",\"id\":2}"
+          }
+        ],
+        "meta": {
+          "source": "zh_domestic",
+          "lang": "zh",
+          "episode_id": "zh_train_ep0034_set",
+          "step_id": 1,
+          "scenario": "zh_regular_click",
+          "action_type": "click",
+          "est_tokens": 329,
+          "pruned_nodes": 8
+        }
+      }
+    },
+    {
+      "review_category": "2_zh_search_type",
+      "sample": {
+        "messages": [
+          {
+            "role": "system",
+            "content": "你是手机无障碍控件树多步规划助手。仅输出单步JSON动作：{\"action\":\"click\",\"id\":n} | {\"action\":\"type\",\"id\":n,\"text\":\"词\"} | {\"action\":\"swipe_up\"} | {\"action\":\"back\"} | {\"action\":\"done\",\"result\":\"结果\"}。规则：click仅选clk编号，type仅选edt编号(输入并回车)；若历史出现unchanged/error或误入无关/弹窗/直播页，用back或swipe_up脱困；目标达成或已见目标信息立即输出done。"
+          },
+          {
+            "role": "user",
+            "content": "目标:打开视频站，搜索“手机量化部署”，浏览相关内容并收藏后结束\n包:com.demo.videotube\n历史:1:click(3:视频站)->changed; 2:click(4:搜索)->changed\n控件:\n[0] 输入关键词搜索|Input|edt,clk,foc\n[1] 搜索|Text|txt\n[2] 返回|Img|clk\n[3] 猜你想搜|Text|txt\n动作:"
+          },
+          {
+            "role": "assistant",
+            "content": "{\"action\":\"type\",\"id\":0,\"text\":\"手机量化部署\"}"
+          }
+        ],
+        "meta": {
+          "source": "zh_domestic",
+          "lang": "zh",
+          "episode_id": "zh_train_ep0127_feed",
+          "step_id": 3,
+          "scenario": "zh_search_type",
+          "action_type": "type",
+          "est_tokens": 337,
+          "pruned_nodes": 4
+        }
+      }
+    },
+    {
+      "review_category": "3_saved_selected_swipe_up",
+      "sample": {
+        "messages": [
+          {
+            "role": "system",
+            "content": "你是手机无障碍控件树多步规划助手。仅输出单步JSON动作：{\"action\":\"click\",\"id\":n} | {\"action\":\"type\",\"id\":n,\"text\":\"词\"} | {\"action\":\"swipe_up\"} | {\"action\":\"back\"} | {\"action\":\"done\",\"result\":\"结果\"}。规则：click仅选clk编号，type仅选edt编号(输入并回车)；若历史出现unchanged/error或误入无关/弹窗/直播页，用back或swipe_up脱困；目标达成或已见目标信息立即输出done。"
+          },
+          {
+            "role": "user",
+            "content": "目标:打开短视频，搜索“极客桌面改造”，继续刷下一条未收藏的相关内容\n包:com.demo.shortvideo\n历史:1:type(1,\"极客桌面改造\")->changed; 2:click(4:首条视频)->changed\n控件:\n[0] 返回|ImgBtn|clk\n[1] 搜索|Btn|clk\n[2] 已选中，收藏256，按钮|Box|clk,sel\n[3] 极客桌面改造深度复盘：实测对比记录|Text|txt\n[4] 首页|Text|clk\n动作:"
+          },
+          {
+            "role": "assistant",
+            "content": "{\"action\":\"swipe_up\"}"
+          }
+        ],
+        "meta": {
+          "source": "zh_domestic",
+          "lang": "zh",
+          "episode_id": "zh_train_ep0042_savednext",
+          "step_id": 3,
+          "scenario": "zh_saved_swipe",
+          "action_type": "swipe_up",
+          "est_tokens": 366,
+          "pruned_nodes": 5
+        }
+      }
+    },
+    {
+      "review_category": "4_consecutive_unchanged_back",
+      "sample": {
+        "messages": [
+          {
+            "role": "system",
+            "content": "你是手机无障碍控件树多步规划助手。仅输出单步JSON动作：{\"action\":\"click\",\"id\":n} | {\"action\":\"type\",\"id\":n,\"text\":\"词\"} | {\"action\":\"swipe_up\"} | {\"action\":\"back\"} | {\"action\":\"done\",\"result\":\"结果\"}。规则：click仅选clk编号，type仅选edt编号(输入并回车)；若历史出现unchanged/error或误入无关/弹窗/直播页，用back或swipe_up脱困；目标达成或已见目标信息立即输出done。"
+          },
+          {
+            "role": "user",
+            "content": "目标:查看手机内存扩展开关状态并结束\n包:com.android.settings\n历史:1:click(2:设置)->changed; 2:click(5:声音)->changed; 3:click(3:静音模式)->unchanged; 4:click(3:静音模式)->unchanged\n控件:\n[0] 返回|ImgBtn|clk\n[1] 声音与触感|Text|txt\n[2] 铃声设置|Box|clk\n[3] 静音模式|Btn|clk\n[4] 刷新列表|Btn|clk\n动作:"
+          },
+          {
+            "role": "assistant",
+            "content": "{\"action\":\"back\"}"
+          }
+        ],
+        "meta": {
+          "source": "zh_domestic",
+          "lang": "zh",
+          "episode_id": "zh_train_ep0131_recover",
+          "step_id": 5,
+          "scenario": "zh_stuck_back",
+          "action_type": "back",
+          "est_tokens": 375,
+          "pruned_nodes": 5
+        }
+      }
+    },
+    {
+      "review_category": "5_live_popup_swipe_up",
+      "sample": {
+        "messages": [
+          {
+            "role": "system",
+            "content": "你是手机无障碍控件树多步规划助手。仅输出单步JSON动作：{\"action\":\"click\",\"id\":n} | {\"action\":\"type\",\"id\":n,\"text\":\"词\"} | {\"action\":\"swipe_up\"} | {\"action\":\"back\"} | {\"action\":\"done\",\"result\":\"结果\"}。规则：click仅选clk编号，type仅选edt编号(输入并回车)；若历史出现unchanged/error或误入无关/弹窗/直播页，用back或swipe_up脱困；目标达成或已见目标信息立即输出done。"
+          },
+          {
+            "role": "user",
+            "content": "目标:打开笔记社区，搜索“轻量化视觉识别”，浏览相关内容并收藏后结束\n包:com.demo.notefeed\n历史:1:click(3:笔记社区)->changed; 2:click(4:弹幕)->error(target_missing)\n控件:\n[0] 搜索|Btn|clk\n[1] 正在直播 · 福袋倒计时30秒|Text|txt\n[2] 点击进入直播间|Btn|clk\n[3] 粉丝送出助力票|Text|txt\n[4] 前排围观打卡|Text|txt\n[5] 福袋倒计时28秒|Text|txt\n[6] 点关注领福利|Text|txt\n[7] 新人刚进直播间|Text|txt\n[8] 首页|Text|clk\n动作:"
+          },
+          {
+            "role": "assistant",
+            "content": "{\"action\":\"swipe_up\"}"
+          }
+        ],
+        "meta": {
+          "source": "zh_domestic",
+          "lang": "zh",
+          "episode_id": "zh_train_ep0109_live",
+          "step_id": 3,
+          "scenario": "zh_live_popup_swipe",
+          "action_type": "swipe_up",
+          "est_tokens": 425,
+          "pruned_nodes": 9
+        }
+      }
+    },
+    {
+      "review_category": "6_goal_done",
+      "sample": {
+        "messages": [
+          {
+            "role": "system",
+            "content": "你是手机无障碍控件树多步规划助手。仅输出单步JSON动作：{\"action\":\"click\",\"id\":n} | {\"action\":\"type\",\"id\":n,\"text\":\"词\"} | {\"action\":\"swipe_up\"} | {\"action\":\"back\"} | {\"action\":\"done\",\"result\":\"结果\"}。规则：click仅选clk编号，type仅选edt编号(输入并回车)；若历史出现unchanged/error或误入无关/弹窗/直播页，用back或swipe_up脱困；目标达成或已见目标信息立即输出done。"
+          },
+          {
+            "role": "user",
+            "content": "目标:打开音乐电台，搜索“开源机械臂”，浏览相关内容并收藏后结束\n包:com.demo.musicapp\n历史:1:type(1,\"开源机械臂\")->changed; 2:click(4:首条视频)->changed; 3:click(4:未选中，收藏128)->changed\n控件:\n[0] 返回|ImgBtn|clk\n[1] 搜索|Btn|clk\n[2] 已选中，收藏129，按钮|Box|clk,sel\n[3] 开源机械臂实测笔记：本地运行完整步骤|Text|txt\n动作:"
+          },
+          {
+            "role": "assistant",
+            "content": "{\"action\":\"done\",\"result\":\"已收藏开源机械臂相关内容\"}"
+          }
+        ],
+        "meta": {
+          "source": "zh_domestic",
+          "lang": "zh",
+          "episode_id": "zh_train_ep0004_save",
+          "step_id": 5,
+          "scenario": "zh_goal_done",
+          "action_type": "done",
+          "est_tokens": 373,
+          "pruned_nodes": 4
+        }
+      }
+    }
+  ]
+}

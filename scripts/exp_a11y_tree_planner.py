@@ -1,20 +1,22 @@
 #!/usr/bin/env python3
-"""Zero-shot generic A11y numbered UI-tree multi-step planner baseline experiment.
+"""Generic A11y numbered UI-tree multi-step planner frontend (B04-Planner).
 
-Standalone research script (`scripts/exp_a11y_tree_planner.py`).
 Strictly ZERO app-specific hardcoding:
   - No app package whitelists, no app-specific resource IDs, no fixed label whitelists,
     and no hardcoded step scripts.
-  - Coordinate-free compact tree pruning: drops disabled/out-of-bounds/empty-container
-    nodes, lists ONLY `[id] text | type | state` within a strict <=500-token budget.
-  - Hard GBNF grammar locking output to the exact 5 single-step JSON actions:
-      click(id) | type(id, text) | swipe_up | back | done
-  - Executes via existing `a11y_bridge` (and generic ADBKeyBoard + Enter for `type`).
+  - Navigation-first generic pruning within <=500 tokens: prioritizes top/bottom stable
+    navigation bars and editable inputs (`edt`) over dense mid-screen scroll/chat lists.
+  - Fine-grained dynamic GBNF grammar: physically restricts `click` to `clk` IDs and
+    `type` to `edt` IDs (disabling `type` when no `edt` exists on screen).
+  - Explicit history state-diff feedback (`changed` / `unchanged` / `error`) so the
+    planner can detect stalls and recover via `back` or `swipe_up`.
+  - Exports shared prompt/serialization/GBNF primitives reused 1-to-1 by
+    `scripts/build_b04_planner_data.py` to guarantee zero train/serve format drift.
 """
 
 import argparse
 import base64
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import json
 import math
@@ -22,7 +24,7 @@ import re
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -33,34 +35,57 @@ from llm_client import DEFAULT_BASE_URL, chat, health  # noqa: E402
 from ui_tree import Node, adb, foreground_package, parse  # noqa: E402
 
 
+PLANNER_SYSTEM_PROMPT = (
+    "你是手机无障碍控件树多步规划助手。仅输出单步JSON动作："
+    '{"action":"click","id":n} | {"action":"type","id":n,"text":"词"} | '
+    '{"action":"swipe_up"} | {"action":"back"} | {"action":"done","result":"结果"}。'
+    "规则：click仅选clk编号，type仅选edt编号(输入并回车)；"
+    "若历史出现unchanged/error或误入无关/弹窗/直播页，用back或swipe_up脱困；"
+    "目标达成或已见目标信息立即输出done。"
+)
+
 _CLASS_SHORT = {
     "TextView": "Text",
     "ImageView": "Img",
     "ImageButton": "ImgBtn",
     "Button": "Btn",
     "EditText": "Input",
+    "AutoCompleteTextView": "Input",
+    "MultiAutoCompleteTextView": "Input",
     "LinearLayout": "Box",
     "RelativeLayout": "Box",
     "FrameLayout": "Box",
     "ViewGroup": "Box",
     "CheckBox": "Chk",
+    "CheckedTextView": "Chk",
     "Switch": "Sw",
+    "ToggleButton": "Sw",
     "RadioButton": "Radio",
     "SeekBar": "Bar",
     "ActionBar$Tab": "Tab",
+    "TabWidget": "Tab",
 }
+
+_SCROLL_LIST_CLASSES = ("RecyclerView", "ListView", "GridView", "AbsListView")
 
 
 @dataclass
 class IndexedElement:
     idx: int
-    node: Node
+    node: Optional[Node]
     cls_short: str
     label: str
     primary_label: str
     flags: Tuple[str, ...]
     bounds: Tuple[int, int, int, int]
-    interactive: bool
+    clickable: bool
+    editable: bool
+    priority: int = 1
+    pkg: str = ""
+
+    @property
+    def interactive(self) -> bool:
+        return self.clickable or self.editable
 
 
 def _clean_text(s: str, limit: int = 24) -> str:
@@ -68,11 +93,23 @@ def _clean_text(s: str, limit: int = 24) -> str:
     return s[:limit] + ("…" if len(s) > limit else "")
 
 
-def _is_interactive(n: Node) -> bool:
+def _is_editable_node(n: Node) -> bool:
     cls = n.attr.get("class", "")
     return n.flag("enabled") and n.area > 0 and (
-        n.flag("clickable") or n.flag("checkable") or "EditText" in cls
+        n.flag("editable")
+        or "EditText" in cls
+        or "AutoCompleteTextView" in cls
     )
+
+
+def _is_clickable_node(n: Node) -> bool:
+    return n.flag("enabled") and n.area > 0 and (
+        n.flag("clickable") or n.flag("checkable")
+    )
+
+
+def _is_interactive(n: Node) -> bool:
+    return _is_clickable_node(n) or _is_editable_node(n)
 
 
 def _has_interactive_ancestor(n: Node) -> bool:
@@ -84,12 +121,21 @@ def _has_interactive_ancestor(n: Node) -> bool:
     return False
 
 
-def _node_flags(n: Node, interactive: bool) -> Tuple[str, ...]:
+def _inside_scroll_list(n: Node) -> bool:
+    cur = n.parent
+    while cur is not None:
+        cls = cur.attr.get("class", "").split(".")[-1]
+        if cls in _SCROLL_LIST_CLASSES or (cur.flag("scrollable") and cls not in ("HorizontalScrollView",)):
+            return True
+        cur = cur.parent
+    return False
+
+
+def _node_flags(n: Node, clickable: bool, editable: bool) -> Tuple[str, ...]:
     flags: List[str] = []
-    cls = n.attr.get("class", "")
-    if "EditText" in cls:
-        flags.append("edit")
-    if n.flag("clickable"):
+    if editable:
+        flags.append("edt")
+    if clickable:
         flags.append("clk")
     if n.flag("checkable"):
         flags.append("chkd" if n.flag("checked") else "chk")
@@ -99,20 +145,57 @@ def _node_flags(n: Node, interactive: bool) -> Tuple[str, ...]:
         flags.append("foc")
     if n.flag("scrollable"):
         flags.append("scr")
-    if not interactive:
+    if not (clickable or editable):
         flags.append("txt")
     return tuple(flags)
+
+
+def _compute_priority(
+    bounds: Tuple[int, int, int, int],
+    height: int,
+    *,
+    clickable: bool,
+    editable: bool,
+    in_scroll_list: bool,
+    mid_list_rank: int,
+    label_len: int,
+) -> int:
+    """Generic navigation-first priority (0=highest, 3=lowest). Zero app-specific rules."""
+    _, y1, _, y2 = bounds
+    cy = (y1 + y2) / 2.0
+    in_top_nav = y1 < height * 0.16 or cy < height * 0.16
+    in_bot_nav = y2 > height * 0.86 or cy > height * 0.86
+
+    # Tier 0: editable inputs anywhere, plus top/bottom stable navigation bar controls
+    if editable:
+        return 0
+    if clickable and (in_top_nav or in_bot_nav):
+        return 0
+
+    # Tier 1: primary middle interactive controls (cap repetitive scroll/chat items)
+    if clickable:
+        if in_scroll_list and mid_list_rank >= 6:
+            return 3
+        return 1
+
+    # Tier 2: standalone readable text outside dense mid-screen scroll/chat lists
+    if in_top_nav or in_bot_nav or (not in_scroll_list and label_len <= 32):
+        return 2
+
+    # Tier 3: dense scrolling list / chat / barrage text clutter
+    return 3
 
 
 def prune_ui_tree(
     nodes: Sequence[Node],
     width: int,
     height: int,
-    max_nodes: int = 40,
+    max_nodes: int = 48,
 ) -> List[IndexedElement]:
-    """Generic, app-agnostic UI tree pruner returning numbered elements [0]..[N] (no coords in prompt)."""
-    kept: List[Tuple[bool, Tuple[int, int, int, int], IndexedElement]] = []
+    """Generic navigation-first UI tree pruner (coordinate-free in prompt, zero app hardcoding)."""
+    raw_items: List[IndexedElement] = []
     seen = set()
+    mid_scroll_counter = 0
 
     for n in nodes:
         if not n.flag("enabled") or n.area <= 0:
@@ -121,7 +204,9 @@ def prune_ui_tree(
         if not (0 <= cx < width and 0 <= cy < height):
             continue
 
-        interactive = _is_interactive(n)
+        editable = _is_editable_node(n)
+        clickable = _is_clickable_node(n)
+        interactive = clickable or editable
         own_text = (n.attr.get("text") or "").strip()
         own_desc = (n.attr.get("content-desc") or "").strip()
         own_hint = (n.attr.get("hint") or "").strip()
@@ -132,8 +217,10 @@ def prune_ui_tree(
                 raw_labels = [own_hint]
             primary = raw_labels[0] if raw_labels else ""
             joined = "/".join(raw_labels[:2])
-            if not joined and "EditText" not in n.attr.get("class", ""):
+            if not joined and not editable:
                 continue
+            if not joined and editable:
+                joined = "输入框"
         else:
             own = own_text or own_desc
             if not own or _has_interactive_ancestor(n):
@@ -142,46 +229,84 @@ def prune_ui_tree(
             joined = own
 
         label_clean = _clean_text(joined, limit=24)
-        sig = (interactive, label_clean, n.bounds)
+        sig = (clickable, editable, label_clean, n.bounds)
         if sig in seen:
             continue
         seen.add(sig)
 
+        in_scroll = _inside_scroll_list(n)
+        in_mid = height * 0.16 <= cy <= height * 0.86
+        rank = mid_scroll_counter if (in_scroll and in_mid) else 0
+        if in_scroll and in_mid:
+            mid_scroll_counter += 1
+
         raw_cls = n.attr.get("class", "").split(".")[-1] or "View"
         cls_short = _CLASS_SHORT.get(raw_cls, raw_cls[:8])
-        elem = IndexedElement(
-            idx=0,
-            node=n,
-            cls_short=cls_short,
-            label=label_clean,
-            primary_label=primary,
-            flags=_node_flags(n, interactive),
-            bounds=n.bounds,
-            interactive=interactive,
+        prio = _compute_priority(
+            n.bounds,
+            height,
+            clickable=clickable,
+            editable=editable,
+            in_scroll_list=in_scroll,
+            mid_list_rank=rank,
+            label_len=len(label_clean),
         )
-        kept.append((interactive, (n.bounds[1], n.bounds[0], n.bounds[3], n.bounds[2]), elem))
+        raw_items.append(
+            IndexedElement(
+                idx=0,
+                node=n,
+                cls_short=cls_short,
+                label=label_clean,
+                primary_label=primary,
+                flags=_node_flags(n, clickable, editable),
+                bounds=n.bounds,
+                clickable=clickable,
+                editable=editable,
+                priority=prio,
+                pkg=n.attr.get("package", ""),
+            )
+        )
 
-    if len(kept) > max_nodes:
-        inter = [k for k in kept if k[0]]
-        texts = [k for k in kept if not k[0]]
-        inter.sort(key=lambda k: k[1])
-        texts.sort(key=lambda k: k[1])
-        budget_text = max(0, max_nodes - len(inter))
-        selected = inter[:max_nodes] + texts[:budget_text]
-        selected.sort(key=lambda k: k[1])
-    else:
-        selected = sorted(kept, key=lambda k: k[1])
+    # Keep up to max_nodes by navigation-first priority, then order spatially top-to-bottom
+    raw_items.sort(key=lambda e: (e.priority, e.bounds[1], e.bounds[0]))
+    selected = raw_items[:max_nodes]
+    selected.sort(key=lambda e: (e.bounds[1], e.bounds[0], e.bounds[3], e.bounds[2]))
 
     out: List[IndexedElement] = []
-    for i, (_, _, elem) in enumerate(selected):
-        elem.idx = i
-        out.append(elem)
+    for i, el in enumerate(selected):
+        out.append(replace(el, idx=i))
     return out
 
 
 def format_element_line(el: IndexedElement) -> str:
-    """Coordinate-free compact format: `[id] text | type | state`."""
+    """Coordinate-free canonical line: `[id] 标签|类型|状态`."""
     return f"[{el.idx}] {el.label}|{el.cls_short}|{','.join(el.flags)}"
+
+
+def format_history_entry(
+    step: int,
+    action: Dict[str, Any],
+    state_diff: str,
+    target_label: str = "",
+    error: str = "",
+) -> str:
+    """Canonical history line with explicit state diff (`changed` / `unchanged` / `error`)."""
+    if state_diff not in ("changed", "unchanged", "error"):
+        raise ValueError(f"Invalid state_diff: {state_diff!r}")
+    act = action.get("action", "?")
+    if act == "click":
+        lbl = _clean_text(target_label, limit=10)
+        head = f"click({action.get('id')}:{lbl})" if lbl else f"click({action.get('id')})"
+    elif act == "type":
+        txt = _clean_text(str(action.get("text", "")), limit=12)
+        head = f'type({action.get("id")},"{txt}")'
+    elif act == "done":
+        head = "done"
+    else:
+        head = str(act)
+    if state_diff == "error" and error:
+        return f"{step}:{head}->error({_clean_text(error, limit=16)})"
+    return f"{step}:{head}->{state_diff}"
 
 
 def estimate_tokens(text: str) -> int:
@@ -194,6 +319,28 @@ def tree_signature(elements: Sequence[IndexedElement], pkg: str) -> str:
     return hashlib.sha1(payload.encode("utf-8")).hexdigest()[:12]
 
 
+def select_budgeted_elements(
+    elements: Sequence[IndexedElement],
+    fixed_text_len: int,
+    max_prompt_tokens: int = 500,
+) -> List[IndexedElement]:
+    """Select highest-priority elements fitting `max_prompt_tokens`, then re-index [0..K-1] spatially."""
+    ranked = sorted(elements, key=lambda e: (e.priority, e.bounds[1], e.bounds[0]))
+    chosen: List[IndexedElement] = []
+    cur_len = fixed_text_len
+    for el in ranked:
+        # Reserve 2 chars for up to 2-digit re-indexed id
+        approx_line = f"[99] {el.label}|{el.cls_short}|{','.join(el.flags)}"
+        add_len = len(approx_line) + (1 if chosen else 0)
+        if estimate_tokens("x" * (cur_len + add_len)) > max_prompt_tokens and chosen:
+            continue
+        chosen.append(el)
+        cur_len += add_len
+
+    chosen.sort(key=lambda e: (e.bounds[1], e.bounds[0], e.bounds[3], e.bounds[2]))
+    return [replace(el, idx=i) for i, el in enumerate(chosen)]
+
+
 def build_planner_prompt(
     goal: str,
     pkg: str,
@@ -201,74 +348,80 @@ def build_planner_prompt(
     elements: Sequence[IndexedElement],
     max_prompt_tokens: int = 500,
 ) -> Tuple[str, List[IndexedElement]]:
-    """Build coordinate-free prompt strictly bounded within `max_prompt_tokens`."""
+    """Build coordinate-free user prompt strictly bounded within `max_prompt_tokens` (including system prompt)."""
     hist_str = "; ".join(history[-5:]) if history else "无"
     header = (
-        "安卓界面规划。根据目标、历史和编号控件树，输出唯一单步JSON动作：\n"
-        '{"action":"click","id":n} | {"action":"type","id":n,"text":"词"}(输入并回车) | '
-        '{"action":"swipe_up"} | {"action":"back"} | {"action":"done","result":"结果"}\n'
         f"目标:{goal}\n"
         f"包:{pkg or '?'}\n"
         f"历史:{hist_str}\n"
         "控件:\n"
     )
-    footer = "\n动作JSON:"
-
-    kept_elems: List[IndexedElement] = []
-    lines: List[str] = []
-    base_len = len(header) + len(footer)
-    cur_len = base_len
-
-    for el in elements:
-        line = format_element_line(el)
-        add_len = len(line) + (1 if lines else 0)
-        if estimate_tokens("x" * (cur_len + add_len)) > max_prompt_tokens and kept_elems:
-            break
-        kept_elems.append(el)
-        lines.append(line)
-        cur_len += add_len
-
-    tree_str = "\n".join(lines) if lines else "(空)"
+    footer = "\n动作:"
+    fixed_len = len(PLANNER_SYSTEM_PROMPT) + len(header) + len(footer) + 12
+    kept_elems = select_budgeted_elements(elements, fixed_len, max_prompt_tokens=max_prompt_tokens)
+    tree_str = "\n".join(format_element_line(el) for el in kept_elems) if kept_elems else "(空)"
     return header + tree_str + footer, kept_elems
 
 
-def build_action_grammar(num_elements: int) -> str:
-    """GBNF grammar physically locking output to the 5 valid JSON actions and valid element IDs."""
-    if num_elements > 0:
-        id_choices = " | ".join(f'"{i}"' for i in range(num_elements))
-        click_rule = f'click ::= "{{\\"action\\":\\"click\\",\\"id\\":" validid "}}"'
-        type_rule = f'type ::= "{{\\"action\\":\\"type\\",\\"id\\":" validid ",\\"text\\":" string "}}"'
-        id_def = f"validid ::= {id_choices}"
-        root = "root ::= click | type | swipe | back | done"
-    else:
-        click_rule = ""
-        type_rule = ""
-        id_def = ""
-        root = "root ::= swipe | back | done"
+def build_planner_messages(
+    goal: str,
+    pkg: str,
+    history: Sequence[str],
+    elements: Sequence[IndexedElement],
+    max_prompt_tokens: int = 500,
+) -> Tuple[List[Dict[str, str]], List[IndexedElement]]:
+    """Canonical `[system, user]` message list shared identically between live inference and B04 SFT."""
+    user_prompt, kept_elems = build_planner_prompt(
+        goal, pkg, history, elements, max_prompt_tokens=max_prompt_tokens
+    )
+    messages = [
+        {"role": "system", "content": PLANNER_SYSTEM_PROMPT},
+        {"role": "user", "content": user_prompt},
+    ]
+    return messages, kept_elems
 
-    parts = [
-        root,
-        click_rule,
-        type_rule,
+
+def build_action_grammar(elements: Sequence[IndexedElement]) -> str:
+    """Fine-grained GBNF locking `click` strictly to `clk` IDs and `type` strictly to `edt` IDs."""
+    clk_ids = [el.idx for el in elements if el.clickable]
+    edt_ids = [el.idx for el in elements if el.editable]
+
+    root_choices: List[str] = []
+    rules: List[str] = []
+
+    if clk_ids:
+        root_choices.append("click")
+        clk_choices = " | ".join(f'"{i}"' for i in clk_ids)
+        rules.append('click ::= "{\\"action\\":\\"click\\",\\"id\\":" clkid "}"')
+        rules.append(f"clkid ::= {clk_choices}")
+
+    if edt_ids:
+        root_choices.append("type")
+        edt_choices = " | ".join(f'"{i}"' for i in edt_ids)
+        rules.append('type ::= "{\\"action\\":\\"type\\",\\"id\\":" edtid ",\\"text\\":" string "}"')
+        rules.append(f"edtid ::= {edt_choices}")
+
+    root_choices.extend(["swipe", "back", "done"])
+    rules.extend([
         'swipe ::= "{\\"action\\":\\"swipe_up\\"}"',
         'back ::= "{\\"action\\":\\"back\\"}"',
         'done ::= "{\\"action\\":\\"done\\",\\"result\\":" string "}"',
-        id_def,
         'string ::= "\\"" char* "\\""',
         'char ::= [^"\\\\\\x7f\\x00-\\x1f] | "\\\\" (["\\\\/bfnrt])',
-    ]
-    return "\n".join(p for p in parts if p)
+    ])
+    return "\n".join([f"root ::= {' | '.join(root_choices)}", *rules])
 
 
-def parse_action(raw: str, num_elements: int) -> Dict[str, Any]:
-    """Parse single-step JSON action."""
+def parse_action(
+    raw: str,
+    elements_or_count: Union[Sequence[IndexedElement], int],
+) -> Dict[str, Any]:
+    """Parse and validate single-step JSON action (including clk/edt type constraints)."""
     text = (raw or "").strip()
     format_status = "strict_json"
-    candidate = text
-
     obj = None
     try:
-        obj = json.loads(candidate)
+        obj = json.loads(text)
     except ValueError:
         m_brace = re.search(r"\{[^{}]*\}", text, re.S)
         if not m_brace:
@@ -286,12 +439,23 @@ def parse_action(raw: str, num_elements: int) -> Dict[str, Any]:
     if act not in ("click", "type", "swipe_up", "back", "done"):
         return {"ok": False, "format_status": format_status, "error": f"format_error:unknown_action({act!r})", "action": obj}
 
+    elements: Optional[Sequence[IndexedElement]] = (
+        None if isinstance(elements_or_count, int) else elements_or_count
+    )
+    num_elements = elements_or_count if isinstance(elements_or_count, int) else len(elements_or_count)
+
     if act in ("click", "type"):
         cid = obj.get("id")
         if type(cid) is not int:
             return {"ok": False, "format_status": format_status, "error": f"format_error:invalid_id_type({cid!r})", "action": obj}
         if not (0 <= cid < num_elements):
             return {"ok": False, "format_status": format_status, "error": f"wrong_id:out_of_range({cid},n={num_elements})", "action": obj}
+        if elements is not None:
+            el = elements[cid]
+            if act == "click" and not el.clickable:
+                return {"ok": False, "format_status": format_status, "error": f"wrong_id:not_clickable({cid})", "action": obj}
+            if act == "type" and not el.editable:
+                return {"ok": False, "format_status": format_status, "error": f"wrong_id:not_editable({cid})", "action": obj}
         if act == "type":
             val = obj.get("text")
             if not isinstance(val, str) or not val.strip():
@@ -361,30 +525,39 @@ def execute_action(
     """Execute one parsed action strictly via generic `a11y_bridge` (zero app hardcoding)."""
     act = action["action"]
     if act == "done":
-        return {"ok": True, "detail": f"done({action.get('result', '')})", "result": action.get("result", "")}
+        return {"ok": True, "detail": f"done({action.get('result', '')})", "error": "", "result": action.get("result", "")}
 
     if act == "back":
         res = a11y_bridge.back(package=pkg or None, readback=False)
+        ok = bool(res.get("ok") and res.get("performed"))
+        err = "" if ok else str(res.get("error") or "not_performed")
         return {
-            "ok": bool(res.get("ok") and res.get("performed")),
+            "ok": ok,
+            "error": err,
             "detail": f"back:ok={res.get('ok')},chg={res.get('changed')},err={res.get('error')}",
             "bridge": res,
         }
 
     if act == "swipe_up":
         res = a11y_bridge.scroll(pkg, "forward", readback=False)
+        ok = bool(res.get("ok") and res.get("performed"))
+        err = "" if ok else str(res.get("error") or "not_performed")
         return {
-            "ok": bool(res.get("ok") and res.get("performed")),
+            "ok": ok,
+            "error": err,
             "detail": f"swipe_up:ok={res.get('ok')},chg={res.get('changed')},err={res.get('error')}",
             "bridge": res,
         }
 
     el = elements[action["id"]]
-    target_pkg = el.node.attr.get("package") or pkg
+    target_pkg = el.pkg or (el.node.attr.get("package") if el.node else "") or pkg
     if act == "click":
         res = a11y_bridge.click(target_pkg, el.primary_label, el.bounds, readback=False)
+        ok = bool(res.get("ok") and res.get("performed"))
+        err = "" if ok else str(res.get("error") or "not_performed")
         return {
-            "ok": bool(res.get("ok") and res.get("performed")),
+            "ok": ok,
+            "error": err,
             "detail": f"click[{el.idx} '{el.label[:16]}']:ok={res.get('ok')},chg={res.get('changed')},err={res.get('error')}",
             "bridge": res,
         }
@@ -393,13 +566,15 @@ def execute_action(
         res = a11y_bridge.click(target_pkg, el.primary_label, el.bounds, readback=False)
         time.sleep(0.4)
         ok_in, mode = _input_text_generic(action["text"], submit_enter=True)
+        err = "" if ok_in else mode
         return {
             "ok": bool(ok_in),
+            "error": err,
             "detail": f"type[{el.idx} '{action['text']}']:foc={res.get('ok')},in={ok_in}({mode})",
             "bridge": res,
         }
 
-    return {"ok": False, "detail": f"unsupported_action:{act}"}
+    return {"ok": False, "error": f"unsupported:{act}", "detail": f"unsupported_action:{act}"}
 
 
 def run_task_loop(
@@ -407,7 +582,7 @@ def run_task_loop(
     *,
     base_url: str,
     max_steps: int = 10,
-    max_nodes: int = 40,
+    max_nodes: int = 48,
     max_prompt_tokens: int = 500,
     use_grammar: bool = True,
     width: int = 1080,
@@ -416,7 +591,7 @@ def run_task_loop(
     timeout: float = 60.0,
     settle_s: float = 1.6,
 ) -> Dict[str, Any]:
-    """Run zero-shot generic A11y numbered tree planner for up to `max_steps` steps."""
+    """Run generic A11y numbered tree planner for up to `max_steps` steps."""
     t_start = time.perf_counter()
     history: List[str] = []
     steps_log: List[Dict[str, Any]] = []
@@ -429,12 +604,13 @@ def run_task_loop(
         raw_nodes = parse(xml or "")
         pkg = foreground_package(raw_nodes) or ""
         pruned_all = prune_ui_tree(raw_nodes, width, height, max_nodes=max_nodes)
-        prompt, elements = build_planner_prompt(
+        messages, elements = build_planner_messages(
             goal, pkg, history, pruned_all, max_prompt_tokens=max_prompt_tokens
         )
         sig_before = tree_signature(elements, pkg)
-        est_tok = estimate_tokens(prompt)
-        grammar = build_action_grammar(len(elements)) if use_grammar else None
+        full_text = messages[0]["content"] + "\n" + messages[1]["content"]
+        est_tok = estimate_tokens(full_text)
+        grammar = build_action_grammar(elements) if use_grammar else None
 
         t0 = time.perf_counter()
         raw_out = ""
@@ -442,7 +618,7 @@ def run_task_loop(
         llm_err: Optional[str] = None
         try:
             raw_out, timings, _ = chat(
-                messages=[{"role": "user", "content": prompt}],
+                messages=messages,
                 grammar=grammar,
                 max_tokens=max_tokens,
                 temperature=0.0,
@@ -457,16 +633,17 @@ def run_task_loop(
         parsed = (
             {"ok": False, "format_status": "llm_error", "error": llm_err, "action": None}
             if llm_err
-            else parse_action(raw_out, len(elements))
+            else parse_action(raw_out, elements)
         )
 
-        exec_res: Dict[str, Any] = {"ok": False, "detail": "not_executed"}
+        exec_res: Dict[str, Any] = {"ok": False, "error": "not_executed", "detail": "not_executed"}
         root_cause = "ok"
+        state_diff = "error"
         sig_after = sig_before
 
         if not parsed["ok"]:
             root_cause = str(parsed["error"])
-            history.append(f"{step}:err({root_cause[:18]})")
+            history.append(f"{step}:parse->error({_clean_text(root_cause, 16)})")
         else:
             act = parsed["action"]
             act_key = json.dumps(act, ensure_ascii=False, sort_keys=True)
@@ -476,12 +653,14 @@ def run_task_loop(
             try:
                 exec_res = execute_action(act, elements, pkg)
             except Exception as exc:
-                exec_res = {"ok": False, "detail": f"exec_exception:{type(exc).__name__}:{exc}"}
+                exec_res = {"ok": False, "error": type(exc).__name__, "detail": f"exec_exception:{type(exc).__name__}:{exc}"}
 
+            target_label = elements[act["id"]].label if act["action"] in ("click", "type") else ""
             if act["action"] == "done":
                 status = "done"
                 final_result = str(act.get("result", ""))
-                history.append(f"{step}:done")
+                state_diff = "changed"
+                history.append(format_history_entry(step, act, "changed"))
             else:
                 time.sleep(settle_s)
                 after_nodes = parse(a11y_bridge.dump_xml(retries=2, windows="active", fresh=True) or "")
@@ -490,27 +669,34 @@ def run_task_loop(
                 sig_after = tree_signature(after_elems, after_pkg)
                 ui_changed = sig_after != sig_before
 
-                if repeat_cnt >= 2:
-                    root_cause = "loop_repeated_action"
-                elif not exec_res["ok"]:
-                    root_cause = f"exec_failed:{exec_res['detail']}"
-                elif not ui_changed:
-                    root_cause = "no_ui_change"
+                if not exec_res["ok"]:
+                    state_diff = "error"
+                    root_cause = "loop_repeated_action" if repeat_cnt >= 2 else f"exec_failed:{exec_res['detail']}"
+                elif ui_changed:
+                    state_diff = "changed"
+                    root_cause = "loop_repeated_action" if repeat_cnt >= 2 else "ok"
+                else:
+                    state_diff = "unchanged"
+                    root_cause = "loop_repeated_action" if repeat_cnt >= 2 else "no_ui_change"
 
-                short_act = (
-                    f"click({act['id']}:{elements[act['id']].label[:8]})"
-                    if act["action"] == "click"
-                    else (f"type({act['id']},{act['text'][:8]})" if act["action"] == "type" else act["action"])
+                history.append(
+                    format_history_entry(
+                        step,
+                        act,
+                        state_diff,
+                        target_label=target_label,
+                        error=exec_res.get("error", ""),
+                    )
                 )
-                hist_tag = "ok" if (exec_res["ok"] and ui_changed) else ("no_chg" if exec_res["ok"] else "fail")
-                history.append(f"{step}:{short_act}->{hist_tag}")
 
         step_rec = {
             "step": step,
             "pkg": pkg,
             "raw_node_count": len(raw_nodes),
             "pruned_node_count": len(elements),
-            "prompt_chars": len(prompt),
+            "clk_count": sum(1 for e in elements if e.clickable),
+            "edt_count": sum(1 for e in elements if e.editable),
+            "prompt_chars": len(full_text),
             "est_tokens": est_tok,
             "actual_prompt_tokens": timings.get("prompt_n"),
             "actual_decode_tokens": timings.get("predicted_n"),
@@ -522,14 +708,16 @@ def run_task_loop(
             "parsed_action": parsed["action"],
             "exec_ok": exec_res["ok"],
             "exec_detail": exec_res["detail"],
+            "state_diff": state_diff,
             "ui_changed": sig_after != sig_before,
             "root_cause": root_cause,
         }
         steps_log.append(step_rec)
         print(
             f"[Step {step:2d}/{max_steps}] pkg={pkg} nodes={len(raw_nodes)}->{len(elements)} "
+            f"(clk={step_rec['clk_count']},edt={step_rec['edt_count']}) "
             f"tok~{est_tok}(real={timings.get('prompt_n')}) {wall_ms:.0f}ms | "
-            f"raw={raw_out.strip()[:70]!r} | exec={exec_res['detail'][:55]} | cause={root_cause}",
+            f"raw={raw_out.strip()[:70]!r} | diff={state_diff} | cause={root_cause}",
             flush=True,
         )
         if status == "done":
@@ -554,8 +742,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--goal", required=True, help="Natural language task goal")
     p.add_argument("--base-url", default=DEFAULT_BASE_URL, help="Local llama-server URL")
     p.add_argument("--max-steps", type=int, default=10, help="Max planning steps")
-    p.add_argument("--max-nodes", type=int, default=40, help="Max pruned UI elements per step")
-    p.add_argument("--max-prompt-tokens", type=int, default=500, help="Token budget ceiling for prompt")
+    p.add_argument("--max-nodes", type=int, default=48, help="Max pruned UI elements before token budgeting")
+    p.add_argument("--max-prompt-tokens", type=int, default=500, help="Token budget ceiling for system+user prompt")
     p.add_argument("--no-grammar", action="store_true", help="Disable GBNF action grammar")
     p.add_argument("--width", type=int, default=1080)
     p.add_argument("--height", type=int, default=2400)
@@ -571,11 +759,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         raw_nodes = parse(xml or "")
         pkg = foreground_package(raw_nodes) or ""
         pruned_all = prune_ui_tree(raw_nodes, args.width, args.height, max_nodes=args.max_nodes)
-        prompt, kept = build_planner_prompt(
+        messages, kept = build_planner_messages(
             args.goal, pkg, [], pruned_all, max_prompt_tokens=args.max_prompt_tokens
         )
-        print(f"pkg={pkg} raw={len(raw_nodes)} pruned={len(kept)}/{len(pruned_all)} chars={len(prompt)} est_tokens={estimate_tokens(prompt)}")
-        print(prompt)
+        full = messages[0]["content"] + "\n" + messages[1]["content"]
+        print(
+            f"pkg={pkg} raw={len(raw_nodes)} kept={len(kept)}/{len(pruned_all)} "
+            f"clk={sum(e.clickable for e in kept)} edt={sum(e.editable for e in kept)} "
+            f"chars={len(full)} est_tokens={estimate_tokens(full)}"
+        )
+        print(messages[1]["content"])
         return 0
 
     ok, msg = health(args.base_url)

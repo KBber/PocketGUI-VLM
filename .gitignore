@@ -24,6 +24,9 @@ logs/
 !/logs/cursor.md
 !/logs/antigravity.md
 data/
+!/data/
+/data/*
+!/data/b04_planner_manifest.json
 images/
 
 # Review bundles: contain raw device reports with account names
