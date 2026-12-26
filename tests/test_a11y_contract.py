@@ -24,8 +24,8 @@ from a11y_executor import (
     resolve_click_for_node,
     resolve_scroll_target,
     scroll_nodes_a11y,
-    toggle_favorite_once,
 )
+import a11y_executor
 from tests.test_a11y_bridge import BridgeCase, PKG
 from ui_tree import parse
 import a11y_bridge
@@ -175,12 +175,14 @@ class TestFavoriteEvidence(unittest.TestCase):
             n(text="收藏 93", clickable="true", checked="true", checkable="true",
               bounds="[900,1600][1080,1760]"),
             n(text="收藏 94", clickable="true", selected="true", bounds="[900,1600][1080,1760]"),
+            n(text="已选中", clickable="true", selected="true", bounds="[900,1600][1080,1760]"),
+            n(text="未选中", clickable="true", bounds="[900,1600][1080,1760]"),
         ]
         for row in cases:
             node = parse(xml_nodes(row))[0]
             self.assertEqual(favorite_state(node), "unknown", row)
 
-    def test_explicit_markers_are_required(self):
+    def test_complete_favorite_control_labels_are_required(self):
         unsaved = parse(xml_nodes(n(
             desc="未选中，收藏25，按钮", clickable="true", bounds="[900,1600][1080,1760]",
         )))[0]
@@ -190,80 +192,36 @@ class TestFavoriteEvidence(unittest.TestCase):
         self.assertEqual(favorite_state(unsaved), "unsaved")
         self.assertEqual(favorite_state(saved), "saved")
 
+    def test_follow_like_and_caption_substrings_are_not_favorite_state(self):
+        negatives = [
+            n(desc="未选中，关注", clickable="true", bounds="[900,1200][1080,1360]"),
+            n(desc="未选中，点赞", clickable="true", bounds="[900,1360][1080,1520]"),
+            n(desc="已选中，关注", clickable="true", selected="true", bounds="[40,1200][200,1360]"),
+            n(text="未收藏也能看完整步骤", clickable="false", bounds="[40,1800][800,1900]"),
+            n(text="建议收藏慢慢背诵", clickable="true", bounds="[40,1900][800,2000]"),
+        ]
+        for row in negatives:
+            node = parse(xml_nodes(row))[0]
+            self.assertEqual(favorite_state(node), "unknown", row)
 
-class TestFavoriteToggleOnce(unittest.TestCase):
-    def setUp(self):
-        self.before = parse(xml_nodes(n(
+        card = parse(
+            "<hierarchy>"
+            f'<node package="{PKG}" text="" clickable="true" enabled="true" bounds="[13,242][534,1163]">'
+            f'<node package="{PKG}" text="笔记正文写着未收藏也没关系" clickable="false" '
+            'enabled="true" bounds="[40,300][500,400]"/>'
+            "</node></hierarchy>"
+        )
+        clickable = [node for node in card if node.flag("clickable")][0]
+        self.assertEqual(favorite_state(clickable), "unknown")
+
+    def test_favorite_state_never_dispatches_a_click(self):
+        self.assertFalse(hasattr(a11y_executor, "toggle_favorite_once"))
+        node = parse(xml_nodes(n(
             desc="未选中，收藏25，按钮", clickable="true", bounds="[900,1600][1080,1760]",
-        )))
-        self.after_saved = parse(xml_nodes(n(
-            desc="已选中，收藏26，按钮", clickable="true", bounds="[900,1600][1080,1760]",
-        )))
-        self.after_count_only = parse(xml_nodes(n(
-            text="收藏 26", clickable="true", checked="true", bounds="[900,1600][1080,1760]",
-        )))
-
-    def test_unknown_count_only_state_is_rejected_before_click(self):
-        nodes = parse(xml_nodes(n(
-            text="收藏 93", clickable="true", checked="false", bounds="[900,1600][1080,1760]",
-        )))
+        )))[0]
         with patch("a11y_bridge.click") as click:
-            with self.assertRaises(A11yActionRejected) as ctx:
-                toggle_favorite_once(nodes[0], nodes, W, H)
-            self.assertEqual(ctx.exception.reason, "save_state_unknown")
+            self.assertEqual(favorite_state(node), "unsaved")
             click.assert_not_called()
-
-    def test_unconfirmed_receipt_never_clicks_twice(self):
-        receipt = {"ok": True, "performed": True, "changed": False, "status": "unconfirmed",
-                   "action_id": "fav00001"}
-        with patch("a11y_bridge.click", return_value=receipt) as click:
-            row = toggle_favorite_once(
-                self.before[0], self.before, W, H, observe_nodes=self.after_saved,
-            )
-        click.assert_called_once()
-        self.assertEqual(row["clicks"], 1)
-        self.assertTrue(row["performed"])
-        self.assertFalse(row["changed"])
-        self.assertTrue(row["verified"])
-        self.assertEqual(row["receipt"]["kind"], "performed_unconfirmed")
-
-    def test_lost_receipt_never_clicks_twice_and_count_does_not_verify(self):
-        lost = {"ok": False, "performed": False, "changed": False, "error": "timed out",
-                "action_id": "fav00002"}
-        with patch("a11y_bridge.click", return_value=lost) as click:
-            row = toggle_favorite_once(
-                self.before[0], self.before, W, H, observe_nodes=self.after_count_only,
-            )
-        click.assert_called_once()
-        self.assertEqual(row["clicks"], 1)
-        self.assertTrue(row["uncertain"])
-        self.assertIsNone(row["performed"])
-        self.assertIsNone(row["changed"])
-        self.assertFalse(row["verified"])
-        self.assertEqual(row["favorite"], "unknown")
-
-    def test_changed_event_without_saved_semantics_is_unverified(self):
-        receipt = {"ok": True, "performed": True, "changed": True, "action_id": "fav00003"}
-        with patch("a11y_bridge.click", return_value=receipt) as click:
-            row = toggle_favorite_once(
-                self.before[0], self.before, W, H, observe_nodes=self.after_count_only,
-            )
-        click.assert_called_once()
-        self.assertTrue(row["performed"])
-        self.assertTrue(row["changed"])
-        self.assertFalse(row["verified"])
-        self.assertEqual(row["favorite"], "unknown")
-
-    def test_page_change_after_click_stays_unverified(self):
-        other = parse(xml_nodes(n(text="首页", clickable="true", bounds="[40,2200][200,2360]")))
-        receipt = {"ok": True, "performed": True, "changed": True, "action_id": "fav00004"}
-        with patch("a11y_bridge.click", return_value=receipt) as click:
-            row = toggle_favorite_once(
-                self.before[0], self.before, W, H, observe_nodes=other,
-            )
-        click.assert_called_once()
-        self.assertFalse(row["verified"])
-        self.assertEqual(row["favorite"], "unknown")
 
 
 class TestLostReceiptClient(BridgeCase):

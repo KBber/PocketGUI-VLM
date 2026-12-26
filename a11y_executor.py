@@ -13,6 +13,7 @@ to `a11y_bridge.dump_xml / click / scroll / back` under strict Hybrid invariants
     state. A favorite count, `checked`, or a UI event is never proof of save.
 """
 
+import re
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import a11y_bridge
@@ -35,10 +36,19 @@ REJECTED_ERRORS = frozenset({
     "unbound_target",
 })
 
-# Explicit favorite semantics only. Counts, checked, and selected flags are ignored:
-# Xiaohongshu may expose a counter with an unreliable checked bit.
-_SAVED_MARKERS = ("已收藏", "已选中", "取消收藏")
-_UNSAVED_MARKERS = ("未收藏", "未选中")
+# Whole-label favorite-control patterns. Substrings such as 未选中 / 未收藏 are not enough:
+# follow/like buttons and captions can contain those words. Counts and bare selected
+# state stay unknown. checked/selected flags are ignored.
+_COUNT = r"[\d.万亿wWkK+\s]*"
+_BTN = r"(?:[,，\s]*按钮)?"
+_FAVORITE_SAVED = re.compile(
+    rf"^(?:已选中[,，\s]*)?(?:已收藏|取消收藏){_COUNT}{_BTN}$"
+    rf"|^已选中[,，\s]*收藏{_COUNT}{_BTN}$"
+)
+_FAVORITE_UNSAVED = re.compile(
+    rf"^未收藏{_COUNT}{_BTN}$"
+    rf"|^未选中[,，\s]*收藏{_COUNT}{_BTN}$"
+)
 
 
 class A11yActionRejected(RuntimeError):
@@ -306,17 +316,41 @@ def scroll_nodes_a11y(
     return dispatch_a11y_result(res)
 
 
-def favorite_state(node: Optional[Node]) -> str:
-    """Tri-state favorite evidence from explicit labels only.
+def _favorite_control_labels(node: Node) -> List[str]:
+    """Labels that can identify this clickable favorite control, not nearby captions."""
+    out: List[str] = []
+    for key in ("text", "content-desc"):
+        value = node.attr.get(key, "").strip()
+        if value and value not in out:
+            out.append(value)
+    for child in node.children:
+        if child.actionable:
+            continue
+        for key in ("text", "content-desc"):
+            value = child.attr.get(key, "").strip()
+            if value and value not in out:
+                out.append(value)
+    return out
 
-    Returns ``saved`` / ``unsaved`` / ``unknown``. A numeric count, a count change,
-    ``checked``, or ``selected`` is not evidence. Conflicting markers stay unknown.
+
+def favorite_state(node: Optional[Node]) -> str:
+    """Tri-state favorite evidence from a complete favorite-control label.
+
+    Returns ``saved`` / ``unsaved`` / ``unknown``. The node must be clickable and at
+    least one of its own or direct non-actionable child labels must fully match a
+    favorite pattern such as ``未收藏`` or ``未选中，收藏25，按钮``. Bare ``未选中``,
+    ``已选中``, follow/like labels, caption text, counts, ``checked`` and ``selected``
+    stay unknown. This helper never clicks.
     """
-    if node is None:
+    if node is None or not node.flag("clickable") or not node.flag("enabled") or node.area <= 0:
         return "unknown"
-    joined = " ".join(_node_all_labels(node))
-    saved = any(marker in joined for marker in _SAVED_MARKERS)
-    unsaved = any(marker in joined for marker in _UNSAVED_MARKERS)
+    saved = False
+    unsaved = False
+    for label in _favorite_control_labels(node):
+        if _FAVORITE_SAVED.fullmatch(label):
+            saved = True
+        elif _FAVORITE_UNSAVED.fullmatch(label):
+            unsaved = True
     if saved and unsaved:
         return "unknown"
     if saved:
@@ -324,76 +358,6 @@ def favorite_state(node: Optional[Node]) -> str:
     if unsaved:
         return "unsaved"
     return "unknown"
-
-
-def _clickable_at_bounds(nodes: Sequence[Node], pkg: str, bounds: Tuple[int, int, int, int]) -> Optional[Node]:
-    hits = [
-        n for n in nodes
-        if n.attr.get("package") == pkg and n.bounds == bounds and n.flag("clickable") and n.area > 0
-    ]
-    return hits[0] if len(hits) == 1 else None
-
-
-def toggle_favorite_once(
-    target: Node,
-    nodes: Sequence[Node],
-    width: int,
-    height: int,
-    *,
-    expected_pkg: str = "",
-    observe_nodes: Optional[Sequence[Node]] = None,
-) -> Dict:
-    """Click a favorite control at most once. Unknown state is rejected; never re-click.
-
-    ``performed`` / ``changed`` come from the receipt. ``verified`` is true only when a
-    fresh tree shows explicit saved semantics on the same bounds. Count-only labels stay
-    unverified even if the number increased.
-    """
-    pkg, label, bounds = resolve_click_for_node(
-        target, nodes, width, height, expected_pkg=expected_pkg,
-    )
-    clickable = _clickable_at_bounds(nodes, pkg, bounds) or target
-    before = favorite_state(clickable)
-    if before == "saved":
-        return {
-            "ok": True,
-            "performed": False,
-            "changed": False,
-            "verified": True,
-            "favorite": "already_saved",
-            "clicks": 0,
-            "receipt": None,
-        }
-    if before != "unsaved":
-        raise A11yActionRejected("save_state_unknown")
-
-    raw = a11y_bridge.click(pkg, label, bounds, readback=False)
-    try:
-        dispatched = dispatch_a11y_result(raw)
-        receipt = dispatched["receipt"]
-        lost = False
-    except A11yReceiptUncertain as exc:
-        dispatched = dict(raw)
-        receipt = classify_receipt(raw)
-        lost = True
-        dispatched["uncertain"] = exc.reason
-
-    after_nodes = list(observe_nodes) if observe_nodes is not None else []
-    after = _clickable_at_bounds(after_nodes, pkg, bounds) if after_nodes else None
-    after_state = favorite_state(after) if after is not None else "unknown"
-    verified = after_state == "saved"
-    return {
-        "ok": bool(dispatched.get("ok")) or lost,
-        "performed": receipt["performed"],
-        "changed": receipt["changed"],
-        "verified": verified,
-        "favorite": after_state if after is not None else "unknown",
-        "clicks": 1,
-        "receipt": receipt,
-        "uncertain": lost,
-        "action_id": dispatched.get("action_id") or raw.get("action_id"),
-        "before": before,
-    }
 
 
 def back_a11y(expected_pkg: str = "", *, readback: bool = False) -> Dict:

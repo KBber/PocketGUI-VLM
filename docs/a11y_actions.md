@@ -58,7 +58,7 @@ result = a11y_bridge.click("com.android.deskclock", "秒表", (100, 100, 400, 24
 | `changed` | 动作后无障碍事件序号是否前进 | 目标控件身份仍在，或收藏已翻转 |
 | 已验证状态 | 新树里同一边界控件给出明确语义 | 不能由计数、`checked`、`selected` 或单独的 `changed=true` 代替 |
 
-`a11y_executor.classify_receipt` 只分类回执，`verified` 恒为假。收藏切换走 `toggle_favorite_once`：状态不是明确「未收藏 / 未选中」就拒绝；最多点击一次；回执 `unconfirmed` 或丢失后只回读，不再点。同一 `action_id` 的传输重试不算第二次点击。
+`a11y_executor.classify_receipt` 只分类回执，`verified` 恒为假。点击仍走原有 `click_node_a11y` / `a11y_bridge.click`，不新增收藏专用点击入口。回执 `unconfirmed` 或丢失后只回读，不再点。同一 `action_id` 的传输重试不算第二次点击。`favorite_state` 只读标签，不点击。
 
 ## 离线契约
 
@@ -69,8 +69,9 @@ result = a11y_bridge.click("com.android.deskclock", "秒表", (100, 100, 400, 24
 - 点击后页面变化：旧身份失效，结果保持未验证。
 - 回执丢失或 `unconfirmed`：不发第二次点击。
 - 小红书式「收藏 + 计数」：即使 `checked`/`selected` 为真或计数增加，也保持 `unknown`，不得当作已收藏。
+- 「未选中，关注」「未选中，点赞」、正文里的「未收藏」、单独的「已选中 / 未选中」都不是收藏状态。
 
-可用的收藏语义只有明确文案，例如「未收藏」「未选中」「已收藏」「已选中」「取消收藏」。计数只说明热度，不说明当前用户是否已收藏。`checked` 在小红书详情底栏不可靠，桥层忽略该位。
+收藏状态只接受可点击控件上完整匹配的收藏标签，例如「未收藏」「已收藏」「取消收藏」「未选中，收藏25，按钮」「已选中，收藏26，按钮」。计数只说明热度。纯选中态、`checked` 和 `selected` 都保持未知。
 
 ## 兼容性建议（本轮不改 Android 与社媒业务）
 
