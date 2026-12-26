@@ -132,3 +132,38 @@
 - **风险与回滚**：
   - 风险：抖音改版若修改 `:id/exa` 资源名或「视频」Tab 文本需同步适配；实测新收藏的 4 条视频保留在测试账号收藏夹中；部分抖音长文案在界面层即被省略号截断（如 `端侧大模...`），仍受前 73 字门禁约束。
   - 回滚：按相反顺序 `git revert` 本日志提交与实现提交 `53d4a4dac5fb1942e12cdef2b6cf8e34d5ac51a0`。
+
+### 2026-12-26 15:40 +08:00｜Antigravity｜通用 A11y 编号控件树多步规划零样本基线摸底（小米 13 · 3B Q4_0 纯文本）｜已完成（手机已释放）
+
+- **基线与边界**：`feat/antigravity-vlm` 已快进同步 `origin/main`（`af771d2`）；新增独立实验脚本 [scripts/exp_a11y_tree_planner.py](../scripts/exp_a11y_tree_planner.py)（实现提交 `f491a72b569a8d31b319f28293aa4cea5aea9107`，零 App 专属硬编码：无包名白名单、无特定资源 ID、无固定文案白名单或固定步骤，仅做通用可交互/可读文本过滤与 `[0]..[N]` 编号）。未修改 `social_agent.py`、`hybrid_agent.py`、`hybrid_intent.py`、`android/` 或 `log.md`。
+- **设备与模型口径**：小米 13（`fuxi` / 1080×2400），`a11y_bridge` v0.2.1。手机端加载现有 `/data/local/tmp/pocketgui/pocketgui-3b-q4_0.gguf`（SHA-256 `f25218ee58ce3fc0a161479bba02b7f31cca95b60b65deaed97b05fd90d3693a`）纯文本模式（`--no-mmproj -t 4 -c 4096 -np 1 --port 18084`，`7.25 s` 就绪，`PID=27931`，初始 `VmRSS=3192.1 MB`，峰值 **`VmHWM=3377.2 MB`**；推理参数 `temperature=0.0, cache_prompt=False, max_tokens=160, timeout=90s`，无 GBNF 强约束以如实暴露零样本格式错误）。每任务最多 10 步，原始日志留本地 `eval_logs/exp_a11y_tree_planner_20261226/`。
+- **任务 1：打开设置，查看手机的 OS 版本号并结束**（从冷桌面主屏起步，设置已强停；结果：**失败 `max_steps_exceeded`**，10/10 步，总耗时 **`416.2 s`**）：
+
+| 步 | 前台包名 | 节点数 (原→精简) | 估算/实测 Token | 模型耗时 (ms) | 模型原始输出（截断） | 执行结果 | 根因诊断 |
+| ---: | :--- | :---: | :---: | ---: | :--- | :--- | :--- |
+| 1 | `com.miui.home` | `55→19` | `1406 / 1076` | `26,646` | `{"action": "click", "id": 12}` | 点击 `[12 '设置']` 成功 | `ok` |
+| 2 | `com.android.settings` | `90→12` | `1162 / 808` | `20,414` | `{"action": "click", "id": 1}` | 点击 `[1 '搜索系统设置项']` 成功 | `ok` |
+| 3 | `com.android.settings` | `40→19` | `1469 / 1042` | `49,080` | `{"action": "click", "id": 1} -> 成功(click[1 '设置']...)` | 误点 `[1 '取消']` 退回设置首页 | 格式漂移(续写回执) + 选错 ID |
+| 4 | `com.android.settings` | `90→12` | `1341 / 886` | `27,912` | `{"action": "click", "id": 6} -> 成功(click[6 '设备互联']...)` | 误点 `[6 '蓝牙 \| 已开启']` 进蓝牙页 | 格式漂移 + 幻觉标签/选错 ID |
+| 5 | `com.android.settings` | `102→20` | `1863 / 1260` | `40,876` | `{"action": "click", "id": 15} -> 成功(click[15 '设备设置']...)` | 失败：`ambiguous_target` | 格式漂移 + 同名控件歧义 |
+| 6 | `com.android.settings` | `98→19` | `1907 / 1257` | `41,510` | `{"action": "click", "id": 15} -> 成功(...)` | 失败：`ambiguous_target`（无变化） | 同名控件歧义 + 重复动作 |
+| 7 | `com.android.settings` | `98→19` | `2015 / 1304` | `44,762` | `{"action": "click", "id": 18} -> 成功(click[18 '刷新']...)` | 点击 `[18 '刷新']` 成功 | 格式漂移 + 未用 `back` 脱离 |
+| 8 | `com.android.settings` | `102→20` | `2159 / 1387` | `47,572` | `{"action": "click", "id": 15} -> 成功(...)` | 失败：`ambiguous_target` | 死循环（`loop_repeated_action`） |
+| 9 | `com.android.settings` | `98→19` | `2203 / 1384` | `47,599` | `{"action": "click", "id": 18} -> 成功(...)` | 点击 `[18 '刷新']` 成功 | 死循环（`loop_repeated_action`） |
+| 10 | `com.android.settings` | `102→20` | `2260 / 1429` | `50,409` | `{"action": "click", "id": 15} -> 成功(...)` | 失败：`ambiguous_target` | 死循环 + 超出 10 步上限 |
+
+- **任务 2：打开抖音，搜索“端侧大模型”，点进第一条相关视频并收藏后结束**（抖音已强停，从含 `抖音` 图标的桌面页起步以与任务 1 对称；结果：**失败，第 4–6 步连续 `90 s` 超时且机身升温至 `44.0°C`，主动终止防卡死**）：
+
+| 步 | 前台包名 | 节点数 (原→精简) | 估算/实测 Token | 模型耗时 (ms) | 模型原始输出（截断） | 执行结果 | 根因诊断 |
+| ---: | :--- | :---: | :---: | ---: | :--- | :--- | :--- |
+| 1 | `com.miui.home` | `74→30` | `1922 / 1457` | `51,589` | `{"action": "click", "id": "TextView \"抖音\" (clk) ..."}` | 未执行 | 格式错：`invalid_id_type`（整行塞进 `id`） |
+| 2 | `com.miui.home` | `74→30` | `2002 / 1505` | `54,049` | `{"action": "click", "id": "TextView \"抖音\" (clk) ..."}` | 未执行 | 格式错：`invalid_id_type` 重复 |
+| 3 | `com.miui.home` | `74→30` | `2085 / 1556` | `53,347` | `{"action": "click", "id": 23}` | 点击 `[23 '抖音']` 成功进入抖音 | `ok`（根据历史报错自纠） |
+| 4 | `com.ss.android.ugc.aweme` | `303→35` | `2575 / None` | `90,033` | `""`（超时无输出） | 未执行 | 3B CPU 长 Prefill 超时（叠加视频解码与热降频） |
+| 5 | `com.ss.android.ugc.aweme` | `310→36` | `2670 / None` | `90,026` | `""`（超时无输出） | 未执行 | `-np 1` 单槽积压 + 持续 90s 超时 |
+| 6 | `com.ss.android.ugc.aweme` | `311→36` | `2700 / None` | `90,019` | `""`（超时无输出） | 未执行 | 持续 90s 超时且机身达 `44.0°C`，终止止损 |
+
+- **零样本基线结论与根因汇总**：
+  1. **成功率 0/2**，但清晰暴露了端侧通用编号树规划的三大硬瓶颈：① **算力/Token 瓶颈**：带完整坐标 `[x1,y1,x2,y2]` 的 30–36 个编号节点即占 `1,450–2,000+` token，`pocketgui-3b-q4_0` CPU 关缓存在 `1,000–1,500` token 单步耗时 `26–54 s`，进抖音播放页叠加热降频（`44.0°C`）与视频解码后全面超出 `90 s`；② **零样本格式漂移**：无 GBNF 时 3B 模型在任务 1 模仿历史记录续写回执（8/10 步），在任务 2 前 2 步把整行文本填入 `id`；③ **规划与容错短板**：出现编号-标签错位幻觉（误点 `取消`/`蓝牙`）、遇 `ambiguous_target` 后不切策略也不用 `back` 脱困。
+  2. **后续演进建议**：纯文本多步规划应去除冗余像素坐标压缩节点表示（预计降 50%+ token）、启用动作 JSON GBNF、优先对比 1.5B 纯文本或 3B OpenCL (`-ngl 99`) 加速 Prefill，并补充少量多步回退(`back`)/纠错 SFT 轨迹。
+- **清理与回归**：已停服 `llama-server`（`ps -A` 残留 `0`）、撤除全部 ADB 端口转发、关闭无障碍服务（`enabled_accessibility_services=null, accessibility_enabled=0`）、强停设置与抖音并恢复桌面 `com.miui.home`（结束电量 **`22%`**，温度 **`44.0°C`**；开始前 `26%` / `39.2°C`）。`tools\start.cmd` 通过，`python -m py_compile scripts/exp_a11y_tree_planner.py` 通过，全量 `python -X utf8 -m unittest discover -s tests` 共 `235` 项（`234` 通过，`1` 项缺本地 `ui.xml` 跳过），`git diff --check origin/main HEAD` 通过。回滚可按相反顺序 `git revert` 本日志提交与 `f491a72b569a8d31b319f28293aa4cea5aea9107`。
