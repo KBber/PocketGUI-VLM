@@ -62,6 +62,41 @@ class TestSocialIntent(unittest.TestCase):
 
 
 class TestSocialExecution(unittest.TestCase):
+    def test_final_pause_blocks_next_bridge_action(self):
+        for pause in ("停一下", "等等先停一下", "等一下", "暂停", "等等，先停一下！", "等一下。", "等等...先停一下"):
+            for prefix in ("", "打开抖音刷五条视频", B + "，"):
+                with self.subTest(text=prefix + pause), patch("a11y_bridge.back", return_value={"ok": True}) as back:
+                    control = hybrid.SocialControl()
+                    report = {"actions": 0}
+                    token = social._SESSION.set((control.stopped.is_set, report))
+                    try:
+                        pkg = social.APP_PACKAGE_MAP["小红书"]
+                        text = prefix + pause
+                        control.accept(Utterance(text, "asr", False))
+                        rejected = Utterance("今天天气", "asr")
+                        self.assertEqual(route(rejected).status, "reject")
+                        control.accept(rejected)
+                        self.assertFalse(control.stopped.is_set())
+                        self.assertTrue(social._navigate_back(pkg, ui_backend="a11y"))
+                        final = Utterance(text, "asr")
+                        self.assertEqual(route(final).status, "cancelled")
+                        control.accept(final)
+                        self.assertTrue(control.stopped.is_set())
+                        control.accept(Utterance(A, "asr"))
+                        with self.assertRaisesRegex(social.SocialStop, "cancelled"):
+                            social._navigate_back(pkg, ui_backend="a11y")
+                        self.assertEqual((report["actions"], back.call_count), (1, 1))
+                    finally:
+                        social._SESSION.reset(token)
+
+    def test_pause_words_in_content(self):
+        for text in ("等一下的故事", "停一下看看风景"):
+            plan = route(Utterance("小红书搜" + text, "asr"))
+            self.assertEqual(plan.social.topic, text)
+        for text in ("停一下", "等一下", "等等先停一下", "暂停"):
+            note = route(Utterance("记一条便签：" + text, "asr"))
+            self.assertEqual(note.status, "confirm")
+
     def test_mid_run_stop_prevents_next_dispatch(self):
         control = hybrid.SocialControl()
         report = {"actions": 0}
