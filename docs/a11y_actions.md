@@ -48,12 +48,44 @@ result = a11y_bridge.click("com.android.deskclock", "秒表", (100, 100, 400, 24
 
 `a11y_bridge.scroll` / `a11y_bridge.back` 使用同一套 `action_id` 与回读约定。
 
+## 回执与已验证状态
+
+桥层必须把三件事分开，不能互相替代：
+
+| 观察 | 含义 | 不能推出 |
+| --- | --- | --- |
+| `performed` | 系统是否接受了这次 action。传输丢失时未知 | 界面已切换，或收藏已完成 |
+| `changed` | 动作后无障碍事件序号是否前进 | 目标控件身份仍在，或收藏已翻转 |
+| 已验证状态 | 新树里同一边界控件给出明确语义 | 不能由计数、`checked`、`selected` 或单独的 `changed=true` 代替 |
+
+`a11y_executor.classify_receipt` 只分类回执，`verified` 恒为假。收藏切换走 `toggle_favorite_once`：状态不是明确「未收藏 / 未选中」就拒绝；最多点击一次；回执 `unconfirmed` 或丢失后只回读，不再点。同一 `action_id` 的传输重试不算第二次点击。
+
+## 离线契约
+
+独立回放见 `tests/test_a11y_contract.py`，覆盖：
+
+- 同名可点控件、空白标签、重复标签：身份不唯一则拒绝。
+- 两个相同边界的 ViewPager：标签缺失或标签相同则拒绝；仅当请求标签在该边界上唯一时才绑定。
+- 点击后页面变化：旧身份失效，结果保持未验证。
+- 回执丢失或 `unconfirmed`：不发第二次点击。
+- 小红书式「收藏 + 计数」：即使 `checked`/`selected` 为真或计数增加，也保持 `unknown`，不得当作已收藏。
+
+可用的收藏语义只有明确文案，例如「未收藏」「未选中」「已收藏」「已选中」「取消收藏」。计数只说明热度，不说明当前用户是否已收藏。`checked` 在小红书详情底栏不可靠，桥层忽略该位。
+
+## 兼容性建议（本轮不改 Android 与社媒业务）
+
+- 原生 `ActionIdentity.uniqueClick` 在标签重复时即使边界不同也返回 `ambiguous_target`。Python 执行层保持同样拒绝，调用方不要靠坐标在同名按钮里挑一个。
+- 原生 `uniqueScroll` 已能用 `label+bounds` 区分同边界分页。Python `scroll_nodes_a11y` 现同样要求同边界时标签唯一；无标签的最大面积并列也会拒绝，不再静默挑选。
+- 主线 `app_adapters.save_state` 仍把 `checked`/`selected` 为真当作已收藏，并把 `checkable` 且未勾选当作未收藏。小红书若 `checked` 不可靠，业务层应改为只接受明确「已收藏 / 未收藏」文案；在改之前，未知状态必须停，禁止用计数差推断。
+- 未合并的 Codex 分支曾用星标像素辅助小红书点击前判定。本轮桥契约不采用视觉，也不把该未合并提交合入。点击后仍须树回读到明确已收藏文案。
+- 系统 `--use-llm` 保持关闭。桥层不授权评论、发帖、私信、关注或下单。
+
 ## 离线验证
 
 ```powershell
+python -X utf8 -m unittest discover -s tests -p test_a11y_contract.py
 python -X utf8 -m unittest discover -s tests -p test_a11y_actions.py
 python -X utf8 -m unittest discover -s tests
-python android/a11y_bridge/build_apk.py
 ```
 
 本轮不连接真机。真机点击需另行授权，并在活动窗口复核包名与控件身份。
