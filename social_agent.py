@@ -180,6 +180,13 @@ def _advance_page(
                                 **({"bounds": bounds} if bounds is not None else {}))
         return True, str(res.get("status") or "a11y_scrolled")
     except (A11yActionRejected, A11yReceiptUncertain) as exc:
+        # Douyin search-result vertical ViewPager often lacks ACTION_SCROLL_FORWARD in a11y
+        # (returns target_missing), while the outer DmtViewPager is horizontal (author profile).
+        # Fall back to a pure vertical swipe ONLY inside verified Douyin player controls.
+        if (pkg == APP_PACKAGE_MAP["抖音"] and _same_app(nodes, pkg)
+                and _player_controls(nodes, width, height)):
+            human_swipe_next(width, height)
+            return True, "douyin_vertical_swipe"
         return False, f"a11y_scroll_{getattr(exc, 'reason', str(exc))}"
 
 
@@ -284,6 +291,121 @@ def input_search_text(query: str, dry_run: bool = False) -> Tuple[bool, str]:
     return False, "chinese_input_requires_adbkeyboard"
 
 
+_DOUYIN_SAFE_POPUP_LABELS = (
+    "跳过", "跳过广告", "我知道了", "以后再说", "稍后再说", "暂不升级", "暂不更新", "下次再说", "暂不开启",
+)
+
+
+def _find_douyin_popup_dismiss(nodes: Sequence[Node], width: int, height: int) -> Optional[Node]:
+    """Find a safe startup/upgrade/teen/splash dismiss control in Douyin."""
+    pkg = APP_PACKAGE_MAP["抖音"]
+    cands = [c for c in candidates(nodes, width, height) if c.attr.get("package") == pkg]
+    for c in cands:
+        labels = [lbl.strip() for lbl in c.labels()]
+        if any(lbl in _DOUYIN_SAFE_POPUP_LABELS or re.fullmatch(r"跳过\s*\d*[sS秒]?", lbl) for lbl in labels):
+            return c
+    # Only consider generic '关闭' when neither player controls nor top search entry are visible (modal popup)
+    adapter = get_adapter(pkg)
+    if not _player_controls(nodes, width, height) and adapter.find_search_entry(nodes, width, height) is None:
+        for c in cands:
+            if any(lbl.strip() in ("关闭", "关闭弹窗") for lbl in c.labels()):
+                return c
+    return None
+
+
+def _prepare_douyin_ready(pkg: str, width: int, height: int, ui_backend: str = "a11y") -> List[Node]:
+    """Wait for cold-launched Douyin to settle and auto-dismiss safe splash/upgrade/teen popups."""
+    adapter = get_adapter(pkg)
+    last_nodes: List[Node] = []
+    for _ in range(7):
+        raw = _dump_tree(retries=2, ui_backend=ui_backend) or ""
+        nodes = parse(raw)
+        if not nodes or not _same_app(nodes, pkg):
+            time.sleep(1.0)
+            continue
+        last_nodes = nodes
+        popup = _find_douyin_popup_dismiss(nodes, width, height)
+        if popup is not None:
+            verdict = guard({"action": "click", "reversible": True}, popup, pkg, allowed_pkgs={pkg})
+            if verdict == "allow":
+                _click_node(popup, nodes, pkg, width, height, dry_run=False, ui_backend=ui_backend)
+                time.sleep(1.2)
+                continue
+        if (adapter.find_search_entry(nodes, width, height) is not None
+                or adapter.find_search_input(nodes, width, height) is not None
+                or _player_controls(nodes, width, height)):
+            return nodes
+        time.sleep(1.0)
+    if not last_nodes:
+        raise SocialStop("unreadable_or_changed")
+    return last_nodes
+
+
+def _douyin_enter_search_video(
+    pkg: str,
+    width: int,
+    height: int,
+    backend: str,
+) -> Tuple[bool, str]:
+    """From Douyin search results, switch to '视频' tab if available and tap the first real video card."""
+    res_xml = _dump_tree(retries=2, ui_backend=backend)
+    if not res_xml:
+        return False, "search_results_unreadable"
+    res_nodes = parse(res_xml)
+    if not _same_app(res_nodes, pkg):
+        return False, f"left_app_after_search:{foreground_package(res_nodes)}"
+    if _player_controls(res_nodes, width, height):
+        return True, "already_in_player"
+
+    # Prefer switching to the '视频' tab so results are pure videos (no AI summary/goods/live cards)
+    video_tab = next(
+        (
+            c for c in candidates(res_nodes, width, height)
+            if c.attr.get("package") == pkg
+            and c.bounds[1] < int(height * 0.22)
+            and any(lbl.strip() == "视频" for lbl in c.labels())
+        ),
+        None,
+    )
+    if video_tab is not None and not video_tab.flag("selected"):
+        if guard({"action": "click", "reversible": True}, video_tab, pkg, allowed_pkgs={pkg}) == "allow":
+            ok_tab, _ = _click_node(video_tab, res_nodes, pkg, width, height, dry_run=False, ui_backend=backend)
+            if ok_tab:
+                time.sleep(1.8)
+                res_nodes = parse(_dump_tree(retries=2, ui_backend=backend) or "")
+                if not _same_app(res_nodes, pkg):
+                    return False, "left_app_after_video_tab"
+
+    # Pick first real 2-column video card (exclude live/ad/图文/商品/prompt cards)
+    skip_words = ("直播", "广告", "赞助", "立即下载", "立即打开", "图文", "商品", "继续追问", "相关搜索")
+    grid_cards = [
+        c for c in candidates(res_nodes, width, height)
+        if c.attr.get("package") == pkg
+        and c.bounds[1] >= int(height * 0.16)
+        and c.bounds[3] <= int(height * 0.96)
+        and int(width * 0.30) <= (c.bounds[2] - c.bounds[0]) <= int(width * 0.56)
+        and (c.bounds[3] - c.bounds[1]) >= int(height * 0.14)
+        and c.labels()
+        and not any(m in " ".join(c.labels()) for m in skip_words)
+    ]
+    if not grid_cards:
+        return False, "search_card_not_found"
+    ordered = sorted(grid_cards, key=lambda c: (c.bounds[1], c.bounds[0]))
+    for card in ordered[:2]:
+        verdict = guard({"action": "click", "reversible": True}, card, pkg, allowed_pkgs={pkg})
+        if verdict != "allow":
+            continue
+        ok_card, card_msg = _click_node(card, res_nodes, pkg, width, height, dry_run=False, ui_backend=backend)
+        if not ok_card:
+            continue
+        time.sleep(2.0)
+        after_nodes = parse(_dump_tree(retries=2, ui_backend=backend) or "")
+        if _same_app(after_nodes, pkg) and _player_controls(after_nodes, width, height):
+            return True, "entered_video_player"
+        res_nodes = after_nodes if _same_app(after_nodes, pkg) else res_nodes
+    return False, "search_video_player_not_entered"
+
+
 def perform_search(
     query: str,
     pkg: str,
@@ -291,6 +413,7 @@ def perform_search(
     height: int,
     dry_run: bool = False,
     ui_backend: Optional[str] = None,
+    enter_video: bool = True,
 ) -> Tuple[bool, str]:
     """Open the in-app search bar, type query, and submit search (safe & reversible)."""
     backend = _resolve_backend(ui_backend)
@@ -369,7 +492,27 @@ def perform_search(
             return True, f"searched:{mode}:button"
 
     if backend == "a11y":
-        return False, "search_submit_not_found_a11y"
+        if pkg != APP_PACKAGE_MAP["抖音"]:
+            return False, "search_submit_not_found_a11y"
+        # Douyin's top-right '搜索' TextView is non-clickable in Accessibility; submit via IME Enter.
+        _before_action()
+        adb("shell", "input", "keyevent", "66", timeout=8)
+        time.sleep(2.2)
+        check_nodes = parse(_dump_tree(retries=2, ui_backend=backend) or "")
+        still_input = adapter.find_search_input(check_nodes, width, height)
+        has_tabs = any(
+            c.bounds[1] < int(height * 0.22) and any(lbl.strip() in ("综合", "视频") for lbl in c.labels())
+            for c in candidates(check_nodes, width, height)
+        )
+        if still_input is not None and still_input.flag("focused") and not has_tabs and not _player_controls(check_nodes, width, height):
+            adb("shell", "input", "keyevent", "84", timeout=8)
+            time.sleep(2.0)
+        if enter_video:
+            ok_v, msg_v = _douyin_enter_search_video(pkg, width, height, backend)
+            if not ok_v:
+                return False, msg_v
+            return True, f"searched:{mode}:enter_video"
+        return True, f"searched:{mode}:enter"
 
     print(f"[Search] 输入「{query}」({mode}) -> 发送回车键")
     adb("shell", "input", "keyevent", "66", timeout=8)
@@ -377,37 +520,10 @@ def perform_search(
 
     # Douyin/Kuaishou search results page is often a 2-column grid lacking the right-side save button
     # until entering a full-screen video player. Never blind-tap fixed coordinates when unreadable.
-    if pkg in ("com.ss.android.ugc.aweme", "com.smile.gifmaker"):
-        res_xml = _dump_tree(retries=2, ui_backend=backend)
-        if not res_xml:
-            return False, "search_results_unreadable"
-        res_nodes = parse(res_xml)
-        if foreground_package(res_nodes) != pkg:
-            return False, f"left_app_after_search:{foreground_package(res_nodes)}"
-        if find_save_button(res_nodes, width, height).point is not None:
-            return True, f"searched:{mode}:enter"
-        # Prefer 2-column video cards (avoid wide AI-summary/topic banners whose center x=0.5*W)
-        grid_cards = [
-            c for c in candidates(res_nodes, width, height)
-            if c.attr.get("package") == pkg
-            and c.bounds[1] >= int(height * 0.16)
-            and c.bounds[3] <= int(height * 0.92)
-            and int(width * 0.30) <= (c.bounds[2] - c.bounds[0]) <= int(width * 0.56)
-            and (c.bounds[3] - c.bounds[1]) >= int(height * 0.14)
-            and c.labels()
-            and not any(m in " ".join(c.labels()) for m in ("直播", "广告", "立即下载", "立即打开"))
-        ]
-        if not grid_cards:
-            return False, "search_card_not_found"
-        best_card = min(grid_cards, key=lambda c: (c.bounds[1], c.bounds[0]))
-        verdict = guard({"action": "click", "reversible": True}, best_card, pkg, allowed_pkgs={pkg})
-        if verdict != "allow":
-            return False, f"guard_{verdict}"
-        print(f"[Search] 抖音搜索结果页点进首张双列视频卡 -> {best_card.center}")
-        ok_card, card_msg = _click_node(best_card, res_nodes, pkg, width, height, dry_run=False, ui_backend=backend)
-        if not ok_card:
-            return False, f"search_card_{card_msg}"
-        time.sleep(1.5)
+    if pkg in ("com.ss.android.ugc.aweme", "com.smile.gifmaker") and enter_video:
+        ok_v, msg_v = _douyin_enter_search_video(pkg, width, height, backend)
+        if not ok_v:
+            return False, msg_v
         return True, f"searched:{mode}:enter_video"
 
     return True, f"searched:{mode}:enter"
@@ -475,7 +591,7 @@ def _comment_panel(nodes: Sequence[Node], width: int, height: int) -> str:
         if n.attr.get("class", "").endswith("EditText"):
             if (_SESSION.get() and not n.flag("focused") and n.bounds[1] >= height * .92
                     and n.attr.get("resource-id", "").endswith(":id/exa")
-                    and text == "有爱评论，说点儿好听的"):
+                    and _player_controls(nodes, width, height)):
                 continue
             if text or n.flag("focused"):
                 return "blocked"
@@ -785,8 +901,15 @@ def _topic_evidence(texts, topic):
     terms = re.split(r"[/、或]", topic)
     if judge_content_keywords(texts, terms)[0]:
         return True
-    return "端侧大模型" in terms and any(
-        "端侧" in text and re.search("推理|部署|大模型|LLM", text, re.I) for text in texts)
+    if "端侧大模型" in terms and any(
+        "端侧" in text and re.search("推理|部署|大模型|LLM", text, re.I) for text in texts
+    ):
+        return True
+    if "端侧视觉模型" in terms and any(
+        "端侧" in text and re.search("视觉|VLM|多模态", text, re.I) for text in texts
+    ):
+        return True
+    return False
 
 
 def _social_fields(text):
@@ -831,11 +954,14 @@ def _social_item(adapter, nodes, w, h):
 def _assess(task, nodes, pkg, w, h, url, row, *, verify_existing=False):
     adapter = get_adapter(pkg)
     item = _social_item(adapter, nodes, w, h)
+    caption_brief = " ".join((item.title, item.caption)).strip()
+    if caption_brief:
+        row["caption"] = " ".join(caption_brief.split())[:80]
     if item.is_live or item.is_ad:
         return "skip_live" if item.is_live else "skip_ad"
     if not adapter.is_detail_page(nodes, w, h):
         raise SocialStop("not_detail")
-    text = " ".join((item.title, item.caption)).strip()
+    text = caption_brief
     if not text:
         return "skip_no_caption"
     if not _relevance(text, task.topic, url, row):
@@ -965,6 +1091,9 @@ def _social_loop(task, pkg, w, h, url, report, cancelled):
                 if key in seen:
                     raise SocialStop("same_item")
                 seen.add(key)
+                brief = " ".join((item.title, item.caption)).strip()
+                if brief:
+                    row["caption"] = " ".join(brief.split())[:80]
                 row["outcome"] = "skip_overlay" if panel else _assess(task, nodes, pkg, w, h, url, row, verify_existing=report["verify_existing"])
                 if index + 1 < task.limit and row["outcome"] in _SAFE_OUTCOMES:
                     ok, reason = _advance_page(_social_read(pkg), pkg, w, h, ui_backend="a11y")
@@ -996,6 +1125,7 @@ def run_social(task, width, height, *, model_url=None, cancelled=lambda: False, 
         if model_url and not health(model_url)[0]:
             raise SocialStop("model_unavailable")
         nodes = parse(_dump_tree(ui_backend="a11y") or "")
+        launched = False
         if not _same_app(nodes, pkg):
             if not _same_app(nodes, "com.miui.home"):
                 raise SocialStop("start_from_home")
@@ -1007,7 +1137,11 @@ def run_social(task, width, height, *, model_url=None, cancelled=lambda: False, 
             _before_action()
             adb("shell", "am", "start", "-W", *launcher, "-n", resolved[-1], timeout=12)
             time.sleep(2)
-        current = _social_read(pkg)
+            launched = True
+        if pkg == APP_PACKAGE_MAP["抖音"] and (launched or _find_douyin_popup_dismiss(nodes, width, height) is not None):
+            current = _prepare_douyin_ready(pkg, width, height, ui_backend="a11y")
+        else:
+            current = _social_read(pkg)
         report["verified"].append("app")
         if (task.action == "search" and pkg == APP_PACKAGE_MAP["小红书"] and task.detail
                 and any(n.attr.get("text") == task.topic and n.bounds[1] < height * .11
@@ -1015,11 +1149,16 @@ def run_social(task, width, height, *, model_url=None, cancelled=lambda: False, 
                 and _social_cards(get_adapter(pkg), current, width, height)):
             report["verified"].append("matching_search_results")
         elif task.action == "search":
-            ok, reason = perform_search(task.topic, pkg, width, height, ui_backend="a11y")
+            ok, reason = perform_search(
+                task.topic, pkg, width, height, ui_backend="a11y",
+                enter_video=bool(task.detail and pkg == APP_PACKAGE_MAP["抖音"]),
+            )
             if not ok:
                 raise SocialStop(reason)
             _social_read(pkg)
             report["verified"].append("search_submitted")
+            if reason.endswith(":enter_video"):
+                report["verified"].append("entered_video_feed")
         if task.action == "search" and not task.detail:
             report.update(status="ok", reason="search_submitted")
         else:
@@ -1049,6 +1188,28 @@ def run_social(task, width, height, *, model_url=None, cancelled=lambda: False, 
             report["verified"].append("saved")
         _SESSION.reset(token)
         report["ms"] = round((time.perf_counter() - start) * 1000)
+        if report["items"]:
+            report["summary"] = {
+                "app": task.app,
+                "action": task.action,
+                "topic": task.topic,
+                "viewed": len(report["items"]),
+                "saved": sum(1 for r in report["items"] if r.get("outcome") == "saved"),
+                "already_saved": sum(1 for r in report["items"] if r.get("outcome") == "already_saved"),
+                "skipped": sum(1 for r in report["items"] if str(r.get("outcome", "")).startswith("skip_")),
+                "total_ms": report["ms"],
+                "items": [
+                    {
+                        "index": r.get("index"),
+                        "outcome": r.get("outcome"),
+                        "caption": r.get("caption", ""),
+                        "model": r.get("model"),
+                        "keyword": r.get("keyword"),
+                        "ms": r.get("ms"),
+                    }
+                    for r in report["items"]
+                ],
+            }
     return report
 
 

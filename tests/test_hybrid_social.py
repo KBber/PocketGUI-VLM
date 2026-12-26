@@ -345,3 +345,162 @@ class TestRecordedSocial(unittest.TestCase):
             audio.write_bytes(b"changed")
             with self.assertRaises(ValueError):
                 list(social_cases(Path(tmp)))
+
+
+class TestDouyinAutoSearchFeedFlow(unittest.TestCase):
+    def test_douyin_search_browse_save_intent(self):
+        cases = [
+            ("打开抖音搜端侧大模型，刷 5 条视频，相关的帮我收藏",
+             SocialTask("抖音", "search", "端侧大模型", 5, True, True)),
+            ("打开抖音搜端侧视觉模型，刷 5 条视频，相关的帮我收藏",
+             SocialTask("抖音", "search", "端侧视觉模型", 5, True, True)),
+            ("打开抖音搜端侧大模型，刷5条",
+             SocialTask("抖音", "search", "端侧大模型", 5, False, True)),
+        ]
+        for text, expected in cases:
+            for source in ("text", "asr"):
+                with self.subTest(text=text, source=source):
+                    self.assertEqual(route(Utterance(text, source)).social, expected)
+
+    def test_douyin_cold_popup_dismiss_finder(self):
+        pkg = social.APP_PACKAGE_MAP["抖音"]
+        for label in ("跳过", "跳过 3s", "我知道了", "以后再说", "暂不升级"):
+            nodes = parse(
+                f'<hierarchy><node package="{pkg}" text="{label}" clickable="true" enabled="true" '
+                'bounds="[850,120][1040,200]"/></hierarchy>'
+            )
+            hit = social._find_douyin_popup_dismiss(nodes, 1080, 2400)
+            self.assertIsNotNone(hit, label)
+        # Generic '关闭' ignored when player controls are already visible
+        player_with_close = parse(
+            f'<hierarchy>'
+            f'<node package="{pkg}" content-desc="未选中，收藏12，按钮" clickable="true" enabled="true" bounds="[910,1550][1080,1750]"/>'
+            f'<node package="{pkg}" content-desc="关闭" clickable="true" enabled="true" bounds="[740,2050][800,2110]"/>'
+            f'</hierarchy>'
+        )
+        self.assertIsNone(social._find_douyin_popup_dismiss(player_with_close, 1080, 2400))
+
+    def test_douyin_search_a11y_enter_video_tab_and_card_entry(self):
+        pkg = social.APP_PACKAGE_MAP["抖音"]
+        xml_home = (
+            f'<hierarchy><node package="{pkg}" class="android.widget.Button" content-desc="搜索" '
+            'clickable="true" enabled="true" bounds="[933,117][1076,238]"/></hierarchy>'
+        )
+        xml_input_empty = (
+            f'<hierarchy><node package="{pkg}" class="android.widget.EditText" text="" '
+            'clickable="true" enabled="true" focused="true" bounds="[121,132][782,242]"/></hierarchy>'
+        )
+        xml_input_typed = (
+            f'<hierarchy>'
+            f'<node package="{pkg}" class="android.widget.EditText" text="端侧大模型" '
+            'clickable="true" enabled="true" focused="true" bounds="[121,132][782,242]"/>'
+            f'<node package="{pkg}" class="android.widget.TextView" text="搜索" '
+            'clickable="false" enabled="true" bounds="[882,121][1036,253]"/>'
+            f'</hierarchy>'
+        )
+        xml_results_all = (
+            f'<hierarchy>'
+            f'<node package="{pkg}" text="综合" selected="true" clickable="true" enabled="true" bounds="[44,253][203,374]"/>'
+            f'<node package="{pkg}" text="视频" selected="false" clickable="true" enabled="true" bounds="[203,253][362,374]"/>'
+            f'</hierarchy>'
+        )
+        xml_results_video = (
+            f'<hierarchy>'
+            f'<node package="{pkg}" text="视频" selected="true" clickable="true" enabled="true" bounds="[203,253][362,374]"/>'
+            f'<node package="{pkg}" text="正在直播 端侧直播间" clickable="true" enabled="true" bounds="[11,520][534,1470]"/>'
+            f'<node package="{pkg}" text="01:15 端侧大模型实测视频" clickable="true" enabled="true" bounds="[546,520][1069,1470]"/>'
+            f'</hierarchy>'
+        )
+        xml_player = (
+            f'<hierarchy>'
+            f'<node package="{pkg}" content-desc="未选中，收藏99，按钮" clickable="true" enabled="true" bounds="[912,1575][1080,1760]"/>'
+            f'<node package="{pkg}" resource-id="{pkg}:id/desc" text="端侧大模型实测视频" bounds="[33,1883][824,2014]"/>'
+            f'</hierarchy>'
+        )
+        dumps = iter([xml_home, xml_input_empty, xml_input_empty, xml_input_typed,
+                      xml_results_all, xml_results_all, xml_results_video, xml_player])
+        clicked_bounds = []
+
+        def fake_click(node, *args, **kwargs):
+            clicked_bounds.append(node.bounds)
+            return True, "ok"
+
+        token = social._SESSION.set((lambda: False, {"actions": 0}))
+        try:
+            with patch.object(social, "_dump_tree", side_effect=lambda **kw: next(dumps)), \
+                    patch.object(social, "_click_node", side_effect=fake_click), \
+                    patch.object(social, "input_search_text", return_value=(True, "adb_keyboard_b64")), \
+                    patch.object(social, "adb") as mock_adb, \
+                    patch.object(social.time, "sleep"):
+                ok, reason = social.perform_search("端侧大模型", pkg, 1080, 2400, ui_backend="a11y", enter_video=True)
+            self.assertTrue(ok, reason)
+            self.assertEqual(reason, "searched:adb_keyboard_b64:enter_video")
+            mock_adb.assert_any_call("shell", "input", "keyevent", "66", timeout=8)
+            # Clicked: search_entry, '视频' tab, and real video card (skipping live card!)
+            self.assertEqual(clicked_bounds, [(933, 117, 1076, 238), (203, 253, 362, 374), (546, 520, 1069, 1470)])
+        finally:
+            social._SESSION.reset(token)
+
+    def test_douyin_bottom_exa_placeholders_and_vertical_swipe_fallback(self):
+        from a11y_executor import A11yActionRejected
+        pkg = social.APP_PACKAGE_MAP["抖音"]
+        token = social._SESSION.set((lambda: False, {"actions": 0}))
+        try:
+            for placeholder in ("发条评论，说说你的感受", "有什么想法，展开说说", "有爱评论，说点儿好听的"):
+                nodes = parse(
+                    f'<hierarchy>'
+                    f'<node package="{pkg}" content-desc="未选中，收藏10，按钮" clickable="true" enabled="true" bounds="[912,1575][1080,1760]"/>'
+                    f'<node package="{pkg}" class="android.widget.EditText" resource-id="{pkg}:id/exa" '
+                    f'text="{placeholder}" focused="false" clickable="true" enabled="true" bounds="[77,2257][699,2323]"/>'
+                    f'</hierarchy>'
+                )
+                self.assertEqual(social._comment_panel(nodes, 1080, 2400), "none", placeholder)
+
+            focused_nodes = parse(
+                f'<hierarchy>'
+                f'<node package="{pkg}" content-desc="未选中，收藏10，按钮" clickable="true" enabled="true" bounds="[912,1575][1080,1760]"/>'
+                f'<node package="{pkg}" class="android.widget.EditText" resource-id="{pkg}:id/exa" '
+                'text="发条评论，说说你的感受" focused="true" clickable="true" enabled="true" bounds="[77,2257][699,2323]"/>'
+                f'</hierarchy>'
+            )
+            self.assertEqual(social._comment_panel(focused_nodes, 1080, 2400), "blocked")
+
+            # Vertical swipe fallback when search-result ViewPager rejects scroll with target_missing
+            player_nodes = parse(
+                f'<hierarchy>'
+                f'<node package="{pkg}" class="dmt.viewpager.DmtViewPager$MyAccessibilityDelegate" scrollable="true" enabled="true" bounds="[0,0][1080,2356]"/>'
+                f'<node package="{pkg}" class="androidx.viewpager.widget.ViewPager" scrollable="true" enabled="true" bounds="[0,121][1080,2221]"/>'
+                f'<node package="{pkg}" content-desc="未选中，收藏10，按钮" clickable="true" enabled="true" bounds="[912,1575][1080,1760]"/>'
+                f'</hierarchy>'
+            )
+            with patch("a11y_executor.scroll_nodes_a11y", side_effect=A11yActionRejected("target_missing")), \
+                    patch.object(social, "human_swipe_next") as swipe:
+                ok, reason = social._advance_page(player_nodes, pkg, 1080, 2400, ui_backend="a11y")
+            self.assertTrue(ok)
+            self.assertEqual(reason, "douyin_vertical_swipe")
+            swipe.assert_called_once_with(1080, 2400)
+        finally:
+            social._SESSION.reset(token)
+
+    def test_douyin_summary_populated_on_run_social(self):
+        task = route(Utterance("打开抖音搜端侧视觉模型，刷 2 条视频，相关的帮我收藏", "asr")).social
+        pkg = social.APP_PACKAGE_MAP["抖音"]
+        xml = f'<hierarchy><node package="{pkg}" bounds="[0,0][1080,2400]"/></hierarchy>'
+
+        def fake_loop(_task, _pkg, _w, _h, _url, report, _cancelled):
+            report["items"].extend([
+                {"index": 1, "caption": "端侧视觉模型实测", "outcome": "saved", "model": True, "keyword": True, "ms": 2100},
+                {"index": 2, "caption": "普通视频", "outcome": "skip_relevance", "model": False, "keyword": False, "ms": 1800},
+            ])
+
+        with patch.object(social, "_dump_tree", return_value=xml), \
+                patch.object(social, "health", return_value=(True, "ok")), \
+                patch.object(social, "perform_search", return_value=(True, "searched:adb_keyboard_b64:enter_video")), \
+                patch.object(social, "_social_loop", side_effect=fake_loop):
+            res = social.run_social(task, 1080, 2400, model_url="http://127.0.0.1:18083")
+        self.assertEqual(res["status"], "ok")
+        self.assertIn("entered_video_feed", res["verified"])
+        self.assertEqual(res["summary"]["viewed"], 2)
+        self.assertEqual(res["summary"]["saved"], 1)
+        self.assertEqual(res["summary"]["skipped"], 1)
+        self.assertEqual(len(res["summary"]["items"]), 2)
