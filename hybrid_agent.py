@@ -1,7 +1,7 @@
 """Offline-default Hybrid entry point, with opt-in live `a11y_bridge` v0.2.x and C07-gated TextRouter."""
 import argparse
 from dataclasses import asdict, dataclass
-from threading import Event
+from voice_control import SocialControl, Ticket
 import json
 from pathlib import Path
 import sys
@@ -196,16 +196,6 @@ def _execute(task: Task, bridge: AccessibilityBridge, poll_interval: float) -> P
         return Progress(task.goal, reason=str(exc), actions=attempts)
 
 
-class SocialControl:
-    """Per-run stop latch. Feed additional finalized transcripts from the ASR listener."""
-    def __init__(self):
-        self.stopped = Event()
-
-    def accept(self, utterance: Utterance):
-        if route(utterance).status == "cancelled":
-            self.stopped.set()
-
-
 def run(utterance: Utterance, bridge: Optional[AccessibilityBridge] = None, *,
         use_llm: bool = False, poll_interval: float = 0.2,
         router: Optional[TextRouter] = None, social_executor=None,
@@ -220,7 +210,17 @@ def run(utterance: Utterance, bridge: Optional[AccessibilityBridge] = None, *,
         result["plan"] = asdict(intent.social)
         if social_executor is not None:
             latch = control or SocialControl()
-            result.update(social_executor(intent.social, cancelled=latch.stopped.is_set))
+            with latch.lock:
+                if latch.stopped.is_set():
+                    return dict(result, status="cancelled", reason="cancelled")
+                latch.accept(utterance)
+                ticket = Ticket(latch)
+            try:
+                result.update(social_executor(intent.social, cancelled=ticket))
+            finally:
+                with latch.lock:
+                    if not ticket():
+                        latch.state = "done"
         return result
     if intent.status != "ready" or not intent.goal or bridge is None:
         return result
@@ -264,6 +264,7 @@ class ClockReplay:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--mic", action="store_true", help="Local continuous social voice input (Ctrl+C to stop)")
     source.add_argument("--instruction", help="Text command")
     source.add_argument("--asr-text", help="Speech transcript, not raw audio")
     source.add_argument("--audio-file", type=Path, help="Local mono 16 kHz PCM16 WAV, up to 30 seconds")
@@ -285,6 +286,11 @@ def main():
     args = parser.parse_args()
     if args.asr_text is None and args.partial:
         parser.error("--partial requires --asr-text")
+    if args.mic:
+        if not args.asr_model_dir or args.replay_clock or args.use_llm:
+            parser.error("--mic requires --asr-model-dir and social-only mode")
+        from voice_mic import microphone
+        return microphone(args)
     if (args.audio_file is None) != (args.asr_model_dir is None):
         parser.error("--audio-file and --asr-model-dir must be used together")
     if args.instruction is not None:

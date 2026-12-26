@@ -128,8 +128,7 @@ def _click_node(
     from a11y_executor import A11yActionRejected, A11yReceiptUncertain, click_node_a11y
 
     try:
-        _before_action()
-        res = click_node_a11y(node, nodes, width, height, expected_pkg=pkg, readback=False)
+        res = _dispatch_action(click_node_a11y, node, nodes, width, height, expected_pkg=pkg, readback=False)
         return True, str(res.get("status") or "a11y_clicked")
     except A11yActionRejected as exc:
         return False, f"a11y_{exc.reason}"
@@ -168,15 +167,13 @@ def _advance_page(
                 videos = [n for n in pagers if n.attr.get("content-desc") == "视频"]
                 if len(videos) != 1 or not _same_app(nodes, pkg):
                     return False, "ambiguous_pager"
-                _before_action()
-                dispatch_a11y_result(a11y_bridge.scroll(
+                dispatch_a11y_result(_dispatch_action(a11y_bridge.scroll,
                     pkg, "forward", bounds=videos[0].bounds, label="视频", readback=False))
                 return True, "a11y_scrolled"
             if len(pagers) != 1:
                 return False, "missing_pager"
             bounds = pagers[0].bounds
-        _before_action()
-        res = scroll_nodes_a11y(nodes, expected_pkg=pkg, direction="forward", readback=False,
+        res = _dispatch_action(scroll_nodes_a11y, nodes, expected_pkg=pkg, direction="forward", readback=False,
                                 **({"bounds": bounds} if bounds is not None else {}))
         return True, str(res.get("status") or "a11y_scrolled")
     except (A11yActionRejected, A11yReceiptUncertain) as exc:
@@ -200,8 +197,7 @@ def _navigate_back(pkg: str, dry_run: bool = False, ui_backend: Optional[str] = 
     from a11y_executor import A11yActionRejected, A11yReceiptUncertain, back_a11y
 
     try:
-        _before_action()
-        back_a11y(expected_pkg=pkg, readback=False)
+        _dispatch_action(back_a11y, expected_pkg=pkg, readback=False)
         return True
     except (A11yActionRejected, A11yReceiptUncertain):
         return False
@@ -268,14 +264,14 @@ def input_search_text(query: str, dry_run: bool = False) -> Tuple[bool, str]:
         switched = False
         try:
             if orig_ime != adb_ime:
-                adb("shell", "ime", "enable", adb_ime, timeout=8)
-                adb("shell", "ime", "set", adb_ime, timeout=8)
+                _dispatch_action(adb, "shell", "ime", "enable", adb_ime, timeout=8, count=False)
+                _dispatch_action(adb, "shell", "ime", "set", adb_ime, timeout=8, count=False)
                 switched = True
                 time.sleep(0.4)
             b64 = base64.b64encode(q.encode("utf-8")).decode("ascii")
-            adb("shell", "am", "broadcast", "-a", "ADB_CLEAR_TEXT", timeout=8)
+            _dispatch_action(adb, "shell", "am", "broadcast", "-a", "ADB_CLEAR_TEXT", timeout=8, count=False)
             time.sleep(0.15)
-            adb("shell", "am", "broadcast", "-a", "ADB_INPUT_B64", "--es", "msg", b64, timeout=8)
+            _dispatch_action(adb, "shell", "am", "broadcast", "-a", "ADB_INPUT_B64", "--es", "msg", b64, timeout=8, count=False)
             time.sleep(0.3)
         finally:
             if switched and orig_ime and orig_ime != "null":
@@ -286,7 +282,7 @@ def input_search_text(query: str, dry_run: bool = False) -> Tuple[bool, str]:
         return True, "adb_keyboard_b64"
     if q.isascii():
         safe = q.replace(" ", "%s")
-        adb("shell", "input", "text", safe, timeout=8)
+        _dispatch_action(adb, "shell", "input", "text", safe, timeout=8, count=False)
         return True, "ascii_input"
     return False, "chinese_input_requires_adbkeyboard"
 
@@ -495,8 +491,7 @@ def perform_search(
         if pkg != APP_PACKAGE_MAP["抖音"]:
             return False, "search_submit_not_found_a11y"
         # Douyin's top-right '搜索' TextView is non-clickable in Accessibility; submit via IME Enter.
-        _before_action()
-        adb("shell", "input", "keyevent", "66", timeout=8)
+        _dispatch_action(adb, "shell", "input", "keyevent", "66", timeout=8)
         time.sleep(2.2)
         check_nodes = parse(_dump_tree(retries=2, ui_backend=backend) or "")
         still_input = adapter.find_search_input(check_nodes, width, height)
@@ -505,7 +500,7 @@ def perform_search(
             for c in candidates(check_nodes, width, height)
         )
         if still_input is not None and still_input.flag("focused") and not has_tabs and not _player_controls(check_nodes, width, height):
-            adb("shell", "input", "keyevent", "84", timeout=8)
+            _dispatch_action(adb, "shell", "input", "keyevent", "84", timeout=8)
             time.sleep(2.0)
         if enter_video:
             ok_v, msg_v = _douyin_enter_search_video(pkg, width, height, backend)
@@ -881,13 +876,23 @@ class SocialStop(Exception):
 _SESSION = ContextVar("social_session", default=None)
 
 
-def _before_action():
+def _dispatch_action(fn, *args, count=True, **kwargs):
+    # Linearize cancellation and bridge dispatch, never lock during inference/sleep.
+    from contextlib import nullcontext
+    context = _SESSION.get()
+    with getattr(context[0], "lock", nullcontext()) if context else nullcontext():
+        _before_action(count)
+        return fn(*args, **kwargs)
+
+
+def _before_action(count=True):
     context = _SESSION.get()
     if context is not None:
         cancelled, report = context
         if cancelled():
             raise SocialStop("cancelled")
-        report["actions"] += 1
+        if count:
+            report["actions"] += 1
 
 
 def _social_read(pkg):
@@ -1100,6 +1105,8 @@ def _social_loop(task, pkg, w, h, url, report, cancelled):
                     if not ok:
                         raise SocialStop(reason)
                     time.sleep(1)
+            if row["outcome"] in _SAFE_OUTCOMES and hasattr(cancelled, "progress"):
+                cancelled.progress(cancelled.offset + index + 1)
             if row["outcome"] not in _SAFE_OUTCOMES:
                 raise SocialStop(row["outcome"])
         finally:
@@ -1134,8 +1141,7 @@ def run_social(task, width, height, *, model_url=None, cancelled=lambda: False, 
                            *launcher, "-p", pkg).decode().splitlines()
             if not resolved or not re.fullmatch(re.escape(pkg) + r"/[A-Za-z0-9_.]+", resolved[-1]):
                 raise SocialStop("launcher_missing")
-            _before_action()
-            adb("shell", "am", "start", "-W", *launcher, "-n", resolved[-1], timeout=12)
+            _dispatch_action(adb, "shell", "am", "start", "-W", *launcher, "-n", resolved[-1], timeout=12)
             time.sleep(2)
             launched = True
         if pkg == APP_PACKAGE_MAP["抖音"] and (launched or _find_douyin_popup_dismiss(nodes, width, height) is not None):

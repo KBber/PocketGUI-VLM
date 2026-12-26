@@ -1,0 +1,129 @@
+"""Versioned social-only controller. One serial worker, independent ASR producer."""
+from dataclasses import asdict, dataclass, replace
+import re
+from threading import Event, RLock
+from time import perf_counter
+import unicodedata
+
+from hybrid_intent import route, Utterance
+
+
+@dataclass(frozen=True)
+class PlannerTask:
+    app: str
+    goal: str
+    topic: str
+    count: int
+    allowed: tuple
+    forbidden: tuple
+    version: int
+    cancelled: bool
+    state: str
+
+
+class Ticket:
+    def __init__(self, owner):
+        self.owner = owner
+        self.lock = owner.lock
+        self.version = owner.version
+        self.offset = owner.completed
+
+    def __call__(self):
+        with self.lock:
+            return self.owner.stopped.is_set() or self.version != self.owner.version
+
+    def progress(self, count):
+        with self.lock:
+            if not self():
+                self.owner.completed = count
+
+
+class SocialControl:
+    def __init__(self, verify_existing=False):
+        self.lock = RLock()
+        self.stopped = Event()
+        self.version = self.last = self.completed = 0
+        self.plan = None
+        self.state = "idle"
+        self.verify = verify_existing
+
+    def snapshot(self):
+        with self.lock:
+            p = self.plan
+            if not p:
+                return None
+            allowed = [p.action] + (["detail"] if p.detail else [])
+            forbidden = ["comment", "post", "message", "follow", "order"]
+            (allowed if p.save and not self.verify else forbidden).append("save")
+            return asdict(PlannerTask(p.app, p.action, p.topic, p.limit, tuple(allowed),
+                                      tuple(forbidden), self.version, self.state == "cancelled", self.state))
+
+    def accept(self, utterance, sequence=None):
+        start = perf_counter()
+        if utterance.final is not True:
+            return "pending"
+        with self.lock:
+            if sequence is not None:
+                if sequence <= self.last:
+                    return "duplicate"
+                self.last = sequence
+            intent = route(utterance)
+            if not isinstance(utterance.text, str) or intent.reason == "invalid_input":
+                return "reject"
+            text = unicodedata.normalize("NFKC", utterance.text).strip(" ,。.!?")
+            active = self.state in ("running", "paused")
+            if text in ("别收藏了", "别收藏", "不要收藏了") and active:
+                self.plan = replace(self.plan, save=False)
+            elif intent.status == "cancelled":
+                self.stopped.set()
+                self.version += 1
+                pause = re.search(r"暂停|停下|停一停|停一下|等一下|^停$|先停", text)
+                cancel = re.search("算了|取消|撤回|别|不要", text)
+                self.state = "paused" if active and pause and not cancel else "cancelled"
+                self.stop_ms = (perf_counter() - start) * 1000
+                return self.state
+            elif text == "继续" and self.state == "paused":
+                self.state = "running"
+                self.stopped.clear()
+            elif active and (m := re.fullmatch(r"改成([一二两三四五六七八九十1-9]|10)条", text)):
+                n = m[1].replace("两", "二")
+                self.plan = replace(self.plan, limit=int(n) if n.isdigit() else "零一二三四五六七八九十".index(n))
+            elif active and (m := re.fullmatch(r"换成([一-鿿a-zA-Z0-9]{1,24})相关的", text)):
+                check = route(Utterance("小红书搜" + m[1], "asr"))
+                if not check.social or check.social.save or check.social.topic != m[1].lower():
+                    return "clarify"
+                self.plan = replace(self.plan, topic=check.social.topic, save=False)
+                self.completed = 0
+            elif intent.social and not self.stopped.is_set():
+                self.plan = intent.social
+                self.completed = 0
+                self.state = "running"
+            else:
+                return "clarify" if text.startswith(("改成", "换成", "继续")) or intent.social else intent.status
+            self.version += 1
+            return self.state
+
+    def submit(self, utterance, sequence):
+        # Only the streaming owner may start a new generation after cancellation.
+        with self.lock:
+            if (sequence > self.last and self.state == "cancelled"
+                    and utterance.final is True and route(utterance).social):
+                self.stopped = Event()
+                self.state = "idle"
+            return self.accept(utterance, sequence)
+
+    def execute(self, version, executor):
+        with self.lock:
+            ticket = Ticket(self)
+            if version != self.version or self.state != "running":
+                return
+            left = self.plan.limit - self.completed
+            plan = replace(self.plan, limit=left)
+        try:
+            result = executor(plan, cancelled=ticket) if left > 0 else {"status": "done"}
+            if not ticket():
+                return result
+        finally:
+            with self.lock:
+                if not ticket():
+                    self.state = "done"
