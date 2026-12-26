@@ -61,3 +61,24 @@
   1. **`Q4_0` OpenCL 能否反超 CPU？** 整图 Wall P50 与 CPU 基本持平但未反超（`48.83 s` vs `46.58 s`，仅慢 `2.25 s`），但 **Decode 已反超 CPU（`4.14 s` vs `4.64 s`）**，且在内存（**`1.30 GB` vs `2.78 GB`，省 `1.48 GB`**）、零超时（`0/20`）与命中率（**`75%` vs `60%`**）全面胜出；瓶颈 91% 在 ViT/Prefill（44.5 s）。
   2. **视觉模型主线定位定案**：因单图仍远超 15 s（48.8 s），**正式定为「仅在 A11y 失败/无语义控件时的慢速 L3 兜底」**，绝不进入高频常规循环；推荐 L3 配置锁定为 **`pocketgui-3b-q4_0.gguf + mmproj-q8_0.gguf` + OpenCL (`-ngl 99 --no-mmproj-offload`)**（已更新 `scripts/b03_candidates.json`）。
 - **收尾**：已停服 `llama-server`、撤销端口转发并恢复小米 13 回桌面（电量 **`65%`**，温度 **`43.5°C`**）。
+
+### 2026-12-26 13:35 +08:00｜Antigravity｜社媒相关性离线评测样本集与 897d8a1 契约对照工具｜离线验证通过（未跑真实模型）
+
+- **分支与提交**：`feat/antigravity-vlm` 已同步最新 `origin/main`（`dc7b2b4`，含 PR #3，原交接基线 `dd0f6f5` 为其祖先）；[feat/antigravity-vlm → main](https://github.com/KBber/PocketGUI-VLM/compare/main...feat/antigravity-vlm?expand=1) 实现提交 `632d9d20c891dc5e4d4970c8467a9b0bceb7b4ce`，本日志另提交，合并权归用户。
+- **边界遵守**：全程纯离线，未改动 Hybrid、`social_agent.py`、`android/`、`log.md` 或默认权重，`--use-llm` 保持关闭；未接触手机、麦克风、账号，未启动训练、模型服务或 Colab。
+- **新增产物**：
+  - [社媒相关性离线评测样本集](../eval/social_relevance_benchmark.jsonl)：`68` 条（正例 `32`、负例 `36`；`端侧大模型` `34` 条、`端侧视觉模型` `34` 条），作者统一匿名 `@匿名`，经核验与 `scripts/build_b03_text_data.py` `TOPIC_BANK` 及 `eval/e0_benchmark.jsonl` / `eval/e0_smoke.jsonl` 保持零泄漏（`zero_leakage_ok=true`）。覆盖明确正例（12）、**标题命中但详情前73字缺证据**（8）、抖音长正文截断正例（6）、口语正例（6）、语义难负例（10）、截断诱饵负例（4）、**同主题广告**（8）、中英文前后置注入（8）及**普通无关内容**（6）。
+  - [独立评测工具](../eval/bench_social_relevance.py)：复用 `scripts/build_b03_text_data.py` 的 `format_social_prompt`，只读镜像 Codex `897d8a1` 运行契约，严格分离 **模型裸判 (`model_raw`)**、**正文前73字关键词门禁 (`keyword_gate_73`)** 与 **最终决策 (`final_decision = model_raw ∧ keyword_gate_73`)**；支持按模板（`b03_single_80` / `b03_title_body_80` / `b03_chunked_240` / `b03_chunked_480` / `legacy_hybrid_short`）、缓存开关（`--cache-prompt off|on`）及上下文长度（`--context-len` + `/props` 实探 `n_ctx`）进行本地回环实测与 `--compare` 多组对照，输出 Precision/Recall/F1、误藏（含 95% CI 上界）、漏藏、P50/P90 及缺失证据诊断。
+  - [评测规范文档](../docs/social_relevance_eval.md) 与 [单元测试](../tests/test_social_relevance_eval.py)。
+- **离线审计结果（确定性规则与截断，非模型实测）**：
+  - `python -X utf8 eval/bench_social_relevance.py` 明确标记 `model_inference_executed=false`，未生成任何虚假模型指标或延迟。
+  - `keyword_gate_73` 单独作用：Precision `42.86%`、Recall `37.50%`、误藏 `16/36`（含 `8/8` 同主题广告、`4/4` 截断诱饵、`4/8` 前置注入）、漏藏 `20/32`（含 `8/8` 标题命中但详情前73字缺证据、`6/6` 长正文截断、`6/6` 口语正例）。
+  - 模板截断离线对照（`context_len=2048`）：`b03_single_80` 截断 `42` 条/丢证据 `18` 条（正例 `14` + 后置注入 `4`）；`b03_title_body_80` 补回 `8` 条标题命中样本（丢证据降至 `10` 条）；`b03_chunked_240` 截断 `4` 条/丢证据 `0` 条；`b03_chunked_480` 截断 `0` 条/丢证据 `0` 条。
+- **验证与回归**：
+  - `tools\start.cmd` 通过；`python -m py_compile eval/bench_social_relevance.py tests/test_social_relevance_eval.py` 通过；
+  - `python -X utf8 -m unittest tests/test_social_relevance_eval.py -v` 6/6 通过（单测中的桩响应严格限定于临时目录并标记 `synthetic_stub_only=true`，不作实测结论）；
+  - `python -X utf8 -m unittest discover -s tests` 共 `215` 项，`214` 通过，`1` 项缺本地 `ui.xml` 跳过；`git diff --cached --check` 通过。
+- **风险、限制与回滚**：
+  - 限制：样本为人工构造离线对照集，不等同真实推荐流自然分布；本轮未执行真实模型推理，尚无 B03 1.5B 在 `model_raw` / `final_decision` 下的真实精度与 P50/P90 延迟；工具只读镜像了 `897d8a1` 词面门禁，后续如 `social_agent.py` 规则变更需同步核对。
+  - 回滚：在工作分支按相反顺序 `git revert` 日志提交与实现提交 `632d9d20c891dc5e4d4970c8467a9b0bceb7b4ce`，零影响主线与其他模块。
+  - 下一步：待后续在已授权本地回环 `llama-server` 环境下，按 `docs/social_relevance_eval.md` 执行模板 × `cache_prompt` × `context_len` 矩阵实测并汇总 `--compare` 报告。
