@@ -6,6 +6,7 @@ import io
 import json
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -13,6 +14,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from eval import bench_b04_prefill_ablation as prefill_ablation  # noqa: E402
+from eval import eval_b04_planner as b04_eval  # noqa: E402
 from scripts import build_b04_planner_data as b04_data  # noqa: E402
 from scripts import exp_a11y_tree_planner as planner  # noqa: E402
 from scripts import run_b04_planner  # noqa: E402
@@ -139,19 +142,39 @@ class TestB04PlannerFrontend(unittest.TestCase):
         with self.assertRaises(ValueError):
             planner.format_history_entry(1, {"action": "back"}, "unknown_state")
 
-    def test_generic_adb_gesture_fallback_on_bridge_errors(self):
+    def test_unsafe_tap_fallback_blocked_and_type_decoupled_from_enter(self):
         nodes = [
             _make_node("android.widget.Button", (920, 120, 1040, 220), text="搜索", clickable=True),
+            _make_node("android.widget.EditText", (120, 120, 880, 220), text="输入词", clickable=True, editable=True),
         ]
         elems = planner.prune_ui_tree(nodes, 1080, 2400)
 
-        with mock.patch.object(planner.a11y_bridge, "click", return_value={"ok": False, "performed": False, "error": "stale_control"}), \
-             mock.patch.object(planner, "adb", return_value=b"") as mock_adb:
-            res = planner.execute_action({"action": "click", "id": 0}, elems, "com.demo.app", width=1080, height=2400)
-            self.assertTrue(res["ok"])
-            self.assertIn("fallback=adb_tap(980,170)", res["detail"])
-            mock_adb.assert_called_once_with("shell", "input", "tap", "980", "170", timeout=8)
+        # stale_control & ambiguous_target MUST NEVER fall back to blind stale-coordinate adb tap
+        for err_kind in ("stale_control", "ambiguous_target"):
+            with mock.patch.object(planner.a11y_bridge, "click", return_value={"ok": False, "performed": False, "error": err_kind}), \
+                 mock.patch.object(planner, "adb", return_value=b"") as mock_adb:
+                res = planner.execute_action({"action": "click", "id": 1}, elems, "com.demo.app", width=1080, height=2400)
+                self.assertFalse(res["ok"])
+                self.assertEqual(res["error"], err_kind)
+                self.assertIn("no_stale_tap", res["detail"])
+                mock_adb.assert_not_called()
 
+            with mock.patch.object(planner.a11y_bridge, "click", return_value={"ok": False, "performed": False, "error": err_kind}), \
+                 mock.patch.object(planner, "adb", return_value=b"") as mock_adb:
+                res = planner.execute_action({"action": "type", "id": 0, "text": "端侧"}, elems, "com.demo.app", width=1080, height=2400)
+                self.assertFalse(res["ok"])
+                self.assertEqual(res["error"], err_kind)
+                mock_adb.assert_not_called()
+
+        # Successful type MUST decouple input from submission (submit_enter=False, no KEYCODE_ENTER!)
+        with mock.patch.object(planner.a11y_bridge, "click", return_value={"ok": True, "performed": True, "error": None}), \
+             mock.patch.object(planner, "_input_text_generic", return_value=(True, "adb_keyboard_b64")) as mock_in, \
+             mock.patch.object(planner.time, "sleep"):
+            res = planner.execute_action({"action": "type", "id": 0, "text": "端侧模型"}, elems, "com.demo.app")
+            self.assertTrue(res["ok"])
+            mock_in.assert_called_once_with("端侧模型", submit_enter=False)
+
+        # Safe global gestures (`swipe_up`, `back`) still retain generic ADB fallback
         with mock.patch.object(planner.a11y_bridge, "scroll", return_value={"ok": False, "performed": False, "error": "ambiguous_target"}), \
              mock.patch.object(planner, "adb", return_value=b"") as mock_adb:
             res = planner.execute_action({"action": "swipe_up"}, elems, "com.demo.app", width=1080, height=2400)
@@ -165,6 +188,43 @@ class TestB04PlannerFrontend(unittest.TestCase):
             self.assertTrue(res["ok"])
             self.assertIn("fallback=adb_keyevent_4", res["detail"])
             mock_adb.assert_called_once_with("shell", "input", "keyevent", "4", timeout=8)
+
+    def test_external_done_verifier_rejects_premature_done_and_continues_loop(self):
+        xml_screen = (
+            '<hierarchy rotation="0">'
+            '<node index="0" text="视频" content-desc="" class="android.widget.Button" '
+            'package="com.android.browser" clickable="true" enabled="true" bounds="[40,200][300,300]" />'
+            '</hierarchy>'
+        )
+        calls = {"n": 0}
+
+        def _fake_chat(**kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return ('{"action":"done","result":"视频"}', {"prompt_n": 100, "predicted_n": 8}, {})
+            return ('{"action":"done","result":"已核实完成"}', {"prompt_n": 110, "predicted_n": 10}, {})
+
+        def _strict_verifier(ctx):
+            if ctx["step"] == 1:
+                return False, "wrong_app:com.android.browser"
+            return True, "verified_readback"
+
+        with mock.patch.object(planner.a11y_bridge, "dump_xml", return_value=xml_screen), \
+             mock.patch.object(planner, "chat", side_effect=_fake_chat), \
+             mock.patch.object(planner.time, "sleep"):
+            rep = planner.run_task_loop(
+                "打开目标应用并收藏",
+                base_url="http://127.0.0.1:18084",
+                max_steps=3,
+                done_verifier=_strict_verifier,
+            )
+        self.assertEqual(rep["status"], "done")
+        self.assertEqual(rep["steps_taken"], 2)
+        self.assertFalse(rep["steps"][0]["done_verified"])
+        self.assertEqual(rep["steps"][0]["state_diff"], "error")
+        self.assertIn("done_rejected:wrong_app", rep["steps"][0]["root_cause"])
+        self.assertTrue(rep["steps"][1]["done_verified"])
+        self.assertEqual(rep["final_result"], "已核实完成")
 
 
 class TestB04DatasetAndColabRunner(unittest.TestCase):
@@ -210,8 +270,8 @@ windows {
         tr, va = b04_data.build_datasets(
             train_parquet=None,
             val_parquet=None,
-            train_size=120,
-            val_size=30,
+            train_size=160,
+            val_size=40,
             zh_ratio=1.0,
             seed=20261226,
         )
@@ -219,13 +279,77 @@ windows {
             tr,
             va,
             locked_eval_paths=[ROOT / "eval" / "e0_benchmark.jsonl", ROOT / "eval" / "social_relevance_benchmark.jsonl"],
-            min_train=100,
+            min_train=140,
             max_train=200,
-            expected_val=30,
+            expected_val=40,
         )
         self.assertTrue(audit["gates_passed"], audit["errors"])
         self.assertEqual(audit["leakage_hits"], 0)
+        self.assertEqual(audit["raw_episode_overlap"], 0)
+        self.assertEqual(audit["goal_exact_overlap"], 0)
+        self.assertEqual(audit["goal_near_dup_overlap"], 0)
+        self.assertEqual(audit["template_family_overlap"], 0)
+        self.assertLessEqual(audit["layout_only_baseline"]["zh"]["exact_id_acc"], 0.40)
         self.assertEqual(len(b04_data.pick_review_samples(tr)), 6)
+
+    def test_leakage_detector_catches_prefixed_raw_episode_and_near_dup_goals(self):
+        tr, va = b04_data.build_datasets(
+            train_parquet=None,
+            val_parquet=None,
+            train_size=120,
+            val_size=30,
+            zh_ratio=1.0,
+            seed=20261226,
+        )
+        # Inject legacy split-prefixed overlapping raw_episode_id into val
+        va_bad = list(va)
+        leaked = json.loads(json.dumps(va_bad[0]))
+        tr_ep = b04_data.canonical_raw_episode_id(tr[0]["meta"]["episode_id"])
+        leaked["meta"]["episode_id"] = f"ac_val_{tr_ep}"
+        leaked["meta"]["raw_episode_id"] = f"ac_val_{tr_ep}"
+        va_bad[0] = leaked
+        audit = b04_data.verify_gates(tr, va_bad, min_train=100, max_train=200, expected_val=30)
+        self.assertFalse(audit["gates_passed"])
+        self.assertGreaterEqual(audit["raw_episode_overlap"], 1)
+
+    def test_cursor_real_desensitized_tree_interface_and_pii_guard(self):
+        with tempfile.TemporaryDirectory() as td:
+            good_path = Path(td) / "real_good.jsonl"
+            sample = {
+                "schema_version": b04_data.REAL_TREE_SCHEMA_VERSION,
+                "sanitized": True,
+                "episode_id": "cursor_ep_001",
+                "template_family": "cursor_real_douyin",
+                "split_hint": "val",
+                "lang": "zh",
+                "goal": "打开视频应用搜索端侧模型并收藏",
+                "pkg": "com.example.video",
+                "history": ["1:click(2:搜索)->changed"],
+                "screen_size": [1080, 2400],
+                "raw_xml": (
+                    '<hierarchy rotation="0">'
+                    '<node text="" content-desc="返回" class="android.widget.ImageButton" '
+                    'package="com.example.video" clickable="true" enabled="true" bounds="[20,100][120,200]" />'
+                    '<node text="搜索" content-desc="搜索" class="android.widget.Button" '
+                    'package="com.example.video" clickable="true" enabled="true" bounds="[920,100][1040,200]" />'
+                    '</hierarchy>'
+                ),
+                "target_action": {"action": "click"},
+                "target_label": "搜索",
+            }
+            good_path.write_text(json.dumps(sample, ensure_ascii=False) + "\n", encoding="utf-8")
+            tr_r, va_r = b04_data.load_real_desensitized_trees([good_path])
+            self.assertEqual(len(tr_r), 0)
+            self.assertEqual(len(va_r), 1)
+            self.assertEqual(va_r[0]["meta"]["source"], "cursor_real_tree")
+            self.assertEqual(json.loads(va_r[0]["messages"][2]["content"]), {"action": "click", "id": 1})
+
+            # Unsanitized or PII-containing rows must raise ValueError
+            bad_path = Path(td) / "real_pii.jsonl"
+            bad_sample = dict(sample, goal="联系 13812345678 查看状态")
+            bad_path.write_text(json.dumps(bad_sample, ensure_ascii=False) + "\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                b04_data.load_real_desensitized_trees([bad_path])
 
     def test_committed_manifest_gates_and_format_alignment(self):
         mpath = ROOT / "data" / "b04_planner_manifest.json"
@@ -237,8 +361,12 @@ windows {
         audit = manifest["audit"]
         self.assertTrue(audit["gates_passed"], audit["errors"])
         self.assertEqual(audit["leakage_hits"], 0)
-        self.assertEqual(audit["episode_overlap"], 0)
+        self.assertEqual(audit["raw_episode_overlap"], 0)
+        self.assertEqual(audit["goal_exact_overlap"], 0)
+        self.assertEqual(audit["goal_near_dup_overlap"], 0)
+        self.assertEqual(audit["template_family_overlap"], 0)
         self.assertEqual(audit["prompt_overlap"], 0)
+        self.assertLessEqual(audit["layout_only_baseline"]["zh"]["exact_id_acc"], 0.40)
         self.assertGreaterEqual(audit["train"]["n"], 3000)
         self.assertLessEqual(audit["train"]["n"], 5000)
         self.assertEqual(audit["val"]["n"], 300)
@@ -251,10 +379,12 @@ windows {
             self.assertGreaterEqual(st["action_ratios"]["type"], 0.08)
             self.assertGreaterEqual(st["action_ratios"]["swipe_up"], 0.10)
             self.assertLessEqual(st["token_max"], 500)
+            for kind in b04_data.NO_PREMATURE_DONE_KINDS:
+                self.assertGreaterEqual(st["no_premature_done_counts"][kind], 1)
 
         self.assertEqual(len(manifest["review_samples"]), 6)
 
-    def test_run_b04_planner_dry_run_clean_base_models(self):
+    def test_run_b04_planner_dry_run_and_trainer_state_checkpoint_resolution(self):
         for size, expected_base, expected_gguf in (
             ("3b", "Qwen/Qwen2.5-3B-Instruct", "pocketgui-planner-3b-q4_0.gguf"),
             ("1.5b", "Qwen/Qwen2.5-1.5B-Instruct", "pocketgui-planner-1.5b-q4_0.gguf"),
@@ -266,7 +396,9 @@ windows {
             plan = json.loads(buf.getvalue())
             self.assertEqual(plan["base_model"], expected_base)
             self.assertEqual(plan["expected_artifact"], expected_gguf)
+            self.assertEqual(plan["checkpoint_selection"], "trainer_state.json:best_model_checkpoint")
             self.assertIn("--tuner_type lora", plan["sft_cmd"])
+            self.assertIn("--load_best_model_at_end true", plan["sft_cmd"])
             self.assertNotIn("VL", plan["base_model"])
             self.assertNotIn("pocketgui-3b", plan["sft_cmd"])
 
@@ -274,6 +406,64 @@ windows {
             run_b04_planner.assert_clean_base_model("Qwen/Qwen2.5-VL-3B-Instruct")
         with self.assertRaises(ValueError):
             run_b04_planner.assert_clean_base_model("pocketgui-3b-q4_0.gguf")
+
+        # Verify resolve_best_checkpoint picks trainer_state best_model_checkpoint (NOT newest mtime!)
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = Path(td) / "v0-demo"
+            ckpt_best = run_dir / "checkpoint-480"
+            ckpt_last = run_dir / "checkpoint-720"
+            for d in (ckpt_best, ckpt_last):
+                d.mkdir(parents=True)
+                (d / "adapter_config.json").write_text('{"r":16}', encoding="utf-8")
+                (d / "adapter_model.safetensors").write_bytes(b"fake-adapter-bytes-" + d.name.encode("ascii"))
+            state = {
+                "global_step": 726,
+                "best_global_step": 480,
+                "best_metric": 0.08941,
+                "best_model_checkpoint": str(ckpt_best),
+            }
+            (run_dir / "trainer_state.json").write_text(json.dumps(state), encoding="utf-8")
+            resolved = run_b04_planner.resolve_best_checkpoint(Path(td))
+            self.assertEqual(resolved["selection_mode"], "trainer_state_best_model_checkpoint")
+            self.assertEqual(resolved["checkpoint_name"], "checkpoint-480")
+            self.assertEqual(resolved["checkpoint_step"], 480)
+            self.assertAlmostEqual(resolved["best_metric_value"], 0.08941)
+
+            # Missing trainer_state.json must raise unless explicit fallback requested
+            (run_dir / "trainer_state.json").unlink()
+            with self.assertRaises(RuntimeError):
+                run_b04_planner.resolve_best_checkpoint(Path(td))
+            fb = run_b04_planner.resolve_best_checkpoint(Path(td), allow_last_fallback=True)
+            self.assertEqual(fb["selection_mode"], "fallback_max_step")
+            self.assertEqual(fb["checkpoint_name"], "checkpoint-720")
+
+    def test_eval_id_perturbation_and_offline_prefill_retention(self):
+        tr, va = b04_data.build_datasets(
+            train_parquet=None,
+            val_parquet=None,
+            train_size=120,
+            val_size=30,
+            zh_ratio=1.0,
+            seed=20261226,
+        )
+        # Verify ID perturbation preserves target control label and remaps gold ID accurately
+        click_row = next(r for r in va if r["meta"]["action_type"] == "click")
+        orig_elems = b04_eval.parse_prompt_elements(click_row["messages"][1]["content"])
+        orig_gold = json.loads(click_row["messages"][2]["content"])
+        pert_row, ok = b04_eval.perturb_sample_ids(click_row, seed=42)
+        self.assertTrue(ok)
+        pert_elems = b04_eval.parse_prompt_elements(pert_row["messages"][1]["content"])
+        pert_gold = json.loads(pert_row["messages"][2]["content"])
+        self.assertEqual(
+            orig_elems[orig_gold["id"]].label,
+            pert_elems[pert_gold["id"]].label,
+        )
+
+        # Verify offline prefill budget retention across 500/350/250
+        ret = prefill_ablation.run_offline_budget_retention_study(va, budgets=(500, 350, 250))
+        er = ret["eval_set_retention"]
+        self.assertGreaterEqual(er["500"]["target_retention_rate"], er["250"]["target_retention_rate"])
+        self.assertLessEqual(er["250"]["est_tokens_max"], 250)
 
 
 if __name__ == "__main__":

@@ -23,12 +23,13 @@ import glob
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 os.environ.setdefault("USE_HF", "1")
 os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
@@ -180,6 +181,105 @@ def ensure_llama_cpp(llama_dir: Path) -> Tuple[Path, Path]:
     return llama_dir / "convert_hf_to_gguf.py", quant_bin
 
 
+def _validate_adapter_dir(ckpt_dir: Path) -> Path:
+    """Ensure checkpoint directory exists and contains valid LoRA adapter artifacts."""
+    if not ckpt_dir.is_dir():
+        raise FileNotFoundError(f"Checkpoint directory does not exist: {ckpt_dir}")
+    cfg = ckpt_dir / "adapter_config.json"
+    if not cfg.is_file():
+        raise FileNotFoundError(f"Missing adapter_config.json in {ckpt_dir}")
+    for weight_name in ("adapter_model.safetensors", "adapter_model.bin"):
+        wpath = ckpt_dir / weight_name
+        if wpath.is_file() and wpath.stat().st_size > 0:
+            return wpath
+    raise FileNotFoundError(f"Missing non-empty adapter weights (safetensors/bin) in {ckpt_dir}")
+
+
+def _extract_step_num(path: Path) -> int:
+    m = re.search(r"checkpoint-(\d+)$", path.name)
+    return int(m.group(1)) if m else -1
+
+
+def resolve_best_checkpoint(
+    sft_dir: Path,
+    *,
+    allow_last_fallback: bool = False,
+) -> Dict[str, Any]:
+    """Deterministically resolve `best_model_checkpoint` from `trainer_state.json` and validate it.
+
+    Never selects checkpoints by filesystem mtime. Raises an explicit error if
+    `trainer_state.json` or its `best_model_checkpoint` is missing/invalid unless
+    `allow_last_fallback=True` is explicitly requested.
+    """
+    state_files = sorted(sft_dir.rglob("trainer_state.json"))
+    parsed_states: List[Tuple[int, Path, Dict[str, Any]]] = []
+    for sf in state_files:
+        try:
+            data = json.loads(sf.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict):
+            step = int(data.get("global_step") or 0)
+            # Prefer root run trainer_state over nested checkpoint trainer_state on equal step
+            depth_bias = -len(sf.relative_to(sft_dir).parts)
+            parsed_states.append((step * 100 + depth_bias, sf, data))
+
+    if parsed_states:
+        parsed_states.sort(key=lambda t: (t[0], str(t[1])))
+        _, state_path, state = parsed_states[-1]
+        raw_best = state.get("best_model_checkpoint")
+        if isinstance(raw_best, str) and raw_best.strip():
+            cand = Path(raw_best)
+            if not cand.is_dir():
+                # Relocate by checkpoint basename inside the trainer_state run directory if moved
+                relocated = state_path.parent / cand.name
+                if relocated.is_dir():
+                    cand = relocated
+            adapter_path = _validate_adapter_dir(cand)
+            return {
+                "selection_mode": "trainer_state_best_model_checkpoint",
+                "checkpoint_dir": cand,
+                "checkpoint_name": cand.name,
+                "checkpoint_step": _extract_step_num(cand),
+                "best_metric_name": "eval_loss",
+                "best_metric_value": state.get("best_metric"),
+                "best_global_step": state.get("best_global_step"),
+                "final_global_step": state.get("global_step"),
+                "trainer_state_path": str(state_path),
+                "trainer_state_sha256": sha256_file(state_path),
+                "adapter_weight_file": adapter_path.name,
+                "adapter_weight_sha256": sha256_file(adapter_path),
+            }
+
+    if not allow_last_fallback:
+        raise RuntimeError(
+            f"Could not resolve valid `best_model_checkpoint` from trainer_state.json under {sft_dir}. "
+            "Ensure `--load_best_model_at_end true --metric_for_best_model eval_loss` completed, "
+            "or pass --allow-last-checkpoint-fallback explicitly."
+        )
+
+    ckpts = [Path(p) for p in sft_dir.rglob("checkpoint-*") if Path(p).is_dir() and _extract_step_num(Path(p)) >= 0]
+    if not ckpts:
+        raise FileNotFoundError(f"No LoRA checkpoints produced under {sft_dir}")
+    ckpts.sort(key=lambda p: (_extract_step_num(p), str(p)))
+    chosen = ckpts[-1]
+    adapter_path = _validate_adapter_dir(chosen)
+    return {
+        "selection_mode": "fallback_max_step",
+        "checkpoint_dir": chosen,
+        "checkpoint_name": chosen.name,
+        "checkpoint_step": _extract_step_num(chosen),
+        "best_metric_name": None,
+        "best_metric_value": None,
+        "best_global_step": None,
+        "final_global_step": _extract_step_num(chosen),
+        "trainer_state_path": None,
+        "trainer_state_sha256": None,
+        "adapter_weight_file": adapter_path.name,
+        "adapter_weight_sha256": sha256_file(adapter_path),
+    }
+
+
 def build_plan(args: argparse.Namespace) -> Dict[str, object]:
     spec = MODEL_SPECS[args.model_size]
     base_model = str(spec["base_model"])
@@ -204,7 +304,7 @@ def build_plan(args: argparse.Namespace) -> Dict[str, object]:
         lr=args.lr,
         max_length=args.max_length,
     )
-    merge_cmd = build_merge_command(base_model, sft_dir / "<latest_checkpoint>", merged_dir)
+    merge_cmd = build_merge_command(base_model, sft_dir / "<trainer_state:best_model_checkpoint>", merged_dir)
     quant_cmd = f"{Path(args.llama_dir) / 'build' / 'bin' / 'llama-quantize'} {fp16_gguf} {q4_0_gguf} Q4_0"
 
     return {
@@ -212,6 +312,7 @@ def build_plan(args: argparse.Namespace) -> Dict[str, object]:
         "model_size": args.model_size,
         "base_model": base_model,
         "clean_base_verified": True,
+        "checkpoint_selection": "trainer_state.json:best_model_checkpoint",
         "use_hf": os.environ.get("USE_HF", "1"),
         "hf_transfer": os.environ.get("HF_HUB_ENABLE_HF_TRANSFER", "1"),
         "train_data": str(train_jsonl.as_posix()),
@@ -235,6 +336,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--epochs", type=int, default=3)
     p.add_argument("--lr", default="1e-4")
     p.add_argument("--max-length", type=int, default=640)
+    p.add_argument("--allow-last-checkpoint-fallback", action="store_true",
+                   help="Allow falling back to highest-step checkpoint if trainer_state.json lacks best_model_checkpoint")
     p.add_argument("--dry-run", action="store_true", help="Print resolved Colab plan offline without GPU")
     args = p.parse_args(argv)
 
@@ -275,13 +378,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     run_stream(sft_cmd)
 
-    # 2. Locate latest LoRA checkpoint and merge
-    ckpts = sorted(glob.glob(str(sft_dir / "v*" / "checkpoint-*")), key=os.path.getmtime)
-    if not ckpts:
-        ckpts = sorted(glob.glob(str(sft_dir / "checkpoint-*")), key=os.path.getmtime)
-    if not ckpts:
-        raise FileNotFoundError(f"No LoRA checkpoints produced under {sft_dir}")
-    best_ckpt = Path(ckpts[-1])
+    # 2. Deterministically resolve & validate best_model_checkpoint from trainer_state.json
+    ckpt_info = resolve_best_checkpoint(
+        sft_dir,
+        allow_last_fallback=bool(args.allow_last_checkpoint_fallback),
+    )
+    best_ckpt = Path(ckpt_info["checkpoint_dir"])
+    print(
+        f"[B04-Planner] Selected checkpoint: {best_ckpt} "
+        f"(mode={ckpt_info['selection_mode']}, best_metric={ckpt_info['best_metric_value']})",
+        flush=True,
+    )
     if merged_dir.exists():
         shutil.rmtree(merged_dir)
     run_stream(build_merge_command(base_model, best_ckpt, merged_dir))
@@ -307,6 +414,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "model_size": args.model_size,
         "base_model": base_model,
         "checkpoint": best_ckpt.name,
+        "weight_provenance": {
+            "base_model": base_model,
+            "checkpoint_selection_mode": ckpt_info["selection_mode"],
+            "selected_checkpoint_name": ckpt_info["checkpoint_name"],
+            "selected_checkpoint_step": ckpt_info["checkpoint_step"],
+            "best_metric_name": ckpt_info["best_metric_name"],
+            "best_metric_value": ckpt_info["best_metric_value"],
+            "best_global_step": ckpt_info["best_global_step"],
+            "final_global_step": ckpt_info["final_global_step"],
+            "trainer_state_sha256": ckpt_info["trainer_state_sha256"],
+            "adapter_weight_file": ckpt_info["adapter_weight_file"],
+            "adapter_weight_sha256": ckpt_info["adapter_weight_sha256"],
+            "quant_type": "Q4_0",
+            "gguf_name": gguf_name,
+            "gguf_sha256": digest,
+        },
         "train_sha256": sha256_file(args.train_data),
         "val_sha256": sha256_file(args.val_data),
         "artifact": {"name": gguf_name, "size_mb": size_mb, "sha256": digest},
