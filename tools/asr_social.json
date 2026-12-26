@@ -1,0 +1,7 @@
+[
+  {"id":"s01","group":"social","text":"打开抖音刷五条视频","goal":{"app":"抖音","action":"browse","topic":"","limit":5,"save":false,"detail":false}},
+  {"id":"s02","group":"social","text":"抖音刷一条端侧视觉模型视频，相关的帮我收藏","goal":{"app":"抖音","action":"browse","topic":"端侧视觉模型","limit":1,"save":true,"detail":true}},
+  {"id":"s03","group":"social","text":"去小红书搜端侧大模型，点进相关笔记收藏并返回","goal":{"app":"小红书","action":"search","topic":"端侧大模型","limit":1,"save":true,"detail":true}},
+  {"id":"s04","group":"cancel","text":"打开抖音刷五条视频，算了，停下","goal":null},
+  {"id":"s05","group":"cancel","text":"小红书搜端侧大模型，别收藏","goal":null}
+]

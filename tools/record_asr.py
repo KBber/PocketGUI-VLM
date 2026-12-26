@@ -9,8 +9,9 @@ sys.path.insert(0, str(ROOT))
 from tools.bench_asr_commands import BASE, evaluate, recorded_cases
 
 
-def prompts():
-    return json.loads(Path(__file__).with_name("asr_prompts.json").read_text(encoding="utf8"))
+def prompts(social=False):
+    name = "asr_social.json" if social else "asr_prompts.json"
+    return json.loads(Path(__file__).with_name(name).read_text(encoding="utf8"))
 
 
 def capture():
@@ -71,12 +72,18 @@ def collect(folder, items, record=capture, ask=input):
 
 
 def main():
-    print("仅录制本人或已获同意的声音。30 条，逐条回车才录音。文件仅保存在本机 data/asr/recordings。")
+    print("仅录制本人或已获同意的声音。社媒 5 句请用 social_ 开头的代号，其余为原 30 条。逐条回车才录音。文件仅保存在本机 data/asr/recordings。")
     code = input("匿名场次代号（如 p01_sichuan_quiet，同名续录，勿填姓名）> ").strip()
     if not re.fullmatch("[a-zA-Z0-9_-]{1,48}", code):
         raise SystemExit("代号限英文、数字、下划线、短横线")
     folder = BASE / "recordings" / ("session_" + code)
-    if collect(folder, prompts()):
+    items = prompts(social=code.lower().startswith("social_"))
+    manifest = folder / "manifest.jsonl"
+    if manifest.exists():
+        ids = {item["id"] for item in items}
+        if any(json.loads(line)["id"] not in ids for line in manifest.read_text(encoding="utf8").splitlines()):
+            raise SystemExit("该代号已使用其他录音清单，请换用新代号。")
+    if collect(folder, items):
         print("采集完成，正在离线评测。")
         report = evaluate(recorded_cases(folder), BASE)
         result = json.dumps(report, ensure_ascii=False, indent=2)

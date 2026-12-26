@@ -259,12 +259,16 @@ _COUNTS = {ch: i for i, ch in enumerate("零一二三四五六七八九十")}
 _COUNTS["两"] = 2
 
 
-def _social(text: str) -> Optional[Intent]:
+# Match a whole turn or the end of a social command, never arbitrary note text.
+_PAUSE = re.compile(r"(?:等等[,.。!?;、…]*)?先?(?:停一下|等一下|暂停)[,.。!?;、…]*$")
+
+
+def _social(text: str, *, asr: bool = False) -> Optional[Intent]:
     match = re.fullmatch(r"(?:打开|进入|去|上|在|到|点开)?(?:一下)?(抖音|小红书|b站|哔哩哔哩)(?:里|上)?[,。]?(.*)", text)
     if not match:
         return None
     app, rest = match.groups()
-    if _SOCIAL_STOP.search(rest):
+    if _SOCIAL_STOP.search(rest) or _PAUSE.search(rest):
         return Intent("cancelled", "negation_or_stop")
     if _SOCIAL_RISK.search(rest.replace(",", "").replace("。", "")) or _SOCIAL_APP.search(rest):
         return Intent("reject", "unsafe_social")
@@ -301,6 +305,16 @@ def _social(text: str) -> Optional[Intent]:
         return Intent("reject", "unsupported_social")
     if topic and not re.fullmatch(r"[\u4e00-\u9fffa-z0-9+#.-]+(?:[/、和或][\u4e00-\u9fffa-z0-9+#.-]+)*", topic):
         return Intent("reject", "unsupported_social")
+    if asr:
+        # Only repair the complete noun slot. A damaged tail may hide a stop
+        # or a negative ("别收藏" -> "您收藏"); never infer permission from it.
+        if save and not re.search(r"点进|进入|打开|相关的|符合的|匹配的|帮我|给我|并收藏", suffix[0]):
+            return Intent("clarify", "ambiguous_save")
+        if (re.search(r"(?:视频|笔记|信息流)(?:看|听|停|算|别|再)|模型(?:眼进|点击|您|被)|条$", topic)
+                or re.fullmatch(r"(?:专测|观测|观客)(?:视觉模型|大模型)", topic)):
+            return Intent("clarify", "unclear_social_topic")
+        if topic in ("端测大模型", "端测视觉模型"):
+            topic = "端侧" + topic[2:]
     if len(topic) > 48 or (not topic and (detail or action == "search")):
         return Intent("clarify", "missing_social_topic")
     return Intent("ready", "social", "social", social=SocialTask(
@@ -325,12 +339,12 @@ def route(utterance: Utterance, *, use_llm: bool = False,
         return Intent("clarify", "empty")
     if _UNSAFE.search(text):
         return Intent("reject", "unsafe")
-    if _NEGATION.search(text) or text in ("停", "停下", "打住", "撤回", "停一停", "先停"):
+    if _NEGATION.search(text) or _PAUSE.fullmatch(text) or text in ("停", "停下", "打住", "撤回", "停一停", "先停"):
         return Intent("cancelled", "negation_or_stop")
     if utterance.source == "asr":
         # Pause immediately after a navigation verb, never join separate actions.
         text = re.sub(r"^(打开|进入|查看|查一下)(?:,|…|\.)+(?:嗯,?)?", r"\1", text)
-    social = _social(text)
+    social = _social(text, asr=utterance.source == "asr")
     if social is not None:
         return social
     if _CHAIN.search(text):

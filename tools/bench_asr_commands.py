@@ -1,5 +1,6 @@
 """Measure ASR -> intent -> verified offline navigation. No access to live devices."""
 import argparse
+import hashlib
 from collections import defaultdict
 import json
 from pathlib import Path
@@ -48,10 +49,16 @@ def score(text, goal):
     session = ASRSession(lambda final: run(Utterance(final, "asr"), sim.bridge(), poll_interval=0))
     result = session.push(Transcript(text, True))
     routed = result["status"] in ("ok", "ready", "need_human")
-    correct = routed and result["goal"] == goal
+    if isinstance(goal, dict):
+        # No social executor in the recorder. Score every requested slot.
+        correct = routed and result.get("plan") == goal
+    else:
+        correct = routed and result["goal"] == goal
     return dict(positive=goal is not None, intent=correct if goal else not routed,
-                verified=bool(correct and result["status"] == "ok" and goal in result["verified"]),
-                triggered=routed, clicked=bool(sim.clicks))
+                verified=None if isinstance(goal, dict) else bool(correct and result["status"] == "ok" and goal in result["verified"]),
+                triggered=routed, clicked=bool(sim.clicks),
+                wrong_save=bool(result.get("plan", {}).get("save") and not correct),
+                wrong_plan=bool(routed and goal is not None and not correct))
 
 
 def summarize(rows):
@@ -60,7 +67,8 @@ def summarize(rows):
     def metric(items, key):
         return f"{sum(r[key] for r in items)}/{len(items)}" if items else None
     chars = sum(r["chars"] for r in rows)
-    return dict(n=len(rows), intent=metric(pos, "intent"), verified=metric(pos, "verified"),
+    return dict(n=len(rows), intent=metric(pos, "intent"), verified=metric([r for r in pos if r["verified"] is not None], "verified"),
+                wrong_plan=metric(pos, "wrong_plan"), wrong_save=metric(rows, "wrong_save"),
                 false_route=metric(neg, "triggered"), false_click=metric(neg, "clicked"),
                 cer=round(sum(r["errors"] for r in rows)/chars, 4) if chars else None,
                 ms=stats([r["ms"] for r in rows]))
@@ -84,9 +92,30 @@ def public_cases(base):
 
 
 def recorded_cases(folder):
+    # External TTS packs may only label the broad "social" category.
+    # Use the independent reference plan, never the parser under test.
+    references = {r["text"]: r["goal"] for r in json.loads(
+        Path(__file__).with_name("asr_social.json").read_text(encoding="utf8"))}
     for line in (folder / "manifest.jsonl").read_text(encoding="utf8").splitlines():
         row = json.loads(line)
-        yield folder / row["file"], row["text"], row["goal"], row.get("group", "ungrouped")
+        path = folder / row["file"]
+        if path.resolve().parent != folder.resolve():
+            raise ValueError("Recording must be local to its session")
+        if "sha256" in row and hashlib.sha256(path.read_bytes()).hexdigest() != row["sha256"]:
+            raise ValueError(f"Recording checksum mismatch: {path.name}")
+        goal = row["goal"]
+        if goal == "social":
+            goal = references.get(row["text"])
+            if not isinstance(goal, dict):
+                raise ValueError("Missing structured social reference")
+        yield path, row["text"], goal, row.get("group", "ungrouped")
+
+
+def social_cases(root):
+    for folder in sorted(root.glob("social_tts_*")):
+        if folder.is_dir():
+            for path, text, goal, _ in recorded_cases(folder):
+                yield path, text, goal, "social"
 
 
 def load_audio(path):
@@ -129,7 +158,12 @@ def evaluate(cases, base, noisy=False):
             for snr in (15, 5):
                 variants[f"{label}_{snr}dB"] = mix(original, noise, snr)
         for condition, samples in variants.items():
-            pcm = (np.clip(samples, -1, 1) * 32767).astype("<i2").tobytes()
+            # PCM16 WAV -> float32 uses /32768. Preserve the exact input on
+            # clean recordings so the CLI and benchmark feed identical samples.
+            if condition == "clean" and isinstance(path, Path):
+                pcm = np.clip(samples * 32768, -32768, 32767).astype("<i2").tobytes()
+            else:
+                pcm = (np.clip(samples, -1, 1) * 32767).astype("<i2").tobytes()
             start = time.perf_counter()
             hyp = decode(pcm) if any(pcm) else ""
             row = score(hyp, goal)
@@ -147,10 +181,13 @@ if __name__ == "__main__":
     source.add_argument("--cancellations", action="store_true")
     source.add_argument("--public", action="store_true")
     source.add_argument("--recordings", type=Path)
+    source.add_argument("--social-tts", action="store_true", help="Evaluate social_tts_* packs under recordings")
     parser.add_argument("--noise", action="store_true")
     parser.add_argument("--base", type=Path, default=BASE)
     args = parser.parse_args()
-    if args.cancellations:
+    if args.social_tts:
+        cases = social_cases(args.base / "recordings")
+    elif args.cancellations:
         cases = cancellations(args.base)
     elif args.public:
         cases = public_cases(args.base)
