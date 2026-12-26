@@ -9,8 +9,11 @@ to `a11y_bridge.dump_xml / click / scroll / back` under strict Hybrid invariants
   - Treats `status == "unconfirmed"` (`ok=True, performed=True, changed=False`) as a
     single completed dispatch whose outcome must be judged by re-reading the tree,
     never by re-clicking.
+  - Distinguishes receipt fields `performed` and `changed` from a verified control
+    state. A favorite count, `checked`, or a UI event is never proof of save.
 """
 
+import re
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import a11y_bridge
@@ -32,6 +35,20 @@ REJECTED_ERRORS = frozenset({
     "no_root",
     "unbound_target",
 })
+
+# Whole-label favorite-control patterns. Substrings such as 未选中 / 未收藏 are not enough:
+# follow/like buttons and captions can contain those words. Counts and bare selected
+# state stay unknown. checked/selected flags are ignored.
+_COUNT = r"[\d.万亿wWkK+\s]*"
+_BTN = r"(?:[,，\s]*按钮)?"
+_FAVORITE_SAVED = re.compile(
+    rf"^(?:已选中[,，\s]*)?(?:已收藏|取消收藏){_COUNT}{_BTN}$"
+    rf"|^已选中[,，\s]*收藏{_COUNT}{_BTN}$"
+)
+_FAVORITE_UNSAVED = re.compile(
+    rf"^未收藏{_COUNT}{_BTN}$"
+    rf"|^未选中[,，\s]*收藏{_COUNT}{_BTN}$"
+)
 
 
 class A11yActionRejected(RuntimeError):
@@ -171,13 +188,55 @@ def resolve_click_at_point(
     return resolve_click_for_node(target, nodes, width, height, expected_pkg=pkg)
 
 
+def classify_receipt(res: Dict) -> Dict:
+    """Split a bridge receipt into performed / changed / verified.
+
+    ``verified`` is always False here: only a fresh tree with explicit semantics
+    can confirm a control state. Transport loss leaves performed and changed unknown.
+    """
+    err = None if res.get("ok") else str(res.get("error") or "not_ok")
+    lost = (not res.get("ok")) and err not in REJECTED_ERRORS
+    if lost:
+        performed: Optional[bool] = None
+        changed: Optional[bool] = None
+        kind = "lost"
+    elif not res.get("ok"):
+        performed = bool(res.get("performed"))
+        changed = bool(res.get("changed"))
+        kind = "rejected"
+    else:
+        performed = bool(res.get("performed"))
+        changed = bool(res.get("changed"))
+        if res.get("duplicate"):
+            kind = "duplicate"
+        elif performed and not changed:
+            kind = "performed_unconfirmed"
+        elif performed and changed:
+            kind = "performed_changed"
+        else:
+            kind = "not_performed"
+    return {
+        "kind": kind,
+        "performed": performed,
+        "changed": changed,
+        "verified": False,
+        "duplicate": bool(res.get("duplicate")),
+        "error": err,
+        "action_id": res.get("action_id"),
+    }
+
+
 def dispatch_a11y_result(res: Dict) -> Dict:
     """Interpret `a11y_bridge` action receipt under Hybrid zero-repeat rules."""
+    receipt = classify_receipt(res)
+    out = dict(res)
+    out["receipt"] = receipt
     if res.get("ok"):
         # Includes `status == "unconfirmed"` (performed=True, changed=False): do NOT re-click.
-        return res
+        # `changed=True` still does not verify a favorite or other toggle.
+        return out
     err = str(res.get("error") or "not_ok")
-    if not res.get("performed") and err in REJECTED_ERRORS:
+    if receipt["kind"] == "rejected" and not res.get("performed") and err in REJECTED_ERRORS:
         raise A11yActionRejected(err)
     raise A11yReceiptUncertain(err)
 
@@ -199,14 +258,20 @@ def click_node_a11y(
     return dispatch_a11y_result(res)
 
 
-def scroll_nodes_a11y(
+def _scroll_label_hits(nodes: Sequence[Node], label: str) -> List[Node]:
+    if not label:
+        return list(nodes)
+    return [n for n in nodes if label in _node_all_labels(n)]
+
+
+def resolve_scroll_target(
     nodes: Sequence[Node],
     expected_pkg: str = "",
     *,
     bounds: Optional[Tuple[int, int, int, int]] = None,
-    direction: str = "forward",
-    readback: bool = False,
-) -> Dict:
+    label: str = "",
+) -> Tuple[str, str, Tuple[int, int, int, int]]:
+    """Bind a unique scrollable. Same-bounds pagers need a unique label or they are rejected."""
     pkg = check_single_window(nodes, expected_pkg)
     scrollables = [
         n for n in nodes
@@ -214,15 +279,85 @@ def scroll_nodes_a11y(
     ]
     if not scrollables:
         raise A11yActionRejected("target_missing")
-    target_bounds = bounds
-    if target_bounds is None:
-        chosen = max(scrollables, key=lambda n: n.area)
-        target_bounds = chosen.bounds
-    matching = [n for n in scrollables if n.bounds == target_bounds]
-    if len(matching) != 1:
-        raise A11yActionRejected("ambiguous_target" if len(matching) > 1 else "target_missing")
-    res = a11y_bridge.scroll(pkg, direction, bounds=target_bounds, readback=readback)
+    pool = list(scrollables)
+    if bounds is not None:
+        pool = [n for n in pool if n.bounds == bounds]
+        if not pool:
+            raise A11yActionRejected("target_missing")
+    elif not label:
+        max_area = max(n.area for n in pool)
+        pool = [n for n in pool if n.area == max_area]
+    if label:
+        labelled = _scroll_label_hits(pool, label)
+        if not labelled:
+            raise A11yActionRejected("target_missing")
+        pool = labelled
+    if len(pool) != 1:
+        raise A11yActionRejected("ambiguous_target")
+    return pkg, label, pool[0].bounds
+
+
+def scroll_nodes_a11y(
+    nodes: Sequence[Node],
+    expected_pkg: str = "",
+    *,
+    bounds: Optional[Tuple[int, int, int, int]] = None,
+    label: str = "",
+    direction: str = "forward",
+    readback: bool = False,
+) -> Dict:
+    pkg, resolved_label, target_bounds = resolve_scroll_target(
+        nodes, expected_pkg, bounds=bounds, label=label,
+    )
+    scroll_args = {"bounds": target_bounds, "readback": readback}
+    if resolved_label:
+        scroll_args["label"] = resolved_label
+    res = a11y_bridge.scroll(pkg, direction, **scroll_args)
     return dispatch_a11y_result(res)
+
+
+def _favorite_control_labels(node: Node) -> List[str]:
+    """Labels that can identify this clickable favorite control, not nearby captions."""
+    out: List[str] = []
+    for key in ("text", "content-desc"):
+        value = node.attr.get(key, "").strip()
+        if value and value not in out:
+            out.append(value)
+    for child in node.children:
+        if child.actionable:
+            continue
+        for key in ("text", "content-desc"):
+            value = child.attr.get(key, "").strip()
+            if value and value not in out:
+                out.append(value)
+    return out
+
+
+def favorite_state(node: Optional[Node]) -> str:
+    """Tri-state favorite evidence from a complete favorite-control label.
+
+    Returns ``saved`` / ``unsaved`` / ``unknown``. The node must be clickable and at
+    least one of its own or direct non-actionable child labels must fully match a
+    favorite pattern such as ``未收藏`` or ``未选中，收藏25，按钮``. Bare ``未选中``,
+    ``已选中``, follow/like labels, caption text, counts, ``checked`` and ``selected``
+    stay unknown. This helper never clicks.
+    """
+    if node is None or not node.flag("clickable") or not node.flag("enabled") or node.area <= 0:
+        return "unknown"
+    saved = False
+    unsaved = False
+    for label in _favorite_control_labels(node):
+        if _FAVORITE_SAVED.fullmatch(label):
+            saved = True
+        elif _FAVORITE_UNSAVED.fullmatch(label):
+            unsaved = True
+    if saved and unsaved:
+        return "unknown"
+    if saved:
+        return "saved"
+    if unsaved:
+        return "unsaved"
+    return "unknown"
 
 
 def back_a11y(expected_pkg: str = "", *, readback: bool = False) -> Dict:
