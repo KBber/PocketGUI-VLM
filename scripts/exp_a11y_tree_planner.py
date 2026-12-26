@@ -5,12 +5,11 @@ Standalone research script (`scripts/exp_a11y_tree_planner.py`).
 Strictly ZERO app-specific hardcoding:
   - No app package whitelists, no app-specific resource IDs, no fixed label whitelists,
     and no hardcoded step scripts.
-  - Generic Android Accessibility tree pruning: drops disabled/out-of-bounds/empty-container
-    nodes, assigns sequential IDs [0]..[N] with text/class/state/coordinates.
-  - Sends (goal + action history + numbered UI tree) to local pure-text llama-server
-    with `cache_prompt=False` and `temperature=0.0`, expecting a single-step JSON action:
+  - Coordinate-free compact tree pruning: drops disabled/out-of-bounds/empty-container
+    nodes, lists ONLY `[id] text | type | state` within a strict <=500-token budget.
+  - Hard GBNF grammar locking output to the exact 5 single-step JSON actions:
       click(id) | type(id, text) | swipe_up | back | done
-  - Executes via existing `a11y_bridge` (and generic ADBKeyBoard broadcast for `type`).
+  - Executes via existing `a11y_bridge` (and generic ADBKeyBoard + Enter for `type`).
 """
 
 import argparse
@@ -34,6 +33,24 @@ from llm_client import DEFAULT_BASE_URL, chat, health  # noqa: E402
 from ui_tree import Node, adb, foreground_package, parse  # noqa: E402
 
 
+_CLASS_SHORT = {
+    "TextView": "Text",
+    "ImageView": "Img",
+    "ImageButton": "ImgBtn",
+    "Button": "Btn",
+    "EditText": "Input",
+    "LinearLayout": "Box",
+    "RelativeLayout": "Box",
+    "FrameLayout": "Box",
+    "ViewGroup": "Box",
+    "CheckBox": "Chk",
+    "Switch": "Sw",
+    "RadioButton": "Radio",
+    "SeekBar": "Bar",
+    "ActionBar$Tab": "Tab",
+}
+
+
 @dataclass
 class IndexedElement:
     idx: int
@@ -42,14 +59,13 @@ class IndexedElement:
     label: str
     primary_label: str
     flags: Tuple[str, ...]
-    center: Tuple[int, int]
     bounds: Tuple[int, int, int, int]
     interactive: bool
 
 
-def _clean_text(s: str, limit: int = 48) -> str:
+def _clean_text(s: str, limit: int = 24) -> str:
     s = " ".join(str(s or "").split())
-    return s[:limit] + ("..." if len(s) > limit else "")
+    return s[:limit] + ("…" if len(s) > limit else "")
 
 
 def _is_interactive(n: Node) -> bool:
@@ -84,7 +100,7 @@ def _node_flags(n: Node, interactive: bool) -> Tuple[str, ...]:
     if n.flag("scrollable"):
         flags.append("scr")
     if not interactive:
-        flags.append("text")
+        flags.append("txt")
     return tuple(flags)
 
 
@@ -92,9 +108,9 @@ def prune_ui_tree(
     nodes: Sequence[Node],
     width: int,
     height: int,
-    max_nodes: int = 90,
+    max_nodes: int = 40,
 ) -> List[IndexedElement]:
-    """Generic, app-agnostic UI tree pruner returning numbered elements [0]..[N]."""
+    """Generic, app-agnostic UI tree pruner returning numbered elements [0]..[N] (no coords in prompt)."""
     kept: List[Tuple[bool, Tuple[int, int, int, int], IndexedElement]] = []
     seen = set()
 
@@ -115,25 +131,24 @@ def prune_ui_tree(
             if not raw_labels and own_hint:
                 raw_labels = [own_hint]
             primary = raw_labels[0] if raw_labels else ""
-            joined = " | ".join(raw_labels[:3])
-            # Drop completely unlabeled non-editable generic containers
+            joined = "/".join(raw_labels[:2])
             if not joined and "EditText" not in n.attr.get("class", ""):
                 continue
         else:
-            # Keep standalone readable text/desc nodes (not already folded into an interactive ancestor)
             own = own_text or own_desc
             if not own or _has_interactive_ancestor(n):
                 continue
             primary = own
             joined = own
 
-        label_clean = _clean_text(joined, limit=48)
+        label_clean = _clean_text(joined, limit=24)
         sig = (interactive, label_clean, n.bounds)
         if sig in seen:
             continue
         seen.add(sig)
 
-        cls_short = n.attr.get("class", "").split(".")[-1] or "View"
+        raw_cls = n.attr.get("class", "").split(".")[-1] or "View"
+        cls_short = _CLASS_SHORT.get(raw_cls, raw_cls[:8])
         elem = IndexedElement(
             idx=0,
             node=n,
@@ -141,13 +156,11 @@ def prune_ui_tree(
             label=label_clean,
             primary_label=primary,
             flags=_node_flags(n, interactive),
-            center=(cx, cy),
             bounds=n.bounds,
             interactive=interactive,
         )
         kept.append((interactive, (n.bounds[1], n.bounds[0], n.bounds[3], n.bounds[2]), elem))
 
-    # Sort spatially top-to-bottom, left-to-right; if exceeding max_nodes, prioritize interactive items
     if len(kept) > max_nodes:
         inter = [k for k in kept if k[0]]
         texts = [k for k in kept if not k[0]]
@@ -166,15 +179,14 @@ def prune_ui_tree(
     return out
 
 
-def format_tree_lines(elements: Sequence[IndexedElement]) -> str:
-    lines: List[str] = []
-    for el in elements:
-        flag_str = ",".join(el.flags)
-        x1, y1, x2, y2 = el.bounds
-        lines.append(
-            f'[{el.idx}] {el.cls_short} "{el.label}" ({flag_str}) @({el.center[0]},{el.center[1]}) [{x1},{y1},{x2},{y2}]'
-        )
-    return "\n".join(lines) if lines else "(空控件树)"
+def format_element_line(el: IndexedElement) -> str:
+    """Coordinate-free compact format: `[id] text | type | state`."""
+    return f"[{el.idx}] {el.label}|{el.cls_short}|{','.join(el.flags)}"
+
+
+def estimate_tokens(text: str) -> int:
+    """Conservative token estimate calibrated on Qwen2.5 tokenizer for compact CN/ASCII UI trees."""
+    return math.ceil(len(text) * 0.72)
 
 
 def tree_signature(elements: Sequence[IndexedElement], pkg: str) -> str:
@@ -187,36 +199,69 @@ def build_planner_prompt(
     pkg: str,
     history: Sequence[str],
     elements: Sequence[IndexedElement],
-) -> str:
-    hist_str = "\n".join(history[-8:]) if history else "(无)"
-    tree_str = format_tree_lines(elements)
-    return (
-        "你是安卓手机通用界面操作规划助手。请根据用户目标、历史动作和当前屏幕编号控件树，决定下一步要执行的唯一动作。\n"
-        "可用动作（仅允许以下 5 种单步 JSON）：\n"
-        '- {"action": "click", "id": 整数编号}\n'
-        '- {"action": "type", "id": 整数编号, "text": "输入文本"}\n'
-        '- {"action": "swipe_up"}\n'
-        '- {"action": "back"}\n'
-        '- {"action": "done", "result": "结果简述"}\n'
-        "规则：\n"
-        "1. 只输出一行合法 JSON，不要输出思考过程、解释或 Markdown 代码块。\n"
-        "2. click 和 type 的 id 必须是当前编号控件树中存在的整数编号。\n"
-        "3. 若目标已完成或已看到目标信息，输出 done 并在 result 中简要写明结果。\n\n"
-        f"用户目标：{goal}\n"
-        f"当前前台包名：{pkg or 'unknown'}\n"
-        f"历史动作：\n{hist_str}\n"
-        f"当前屏幕编号控件树（共 {len(elements)} 项）：\n{tree_str}\n"
-        "请输出下一步 JSON 动作："
+    max_prompt_tokens: int = 500,
+) -> Tuple[str, List[IndexedElement]]:
+    """Build coordinate-free prompt strictly bounded within `max_prompt_tokens`."""
+    hist_str = "; ".join(history[-5:]) if history else "无"
+    header = (
+        "安卓界面规划。根据目标、历史和编号控件树，输出唯一单步JSON动作：\n"
+        '{"action":"click","id":n} | {"action":"type","id":n,"text":"词"}(输入并回车) | '
+        '{"action":"swipe_up"} | {"action":"back"} | {"action":"done","result":"结果"}\n'
+        f"目标:{goal}\n"
+        f"包:{pkg or '?'}\n"
+        f"历史:{hist_str}\n"
+        "控件:\n"
     )
+    footer = "\n动作JSON:"
+
+    kept_elems: List[IndexedElement] = []
+    lines: List[str] = []
+    base_len = len(header) + len(footer)
+    cur_len = base_len
+
+    for el in elements:
+        line = format_element_line(el)
+        add_len = len(line) + (1 if lines else 0)
+        if estimate_tokens("x" * (cur_len + add_len)) > max_prompt_tokens and kept_elems:
+            break
+        kept_elems.append(el)
+        lines.append(line)
+        cur_len += add_len
+
+    tree_str = "\n".join(lines) if lines else "(空)"
+    return header + tree_str + footer, kept_elems
 
 
-def estimate_tokens(text: str) -> int:
-    """Rough conservative token estimate for mixed Chinese/ASCII prompt text."""
-    return math.ceil(len(text) * 0.85)
+def build_action_grammar(num_elements: int) -> str:
+    """GBNF grammar physically locking output to the 5 valid JSON actions and valid element IDs."""
+    if num_elements > 0:
+        id_choices = " | ".join(f'"{i}"' for i in range(num_elements))
+        click_rule = f'click ::= "{{\\"action\\":\\"click\\",\\"id\\":" validid "}}"'
+        type_rule = f'type ::= "{{\\"action\\":\\"type\\",\\"id\\":" validid ",\\"text\\":" string "}}"'
+        id_def = f"validid ::= {id_choices}"
+        root = "root ::= click | type | swipe | back | done"
+    else:
+        click_rule = ""
+        type_rule = ""
+        id_def = ""
+        root = "root ::= swipe | back | done"
+
+    parts = [
+        root,
+        click_rule,
+        type_rule,
+        'swipe ::= "{\\"action\\":\\"swipe_up\\"}"',
+        'back ::= "{\\"action\\":\\"back\\"}"',
+        'done ::= "{\\"action\\":\\"done\\",\\"result\\":" string "}"',
+        id_def,
+        'string ::= "\\"" char* "\\""',
+        'char ::= [^"\\\\\\x7f\\x00-\\x1f] | "\\\\" (["\\\\/bfnrt])',
+    ]
+    return "\n".join(p for p in parts if p)
 
 
 def parse_action(raw: str, num_elements: int) -> Dict[str, Any]:
-    """Parse single-step JSON action, explicitly distinguishing strict JSON vs wrapped vs invalid."""
+    """Parse single-step JSON action."""
     text = (raw or "").strip()
     format_status = "strict_json"
     candidate = text
@@ -225,23 +270,12 @@ def parse_action(raw: str, num_elements: int) -> Dict[str, Any]:
     try:
         obj = json.loads(candidate)
     except ValueError:
-        # Check common wrappers (<answer>...</answer> or ```json ... ```) to diagnose format issues
-        m_ans = re.search(r"<answer>\s*(\{.*?\})\s*</answer>", text, re.S)
-        m_fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.S)
         m_brace = re.search(r"\{[^{}]*\}", text, re.S)
-        if m_ans:
-            format_status = "wrapped_think_answer"
-            candidate = m_ans.group(1)
-        elif m_fence:
-            format_status = "wrapped_markdown"
-            candidate = m_fence.group(1)
-        elif m_brace:
-            format_status = "extra_text_around_json"
-            candidate = m_brace.group(0)
-        else:
+        if not m_brace:
             return {"ok": False, "format_status": "non_json", "error": "format_error:non_json", "action": None}
+        format_status = "extra_text_around_json"
         try:
-            obj = json.loads(candidate)
+            obj = json.loads(m_brace.group(0))
         except ValueError:
             return {"ok": False, "format_status": format_status, "error": "format_error:invalid_json", "action": None}
 
@@ -250,46 +284,18 @@ def parse_action(raw: str, num_elements: int) -> Dict[str, Any]:
 
     act = obj.get("action")
     if act not in ("click", "type", "swipe_up", "back", "done"):
-        return {
-            "ok": False,
-            "format_status": format_status,
-            "error": f"format_error:unknown_action({act!r})",
-            "action": obj,
-        }
+        return {"ok": False, "format_status": format_status, "error": f"format_error:unknown_action({act!r})", "action": obj}
 
     if act in ("click", "type"):
         cid = obj.get("id")
         if type(cid) is not int:
-            # Common failure on VLM-trained weights: outputting `point` instead of `id`
-            if "point" in obj:
-                return {
-                    "ok": False,
-                    "format_status": format_status,
-                    "error": "format_error:point_instead_of_id",
-                    "action": obj,
-                }
-            return {
-                "ok": False,
-                "format_status": format_status,
-                "error": f"format_error:invalid_id_type({cid!r})",
-                "action": obj,
-            }
+            return {"ok": False, "format_status": format_status, "error": f"format_error:invalid_id_type({cid!r})", "action": obj}
         if not (0 <= cid < num_elements):
-            return {
-                "ok": False,
-                "format_status": format_status,
-                "error": f"wrong_id:out_of_range({cid},n={num_elements})",
-                "action": obj,
-            }
+            return {"ok": False, "format_status": format_status, "error": f"wrong_id:out_of_range({cid},n={num_elements})", "action": obj}
         if act == "type":
             val = obj.get("text")
             if not isinstance(val, str) or not val.strip():
-                return {
-                    "ok": False,
-                    "format_status": format_status,
-                    "error": "format_error:missing_type_text",
-                    "action": obj,
-                }
+                return {"ok": False, "format_status": format_status, "error": "format_error:missing_type_text", "action": obj}
 
     return {"ok": True, "format_status": format_status, "error": None, "action": obj}
 
@@ -306,8 +312,8 @@ def _find_adb_keyboard_ime() -> Optional[str]:
     return None
 
 
-def _input_text_generic(text: str) -> Tuple[bool, str]:
-    """Generic text injection via ADBKeyBoard (Unicode) or ASCII input, restoring original IME."""
+def _input_text_generic(text: str, submit_enter: bool = True) -> Tuple[bool, str]:
+    """Generic text injection via ADBKeyBoard (Unicode) or ASCII input, plus Enter submit."""
     q = text.strip()
     if not q:
         return False, "empty_text"
@@ -336,10 +342,14 @@ def _input_text_generic(text: str) -> Tuple[bool, str]:
                     adb("shell", "ime", "set", orig_ime, timeout=8)
                 except Exception:
                     pass
-        return True, "adb_keyboard_b64"
+        if submit_enter:
+            adb("shell", "input", "keyevent", "66", timeout=8)
+        return True, "adb_keyboard_b64+enter" if submit_enter else "adb_keyboard_b64"
     if q.isascii():
         adb("shell", "input", "text", q.replace(" ", "%s"), timeout=8)
-        return True, "ascii_input"
+        if submit_enter:
+            adb("shell", "input", "keyevent", "66", timeout=8)
+        return True, "ascii+enter" if submit_enter else "ascii"
     return False, "chinese_input_requires_adbkeyboard"
 
 
@@ -351,13 +361,13 @@ def execute_action(
     """Execute one parsed action strictly via generic `a11y_bridge` (zero app hardcoding)."""
     act = action["action"]
     if act == "done":
-        return {"ok": True, "detail": "done", "result": action.get("result", "")}
+        return {"ok": True, "detail": f"done({action.get('result', '')})", "result": action.get("result", "")}
 
     if act == "back":
         res = a11y_bridge.back(package=pkg or None, readback=False)
         return {
             "ok": bool(res.get("ok") and res.get("performed")),
-            "detail": f"back:ok={res.get('ok')},performed={res.get('performed')},changed={res.get('changed')},err={res.get('error')}",
+            "detail": f"back:ok={res.get('ok')},chg={res.get('changed')},err={res.get('error')}",
             "bridge": res,
         }
 
@@ -365,7 +375,7 @@ def execute_action(
         res = a11y_bridge.scroll(pkg, "forward", readback=False)
         return {
             "ok": bool(res.get("ok") and res.get("performed")),
-            "detail": f"swipe_up:ok={res.get('ok')},performed={res.get('performed')},changed={res.get('changed')},err={res.get('error')}",
+            "detail": f"swipe_up:ok={res.get('ok')},chg={res.get('changed')},err={res.get('error')}",
             "bridge": res,
         }
 
@@ -375,18 +385,17 @@ def execute_action(
         res = a11y_bridge.click(target_pkg, el.primary_label, el.bounds, readback=False)
         return {
             "ok": bool(res.get("ok") and res.get("performed")),
-            "detail": f"click[{el.idx} '{el.label[:20]}']:ok={res.get('ok')},performed={res.get('performed')},changed={res.get('changed')},err={res.get('error')}",
+            "detail": f"click[{el.idx} '{el.label[:16]}']:ok={res.get('ok')},chg={res.get('changed')},err={res.get('error')}",
             "bridge": res,
         }
 
     if act == "type":
-        # Focus target element via a11y_bridge, then input text via generic IME
         res = a11y_bridge.click(target_pkg, el.primary_label, el.bounds, readback=False)
         time.sleep(0.4)
-        ok_in, mode = _input_text_generic(action["text"])
+        ok_in, mode = _input_text_generic(action["text"], submit_enter=True)
         return {
             "ok": bool(ok_in),
-            "detail": f"type[{el.idx} '{action['text']}']:focus_ok={res.get('ok')},focus_err={res.get('error')},input={ok_in}({mode})",
+            "detail": f"type[{el.idx} '{action['text']}']:foc={res.get('ok')},in={ok_in}({mode})",
             "bridge": res,
         }
 
@@ -398,13 +407,14 @@ def run_task_loop(
     *,
     base_url: str,
     max_steps: int = 10,
-    max_nodes: int = 90,
+    max_nodes: int = 40,
+    max_prompt_tokens: int = 500,
+    use_grammar: bool = True,
     width: int = 1080,
     height: int = 2400,
-    max_tokens: int = 160,
-    timeout: float = 90.0,
-    settle_s: float = 1.5,
-    strict_only: bool = False,
+    max_tokens: int = 64,
+    timeout: float = 60.0,
+    settle_s: float = 1.6,
 ) -> Dict[str, Any]:
     """Run zero-shot generic A11y numbered tree planner for up to `max_steps` steps."""
     t_start = time.perf_counter()
@@ -418,11 +428,13 @@ def run_task_loop(
         xml = a11y_bridge.dump_xml(retries=3, windows="active", fresh=True)
         raw_nodes = parse(xml or "")
         pkg = foreground_package(raw_nodes) or ""
-        elements = prune_ui_tree(raw_nodes, width, height, max_nodes=max_nodes)
+        pruned_all = prune_ui_tree(raw_nodes, width, height, max_nodes=max_nodes)
+        prompt, elements = build_planner_prompt(
+            goal, pkg, history, pruned_all, max_prompt_tokens=max_prompt_tokens
+        )
         sig_before = tree_signature(elements, pkg)
-
-        prompt = build_planner_prompt(goal, pkg, history, elements)
         est_tok = estimate_tokens(prompt)
+        grammar = build_action_grammar(len(elements)) if use_grammar else None
 
         t0 = time.perf_counter()
         raw_out = ""
@@ -431,7 +443,7 @@ def run_task_loop(
         try:
             raw_out, timings, _ = chat(
                 messages=[{"role": "user", "content": prompt}],
-                grammar=None,
+                grammar=grammar,
                 max_tokens=max_tokens,
                 temperature=0.0,
                 cache_prompt=False,
@@ -448,22 +460,13 @@ def run_task_loop(
             else parse_action(raw_out, len(elements))
         )
 
-        # Optionally reject wrapped JSON if strict_only is enabled
-        if strict_only and parsed["ok"] and parsed["format_status"] != "strict_json":
-            parsed = {
-                "ok": False,
-                "format_status": parsed["format_status"],
-                "error": f"format_error:{parsed['format_status']}",
-                "action": parsed["action"],
-            }
-
         exec_res: Dict[str, Any] = {"ok": False, "detail": "not_executed"}
         root_cause = "ok"
         sig_after = sig_before
 
         if not parsed["ok"]:
             root_cause = str(parsed["error"])
-            history.append(f"步骤{step}: 输出无效 ({root_cause})")
+            history.append(f"{step}:err({root_cause[:18]})")
         else:
             act = parsed["action"]
             act_key = json.dumps(act, ensure_ascii=False, sort_keys=True)
@@ -478,8 +481,7 @@ def run_task_loop(
             if act["action"] == "done":
                 status = "done"
                 final_result = str(act.get("result", ""))
-                root_cause = "ok" if parsed["format_status"] == "strict_json" else f"format_warn:{parsed['format_status']}"
-                history.append(f"步骤{step}: done({final_result})")
+                history.append(f"{step}:done")
             else:
                 time.sleep(settle_s)
                 after_nodes = parse(a11y_bridge.dump_xml(retries=2, windows="active", fresh=True) or "")
@@ -494,13 +496,14 @@ def run_task_loop(
                     root_cause = f"exec_failed:{exec_res['detail']}"
                 elif not ui_changed:
                     root_cause = "no_ui_change"
-                elif parsed["format_status"] != "strict_json":
-                    root_cause = f"format_warn:{parsed['format_status']}"
 
-                history.append(
-                    f"步骤{step}: {act_key} -> {'成功' if exec_res['ok'] else '失败'}({exec_res['detail']})"
-                    + ("" if ui_changed else " [界面未变化]")
+                short_act = (
+                    f"click({act['id']}:{elements[act['id']].label[:8]})"
+                    if act["action"] == "click"
+                    else (f"type({act['id']},{act['text'][:8]})" if act["action"] == "type" else act["action"])
                 )
+                hist_tag = "ok" if (exec_res["ok"] and ui_changed) else ("no_chg" if exec_res["ok"] else "fail")
+                history.append(f"{step}:{short_act}->{hist_tag}")
 
         step_rec = {
             "step": step,
@@ -526,7 +529,7 @@ def run_task_loop(
         print(
             f"[Step {step:2d}/{max_steps}] pkg={pkg} nodes={len(raw_nodes)}->{len(elements)} "
             f"tok~{est_tok}(real={timings.get('prompt_n')}) {wall_ms:.0f}ms | "
-            f"raw={raw_out.strip()[:80]!r} | exec={exec_res['detail'][:60]} | cause={root_cause}",
+            f"raw={raw_out.strip()[:70]!r} | exec={exec_res['detail'][:55]} | cause={root_cause}",
             flush=True,
         )
         if status == "done":
@@ -539,6 +542,8 @@ def run_task_loop(
         "final_result": final_result,
         "steps_taken": len(steps_log),
         "max_steps": max_steps,
+        "max_prompt_tokens": max_prompt_tokens,
+        "use_grammar": use_grammar,
         "total_ms": total_ms,
         "steps": steps_log,
     }
@@ -549,13 +554,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--goal", required=True, help="Natural language task goal")
     p.add_argument("--base-url", default=DEFAULT_BASE_URL, help="Local llama-server URL")
     p.add_argument("--max-steps", type=int, default=10, help="Max planning steps")
-    p.add_argument("--max-nodes", type=int, default=90, help="Max pruned UI elements per step")
+    p.add_argument("--max-nodes", type=int, default=40, help="Max pruned UI elements per step")
+    p.add_argument("--max-prompt-tokens", type=int, default=500, help="Token budget ceiling for prompt")
+    p.add_argument("--no-grammar", action="store_true", help="Disable GBNF action grammar")
     p.add_argument("--width", type=int, default=1080)
     p.add_argument("--height", type=int, default=2400)
-    p.add_argument("--max-tokens", type=int, default=160)
-    p.add_argument("--timeout", type=float, default=90.0)
-    p.add_argument("--settle-s", type=float, default=1.5)
-    p.add_argument("--strict-only", action="store_true", help="Reject wrapped JSON (e.g. markdown/<answer>)")
+    p.add_argument("--max-tokens", type=int, default=64)
+    p.add_argument("--timeout", type=float, default=60.0)
+    p.add_argument("--settle-s", type=float, default=1.6)
     p.add_argument("--dump-only", action="store_true", help="Dump and prune current screen once without calling LLM")
     p.add_argument("--out", type=Path, default=None, help="Optional JSON output path for step log")
     args = p.parse_args(argv)
@@ -564,10 +570,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         xml = a11y_bridge.dump_xml(retries=2, windows="active", fresh=True)
         raw_nodes = parse(xml or "")
         pkg = foreground_package(raw_nodes) or ""
-        elems = prune_ui_tree(raw_nodes, args.width, args.height, max_nodes=args.max_nodes)
-        prompt = build_planner_prompt(args.goal, pkg, [], elems)
-        print(f"pkg={pkg} raw_nodes={len(raw_nodes)} pruned={len(elems)} chars={len(prompt)} est_tokens={estimate_tokens(prompt)}")
-        print(format_tree_lines(elems))
+        pruned_all = prune_ui_tree(raw_nodes, args.width, args.height, max_nodes=args.max_nodes)
+        prompt, kept = build_planner_prompt(
+            args.goal, pkg, [], pruned_all, max_prompt_tokens=args.max_prompt_tokens
+        )
+        print(f"pkg={pkg} raw={len(raw_nodes)} pruned={len(kept)}/{len(pruned_all)} chars={len(prompt)} est_tokens={estimate_tokens(prompt)}")
+        print(prompt)
         return 0
 
     ok, msg = health(args.base_url)
@@ -579,12 +587,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         base_url=args.base_url,
         max_steps=args.max_steps,
         max_nodes=args.max_nodes,
+        max_prompt_tokens=args.max_prompt_tokens,
+        use_grammar=not args.no_grammar,
         width=args.width,
         height=args.height,
         max_tokens=args.max_tokens,
         timeout=args.timeout,
         settle_s=args.settle_s,
-        strict_only=args.strict_only,
     )
     if args.out is not None:
         args.out.parent.mkdir(parents=True, exist_ok=True)
