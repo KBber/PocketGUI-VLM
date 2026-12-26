@@ -311,3 +311,44 @@
 
 - **4. Colab 训练入口（[scripts/run_b04_planner.py](../scripts/run_b04_planner.py)）**：面向 Colab L4 (`bfloat16`, `ms-swift 4.x --tuner_type lora`)，内置 `assert_clean_base_model` 护栏严禁使用 `VL`/`pocketgui` 视觉权重；默认从干净原版 `Qwen/Qwen2.5-3B-Instruct` 起训并导出 `pocketgui-planner-3b-q4_0.gguf`，支持 `--model-size 1.5b` 从 `Qwen/Qwen2.5-1.5B-Instruct` 导出对照组 `pocketgui-planner-1.5b-q4_0.gguf`。
 - **5. 离线回归与回滚**：`tools\start.cmd` 通过；`py_compile` 全部通过；新增 [tests/test_b04_planner.py](../tests/test_b04_planner.py) 7/7 通过；全量 `python -X utf8 -m unittest discover -s tests` 共 `242` 项（`241` 通过，`1` 项缺本地 `ui.xml` 跳过）；`git diff --check origin/main HEAD` 通过。回滚可按相反顺序 `git revert` 本日志提交与 `2d715d4f055a3912d8a7731869f0c7154e5d39e1`。当前停下等待人工审阅上述 6 条样本与清单，确认后再上 Colab L4 启动训练。
+
+### 2026-12-26 18:55 +08:00｜Antigravity｜B04-Planner 第二阶段：Colab L4 满载训练导出 `pocketgui-planner-3b-q4_0.gguf` + 小米 13 OpenCL 真机双任务对比实测｜任务 1 破零 3 步跑通，任务 2 定位 `premature_done` 根因（L4 与手机均已释放）
+
+- **基线与边界**：`feat/antigravity-vlm` 已对齐最新 `origin/main`（`2607659`）；本轮通用前端回退与 L4 GPU 调优提交 `b9b020b88e233ee4e26df388d3621c3f54a016cb`，本日志另提交，比较链接 [feat/antigravity-vlm → main](https://github.com/KBber/PocketGUI-VLM/compare/main...feat/antigravity-vlm?expand=1)。严守主线隔离：未改动 `social_agent.py`、`hybrid_agent.py`、`hybrid_intent.py`、`android/` 或 `log.md`，`--use-llm` 保持关闭，未更换主线默认权重，不提交 `.gguf`/大体积 `.jsonl`。
+- **1. Colab NVIDIA L4 GPU 加速训练与 `Q4_0` 量化导出（L4 实例已释放，剩余活跃实例 0）**：
+  - **硬件与环境**：Colab `NVIDIA L4 (22.03 GiB VRAM, 12 vCPU)`，`PyTorch 2.14.1+cu130`，`ms-swift 4.6.2`，`bfloat16`，`USE_HF=1 HF_XET_HIGH_PERFORMANCE=1`。
+  - **干净基座与数据校验**：严格从干净原版 `Qwen/Qwen2.5-3B-Instruct` 起训（绝不使用视觉 SFT 权重），云端由 `scripts/build_b04_planner_data.py` 基于 `ckg/AndroidControlParsed-20k` 复现 `train=3,860 / val=300`（`gates_passed=true`, `leakage_hits=0`, 与 [data/b04_planner_manifest.json](../data/b04_planner_manifest.json) 分布 100% 一致）。
+  - **GPU 满载加速调优**：`--tuner_type lora --lora_rank 16 --lora_alpha 32 --target_modules all-linear --attn_impl sdpa --gradient_checkpointing false --max_length 640 --per_device_train_batch_size 4 --per_device_eval_batch_size 8 --gradient_accumulation_steps 4 --dataloader_num_workers 4 --learning_rate 1e-4 --num_train_epochs 3 --eval_steps 120 --save_steps 120 --load_best_model_at_end true --metric_for_best_model eval_loss`（注：先试 `bs=8` 关 gradient checkpointing 仅超显存 114 MiB，切为 `bs=4×ga=4` + `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` 后等效 batch 保持 16 且全程稳定零 OOM）。
+  - **算力与收敛曲线**：L4 GPU 利用率持续 **`96%–100%`**（显存 `15.84–16.33 / 22.03 GiB`，均速 `2.84 s/it`），3 epochs（726 步）总训练耗时 **`35m 5s`**，总计消耗约 **`2.36 CU`**（启动前 `367.74 CU` → 释放后 `365.38 CU`）：
+    - Step 120 (ep 0.50)：`eval_loss = 0.1267`，`eval_token_acc = 95.53%`
+    - Step 240 (ep 0.99)：`eval_loss = 0.1011`，`eval_token_acc = 96.57%`
+    - Step 360 (ep 1.49)：`eval_loss = 0.09591`，`eval_token_acc = 96.81%`
+    - **Step 480 (ep 1.99，自动锁定最优)**：**`eval_loss = 0.08941`**，`eval_token_acc = 96.87%`
+    - Step 600 (ep 2.48)：`eval_loss = 0.09187`，`eval_token_acc = 96.93%`
+    - Step 726 (ep 3.00)：`eval_loss = 0.09239`，`eval_token_acc = 97.17%`
+  - **合并量化产物**：自动选取最低 `eval_loss` 的 `checkpoint-480` 合并 LoRA → FP16 GGUF（`5,886.42 MiB`）→ `llama-quantize Q4_0`（耗时 `16.3 s`）导出 **`pocketgui-planner-3b-q4_0.gguf`**（`1,738.41 MiB` / `1,822,857,952 bytes`, `4.71 BPW`），云端、本机与小米 13 三端 `sha256sum` 均为 `8bee975e59c932114ffe448d995508e3eedd601ade55b5ac6c0b34f939438de0`（本机归档于 gitignored `eval_logs/b04_planner_artifacts/`，校验完毕后立即删除 Colab L4 实例）。
+- **2. 小米 13 Adreno 740 OpenCL 真机实测与基线对比（`fuxi` / 1080×2400）**：
+  - **推理服务配置**：`scripts/start_phone_server.py --backend opencl --model pocketgui-planner-3b-q4_0.gguf --no-mmproj -ngl 99 -t 4 -c 2048 -np 1 --port 18084`（`16.50 s` 就绪，`PID=9380`，初始 `VmRSS=598.6 MB`，全程峰值 **`VmHWM=657.8 MB`**，收尾 `VmRSS=317.9 MB`；前端推理 `temperature=0.0, cache_prompt=False, max_prompt_tokens=500, clk/edt GBNF=ON`，零 App 硬编码；原始日志留本地 `eval_logs/b04_planner_x13_20261226/`）。
+  - **同口径跨版本对比**：
+
+| 实验版本 | 模型与后端 | 提示与约束 | 峰值 `VmHWM` | 单步耗时 | 任务 1（设置查 OS 版本） | 任务 2（抖音搜“端侧大模型”收藏） |
+| :--- | :--- | :--- | :---: | :---: | :--- | :--- |
+| 零样本 v1 | `pocketgui-3b-q4_0` CPU `-t 4` | 含坐标 `808–2000+` tok，无 GBNF | `3377.2 MB` | `20.4–90s+` | 失败 `10/10` (`416.2s`, 蓝牙循环) | 失败 `10/10` (多步 90s 超时) |
+| 零样本 v2-A | 原版 `qwen2.5-1.5b` CPU `-t 4` | 无坐标 `≤500` tok + 5 动作 GBNF | `2074.4 MB` | `3.7–5.3s` | 失败 `10/10` (`id=0` 塌缩) | 失败 `10/10` (`id=0` 塌缩) |
+| 零样本 v2-B | `pocketgui-3b-q4_0` OpenCL `-ngl 99` | 无坐标 `≤500` tok + 5 动作 GBNF | `805.9 MB` | `6.9–14.7s` | 失败 `10/10` (蓝牙 `ambiguous`) | 失败 `10/10` (进抖音后卡直播弹幕) |
+| **B04-Planner 3B** | **`pocketgui-planner-3b-q4_0` OpenCL `-ngl 99`** | **无坐标 `≤500` tok + 精细 `clk/edt` GBNF + 导航优先剪枝 + 历史差分** | **`657.8 MB`** | **`8.8–14.9s`** | **成功 `3/10` (`45.6s`, 准确读出 `3.0.310.0` 并 `done`)** | 未达成（见下方 3 轮诊断：`stale_control`/`premature_done`） |
+
+  - **任务 1 实测明细（冷桌面 → 打开设置，查看手机的 OS 版本号并结束，`status="done"`, 3 步, `45.6 s`, 零格式错）**：
+    1. `Step 1`: `com.miui.home` (`nodes=55->18, clk=14, edt=0, real=412 tok, 14.29s`) → `{"action":"click","id":12}`（`设置`）→ `changed`, `ok`
+    2. `Step 2`: `com.android.settings` (`nodes=90->12, clk=12, edt=0, real=349 tok, 11.91s`) → `{"action":"click","id":4}`（`我的设备`）→ `changed`, `ok`
+    3. `Step 3`: `com.android.settings` (`nodes=61->12, clk=7, edt=0, real=387 tok, 14.91s`) → **`{"action":"done","result":"3.0.310.0"}`**（准确读出真机 HyperOS 版本号并正常终止）
+  - **任务 2 实测明细与根因剖析（冷桌面 → 打开抖音，搜索“端侧大模型”，点进第一条相关视频并收藏后结束，均未真实完成收藏）**：
+    - **Run 1（原始纯 `a11y_bridge` 无手势回退，`task2_douyin.json`，`10/10` 超步 `152.8s`）**：Step 1 `com.miui.home` `click(13:'搜索')` → Step 2 `com.android.quicksearchbox` `click(9:'抖音')` 2 步跨页启动抖音 → **Step 3 在抖音首页一击精准选中顶部 `click(9:'搜索')`**，但因 14.3s 推理期间动态视频流控件微变被 `a11y_bridge.click` 判 `stale_control` 拒点；Step 4 模型见历史 `error(stale_control)` 后主动输出 `swipe_up` 脱困，又连续 7 步被 `a11y_bridge.scroll` 判 `ambiguous_target` 拒滑。
+    - **通用前端零硬编码修复（合入 `b9b020b`）**：① 为 `execute_action` 补充 `a11y_bridge` 失败时的通用 ADB 手势回退（`click`/`type` 聚焦→中心点 `adb input tap`，`swipe_up`→屏幕中线 `adb input swipe`，`back`→`keyevent 4`）；② 底栏导航几何区从 `0.86H` 放宽至 `0.78H`，防止桌面搜索条（`0.81–0.85H`）被顶部天气文本挤出 500 token 预算；③ 统一 `sig_before`/`sig_after` 为完整剪枝树签名，修复页面未变误报 `changed`；④ 增加 3 次通用空树转场重抓（防止把 App 冷启动黑屏空树喂给模型）。
+    - **Run 2（补手势回退与 `0.78H` 后，`task2_douyin_v2.json`，5 步 `79.1s`，定性 `premature_done`）**：Step 1 `click(12:'搜索')` → Step 2 `type(15,"抖音")` 自动回车误跳 `com.android.browser` → **Step 3 在浏览器内自主点回 `quicksearchbox`** → **Step 4 点击 `click(9:'抖音')` 启动抖音** → Step 5 恰逢抖音冷启动瞬态空帧（`nodes=0`），模型过早输出 `done("completed")`。
+    - **Run 3（补 3 次空树转场重抓 + `settle_s=2.2`，`task2_douyin_v3.json`，5 步 `79.3s`，定性 `wrong_app_premature_done`）**：Step 1 `click(12:'搜索')` → Step 2 `type(15,"抖音")` 再次因自动回车进入 `com.android.browser` → Step 3 浏览器加载页 `swipe_up` → Step 4 点中浏览器里的 `视频` 按钮 → Step 5 误把浏览器内“视频”页当成完成输出 `done("视频")`。
+- **3. 设备收尾核验**：已通过 `start_phone_server.py --stop --port 18084` 停服并确认 `llama-server` 残留 `0`；`adb forward --remove-all` 后转发列表为空；`a11y_bridge.py disable` 后实测 `enabled_accessibility_services=null`、`accessibility_enabled=0`；强停设置/抖音/浏览器并恢复桌面 `com.miui.home/com.miui.home.launcher.Launcher`；收尾电量 **`85%`**（USB 供电）、温度 **`43.7°C`**。
+- **4. 离线回归、风险与下一步（B04-v2）**：
+  - **测试证据**：`cmd /c tools\start.cmd` 通过；`py_compile` 全部通过；[tests/test_b04_planner.py](../tests/test_b04_planner.py) 8/8 通过（新增通用 ADB 手势回退离线单测）；全量 `python -X utf8 -m unittest discover -s tests` 共 `243` 项（`242` 通过，`1` 项缺本地 `ui.xml` 跳过）；`git diff --check origin/main HEAD` 通过。
+  - **风险与回滚**：改动严格限定在独立实验脚本与单测（`scripts/exp_a11y_tree_planner.py`、`scripts/run_b04_planner.py`、`tests/test_b04_planner.py`），零影响主流程；回滚可按相反顺序 `git revert` 本日志提交与 `b9b020b88e233ee4e26df388d3621c3f54a016cb`。
+  - **下一步 B04-v2 数据与前端改进建议**：① 在系统全局搜索页训练样本中强化“已见目标 App 图标直接 `click`，禁止用 `type+回车` 误跳浏览器”以及“误入 `com.android.browser` 等非目标包立即 `back` 退出”；② 增加严格 `done` 负样本（空树、非目标 App、或未见目标态如 `已收藏` 时严禁输出 `done`）；③ 若需更低单步延迟（当前 OpenCL `~12–14s/step`），可加跑 `run_b04_planner.py --model-size 1.5b` 对照组对比速度与规划精度。
