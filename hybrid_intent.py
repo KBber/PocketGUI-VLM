@@ -259,12 +259,16 @@ _COUNTS = {ch: i for i, ch in enumerate("零一二三四五六七八九十")}
 _COUNTS["两"] = 2
 
 
+# Match a whole turn or the end of a social command, never arbitrary note text.
+_PAUSE = re.compile(r"(?:等等[,.。!?;、…]*)?先?(?:停一下|等一下|暂停)[,.。!?;、…]*$")
+
+
 def _social(text: str, *, asr: bool = False) -> Optional[Intent]:
     match = re.fullmatch(r"(?:打开|进入|去|上|在|到|点开)?(?:一下)?(抖音|小红书|b站|哔哩哔哩)(?:里|上)?[,。]?(.*)", text)
     if not match:
         return None
     app, rest = match.groups()
-    if _SOCIAL_STOP.search(rest):
+    if _SOCIAL_STOP.search(rest) or _PAUSE.search(rest):
         return Intent("cancelled", "negation_or_stop")
     if _SOCIAL_RISK.search(rest.replace(",", "").replace("。", "")) or _SOCIAL_APP.search(rest):
         return Intent("reject", "unsafe_social")
@@ -335,7 +339,7 @@ def route(utterance: Utterance, *, use_llm: bool = False,
         return Intent("clarify", "empty")
     if _UNSAFE.search(text):
         return Intent("reject", "unsafe")
-    if _NEGATION.search(text) or text in ("停", "停下", "打住", "撤回", "停一停", "先停"):
+    if _NEGATION.search(text) or _PAUSE.fullmatch(text) or text in ("停", "停下", "打住", "撤回", "停一停", "先停"):
         return Intent("cancelled", "negation_or_stop")
     if utterance.source == "asr":
         # Pause immediately after a navigation verb, never join separate actions.

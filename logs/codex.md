@@ -145,3 +145,10 @@ python hybrid_agent.py --asr-text "去小红书搜端侧大模型，点进相关
 |05|别收藏，cancelled|0|1508|
 
 两次 partial 不能计为未收藏。下一步检查小红书候选标题与详情正文前 73 字的证据差异，保留双重判断。停服、移除本轮转发，已核实桌面、原输入法及无障碍关闭。`tools/start.cmd` 通过，全量 `python -X utf8 -m unittest discover -s tests` 209 项，208 通过，1 项缺本地 ui.xml 跳过。暂存检查通过。
+
+## 2026-12-26 · Codex · 运行中撤回
+
+- `feat/codex-core` 快进至用户已合并的 `dc7b2b45ddc379df0aae9ca3d69218f22b4623e3`，与 897d8a1 文件树一致。本节所在提交仅补暂停语法及回归，可单独 revert。
+- 独立终稿及社媒句尾的「停一下」「等等先停一下」「等一下」「暂停」含标点变体进入 cancelled。沿用 SocialControl 锁，普通 reject 和非终稿不锁停。社媒句尾与暂停词完全重合时优先停。便签正文及普通主题中间词有对照测试。
+- 7 种表达 × 独立、抖音句尾、小红书句尾。模拟桥先返回一次，注入撤回终稿再送入正常命令，下一次返回被拦截，21 组桥调用计数均保持 1。未接设备，未加监听，未验证实时收音或中断已发出的动作。
+- `tools/start.cmd` 通过。虚拟环境 `python -X utf8 -m unittest discover -s tests -p test_hybrid_social.py` 24 项通过，`python -X utf8 -m unittest discover -s tests` 211 项中 210 项通过，缺本地 ui.xml 跳过 1 项。下一步由用户复核合并。
