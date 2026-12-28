@@ -404,3 +404,33 @@
 - **5. 离线回归测试与待触发 Colab L4 事项**：
   - **测试结果（零模型加载）**：[tests/test_b04_planner.py](../tests/test_b04_planner.py) **`14/14`** 通过；全量 `python -X utf8 -m unittest discover -s tests` 共 **`249`** 项（`248` 通过，`1` 项缺本地 `ui.xml` 跳过）；`eval/bench_b04_prefill_ablation.py --offline-only`、`eval/eval_b04_planner.py --dry-run`、`scripts/run_b04_planner.py --model-size 3b --dry-run` 均通过。
   - **等待用户提供并确认 Colab L4 后执行**：① 核实 GPU（NVIDIA L4）与环境；② 跑 `run_b04_planner.py --model-size 3b --epochs 2` 导出 `pocketgui-planner-v2-3b-q4_0.gguf`；③ 同环境重评 B04-v1 与 B04-v2（300 Val + 120 ID 扰动）并生成 `--compare` 报告；④ 跑 `bench_b04_prefill_ablation.py`（500/350/250 × cache_prompt × stable/unstable prefix）。
+
+### 2026-12-28 19:55 +08:00｜Antigravity｜B04-v2 3B Colab L4 正式训练、v1 vs v2 公平对照与 Prefill 消融完成
+
+- **执行环境与约束核验**：全程通过 `agy-colab-panel` 插件在 **Colab NVIDIA L4**（`23,034 MiB VRAM`、`12 vCPU`、`252.9 GB` 磁盘、`PyTorch 2.14.1+cu130`、`CUDA True`、`llama.cpp` L4 `sm_89` CUDA 编译）执行，本机零模型加载、零本地推理、零手机连接、未改 `main`/`log.md`/`android/`/Hybrid/社媒语音模块。`CU` 余额 `365.3814 → 363.2668`（训练 + 全量对照 + 消融总计消耗 **`2.11 CU`**）。
+- **1. 任务二：B04-v2 3B 训练曲线与权重溯源**：
+  - 基座：`Qwen/Qwen2.5-3B-Instruct`（干净文本基座），LoRA `r=16 / a=32`、`BF16`、`SDPA`、`bs4×ga4`、`lr=1e-4`、`2 Epochs`（500 步，`eval/save_steps=100`，`save_total_limit=6`），耗时 **`1,828.9 s`（30.5 min）**，显存峰值 `17.2–17.9 GiB`。
+  - 验证曲线（单调收敛无过拟合）：`Step 100` `eval_loss=0.1353`（`token_acc=95.27%`）→ `Step 200` `0.1188`（`95.69%`）→ `Step 300` `0.1128`（`96.14%`）→ `Step 400` `0.1126`（`95.99%`）→ **`Step 500` `0.109607`**（`96.14%`）。
+  - 严格按 `trainer_state.json`（SHA-256 `fe5dba4e...`）锁定最佳 **`checkpoint-500`**（adapter SHA-256 `3904beab...`），合并并量化导出独立产物 **`pocketgui-planner-v2-3b-q4_0.gguf`**（`1,738.41 MiB` / `1,822,857,952 bytes`，SHA-256 **`f8c8826c9e7f29ec3f7ecc4fd3ad264682547756e681c8247ae13980de616cf7`**）；未覆盖旧 B04-v1 权重（已归档至 HF `asas2026/PocketGUI-VLM-3B-GGUF` `b04_v1/pocketgui-planner-3b-q4_0.gguf`，SHA-256 `8bee975e...`）。
+- **2. 任务三：B04-v1 vs B04-v2 同环境公平对照（统一 300 Val + 120 ID 扰动，L4 CUDA，GBNF=ON，`temperature=0.0`，验证集 SHA-256 `08ad3142...`）**：
+  - **总表**：
+    - `Action Accuracy`：`59.67%` → **`65.67%`**（`+6.00 pp`，未达 ≥80% 建议目标）
+    - `Target Accuracy`：`54.02%` → **`56.90%`**（`+2.88 pp`，未达 ≥75% 建议目标）
+    - `Exact Action Match`：`46.00%` → **`54.67%`**（`+8.67 pp`，未达 ≥70% 建议目标）
+    - `False Done Rate`：`14.02%` → **`1.14%`**（`-12.88 pp`，**达标 ≤3% PASS**）
+    - `Recovery Accuracy (Exact)`：`14.29%` → **`57.14%`**（`+42.85 pp`）
+    - `ID 扰动 (n=120)`：v2 扰动前/后 Target Acc **`63.38% → 63.38%`（`0.00 pp`）**、Exact Match **`57.50% → 55.83%`（`-1.67 pp`）**（**达标 ≤10pp PASS**）
+  - **中英文分组（核心归因）**：
+    - **中文（n=105）**：Action `48.57% → 75.24%`（`+26.67 pp`）、Target **`60.38% → 81.13%`**（`+20.75 pp`）、Exact **`40.95% → 75.24%`**（`+34.29 pp`）、False Done **`22.11% → 0.00%`**（零误完成！）、Recovery `14.29% → 57.14%`；结合 ID 扰动零掉点，证实已具备真实中文控件树语义规划能力而非布局捷径。
+    - **英文（n=195，占验证集 65%）**：Action `65.64% → 60.51%`、Target `51.24% → 46.28%`、Exact `48.72% → 43.59%`（False Done `9.47% → 1.78%`）。未达总分 80/75/70% 的主要原因为：① v1 曾含 49 个原始 Episode 泄漏，v2 为 100% 零泄漏；② 中文系统 Prompt + 无坐标长树下，2,600 条英文 AndroidControl（2 epochs）仍未充分覆盖复杂英文指令与同名控件消歧。
+  - **5 类禁止提前 `done` 失败切片（v2 全线 0.00% False Done）**：
+    - `empty_tree` (n=9)：`11.11% / 0.00%` → **`0.00% / 100.00%`**
+    - `wrong_app` (n=11)：`9.09% / 0.00%` → **`0.00% / 18.18%`**（零误完成，但脱困动作仍偏保守）
+    - `search_incomplete` (n=6)：`83.33% / 16.67%` → **`0.00% / 100.00%`**
+    - `not_saved` (n=6)：`0.00% / 83.33%` → **`0.00% / 100.00%`**
+    - `consecutive_failures` (n=9)：`0.00% / 22.22%` → **`0.00% / 33.33%`**
+- **3. 任务四：Colab L4 Prefill & `cache_prompt` 消融（相对对比，不替代真机延迟验收）**：
+  - `500` 完整 Prompt + `stable` 前缀：`cache_prompt=off` `prompt_n=340.7 / prompt_ms P50=51.0 ms` → `cache_prompt=on` `cache_n=225.9`（66.3% 命中）`prompt_ms P50=27.6 ms`（**`1.85×` Prefill 加速**，输出一致性 `96.67%`，目标保留率 `100.0%`）。
+  - `stable` vs `unstable` 前缀（500 + `cache_on`）：`stable` 命中 `225.9` tok（重算 `114.8` tok，`27.6 ms`）；`unstable` 仅命中 `184.9` tok（重算 `155.8` tok，多算 35.7% Prefill token）。
+  - `350` 精简 Prompt + `cache_on`：`prompt_n=33.5`、`cache_n=198.4`（85.6% 命中，**`1.64×` Prefill 加速**，目标保留率 `100.0%`）；`250` 精简 Prompt 目标保留率降至 `75.0%`（`1.50×` 加速）。注：未用精简系统 Prompt 训练的 v2 权重在 350/250 下 decode token 略偏长，因此**当前即插即用最优配置为 `500 完整 Prompt + stable 前缀 + cache_prompt=on`**；若要启用 `350` 精简 Prompt，需在下一轮训练中对齐系统 Prompt。
+- **4. 待确认项**：`pocketgui-planner-v2-3b-q4_0.gguf`（`1,738.41 MiB`，SHA-256 `f8c8826c...`）当前位于活跃 Colab L4 实例 `/content/b04_planner_work/b04_v2_3b/artifacts/`，待用户确认是否先归档该 GGUF 或直接释放 L4 实例。
