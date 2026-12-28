@@ -9,6 +9,7 @@ import re
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from a11y_executor import favorite_state
+from a11y_identity import RelocateError, content_dict, require_same_content, snapshot_content
 from ui_tree import Node, foreground_package, parse
 
 _NOISE_TEXT = re.compile(
@@ -46,6 +47,14 @@ def _stable_label(node: Node) -> str:
     return _normalize_label(label) or label
 
 
+def _page_label(node: Node) -> str:
+    """Page signature labels exclude favorite/action chrome so a save flip is not a new page."""
+    label = _stable_label(node)
+    if not label or _ACTIONISH.search(label):
+        return ""
+    return label
+
+
 def page_signature(nodes: Sequence[Node], ignore_pkgs: Tuple[str, ...] = ("com.android.systemui",)) -> str:
     """Stable page signature that ignores counters, playback clocks and danmaku."""
     rows = []
@@ -56,7 +65,7 @@ def page_signature(nodes: Sequence[Node], ignore_pkgs: Tuple[str, ...] = ("com.a
             node.attr.get("package", ""),
             node.attr.get("class", ""),
             node.attr.get("resource-id", ""),
-            _stable_label(node),
+            _page_label(node),
             "1" if node.flag("clickable") else "0",
             "1" if node.flag("scrollable") else "0",
         ))
@@ -127,10 +136,11 @@ def _content_labels(nodes: Sequence[Node]) -> Tuple[str, ...]:
 
 
 def _chrome_labels(nodes: Sequence[Node]) -> Tuple[str, ...]:
+    """Navigation chrome only. Content titles are not treated as page identity."""
     labels = []
     for node in nodes:
         label = _stable_label(node)
-        if label and (label in _CHROME or not node.flag("clickable")):
+        if label and label in _CHROME:
             labels.append(label)
     return tuple(labels)
 
@@ -154,29 +164,49 @@ def state_diff(before: Sequence[Node], after: Sequence[Node], expected_pkg: str 
     content_after = _content_labels(after)
     chrome_before = _chrome_labels(before)
     chrome_after = _chrome_labels(after)
+    ident_before = snapshot_content(before, expected_pkg)
+    ident_after = snapshot_content(after, expected_pkg)
     kinds: List[str] = []
     if after_kind in ("empty_tree", "loading", "wrong_app"):
         kinds.append(after_kind)
-    if before_pkg and after_pkg and before_pkg != after_pkg:
-        kinds.append("page_changed")
-    elif after_kind == "ready" and chrome_before != chrome_after:
-        kinds.append("page_changed")
-    elif before_sig != after_sig and after_kind == "ready" and content_before == content_after:
-        kinds.append("page_changed")
-    if content_before != content_after and after_kind == "ready":
-        kinds.append("content_changed")
-    if text_before != text_after:
-        kinds.append("text_changed")
     flipped = False
     for key, state in fav_after.items():
         prev = fav_before.get(key)
         if prev in ("saved", "unsaved") and state in ("saved", "unsaved") and prev != state:
             flipped = True
-    if flipped:
-        kinds.append("favorite_flipped")
     selected_before = tuple(n.bounds for n in before if n.flag("selected"))
     selected_after = tuple(n.bounds for n in after if n.flag("selected"))
-    if selected_before != selected_after:
+    selection_flipped = selected_before != selected_after
+    text_changed = text_before != text_after
+    content_replaced = (
+        ident_before.known() and ident_after.known() and not ident_before.same_as(ident_after)
+    )
+    feed_changed = content_before != content_after and after_kind == "ready"
+    nav_changed = bool(before_pkg and after_pkg and before_pkg != after_pkg) or (
+        after_kind == "ready" and chrome_before != chrome_after
+    )
+    if nav_changed:
+        kinds.append("page_changed")
+    elif (
+        before_sig != after_sig
+        and after_kind == "ready"
+        and not flipped
+        and not selection_flipped
+        and not text_changed
+        and not feed_changed
+        and not content_replaced
+    ):
+        kinds.append("page_changed")
+    if (feed_changed or content_replaced) and after_kind == "ready":
+        kinds.append("content_changed")
+    if feed_changed and after_kind == "ready" and not nav_changed and before_pkg == after_pkg:
+        kinds.append("scroll_changed")
+    if text_changed:
+        kinds.append("text_changed")
+    if flipped:
+        kinds.append("favorite_flipped")
+        kinds.append("control_state_changed")
+    if selection_flipped:
         kinds.append("selection_flipped")
         kinds.append("control_state_changed")
     if fav_before != fav_after and not flipped:
@@ -201,6 +231,8 @@ def state_diff(before: Sequence[Node], after: Sequence[Node], expected_pkg: str 
         "content_after": list(content_after),
         "content_count_before": len(content_before),
         "content_count_after": len(content_after),
+        "content_identity_before": content_dict(ident_before),
+        "content_identity_after": content_dict(ident_after),
         "signature_changed": before_sig != after_sig,
     }
 
@@ -211,8 +243,18 @@ def favorite_transition(
     target: Node,
     *,
     direction: str,
+    expected_pkg: str = "",
 ) -> bool:
-    """True only when the same favorite control flipped in the requested direction."""
+    """True only when the same content and favorite control flipped as requested."""
+    try:
+        require_same_content(before, after, expected_pkg=expected_pkg)
+    except RelocateError:
+        return False
+    if expected_pkg:
+        before_pkg = foreground_package(before) if before else ""
+        after_pkg = foreground_package(after) if after else ""
+        if before_pkg != expected_pkg or after_pkg != expected_pkg:
+            return False
     key = favorite_identity_key(target)
     before_state = _favorite_snapshot(before).get(key) or favorite_state(target)
     after_map = _favorite_snapshot(after)
@@ -261,6 +303,7 @@ def readback_evidence(
             "",
         ),
         "favorite": _favorite_snapshot(nodes),
+        "content_identity": content_dict(snapshot_content(nodes, expected_pkg)),
         "signature": page_signature(nodes) if nodes else "",
         "node_count": len(nodes),
         "verified_success": False,
@@ -284,11 +327,13 @@ def action_verified(diff: Dict, *, expect: str) -> bool:
     if expect == "page":
         return "page_changed" in kinds
     if expect == "scroll":
-        return "content_changed" in kinds or "page_changed" in kinds
+        if "favorite_flipped" in kinds or "control_state_changed" in kinds:
+            return False
+        return "scroll_changed" in kinds or "content_changed" in kinds
     if expect == "text":
         return "text_changed" in kinds
     if expect == "favorite":
-        return "favorite_flipped" in kinds
+        return "favorite_flipped" in kinds and "page_changed" not in kinds
     if expect == "selection":
         return "selection_flipped" in kinds
     return False

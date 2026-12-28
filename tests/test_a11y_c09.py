@@ -122,16 +122,17 @@ class TestRuntimeGuards(unittest.TestCase):
         self.assertEqual(row["recovery"], "relocate_failed")
 
     def test_non_idempotent_unknown_result_never_reclicks(self):
-        tree = xml(node(
-            **{"content-desc": "未选中，收藏25，按钮", "clickable": "true",
-               "bounds": "[900,1600][1080,1760]"},
-        ))
+        tree = xml(
+            node(text="笔记甲", bounds="[40,400][800,520]"),
+            node(**{"content-desc": "未选中，收藏25，按钮", "clickable": "true",
+                    "bounds": "[900,1600][1080,1760]"}),
+        )
         nodes = parse(tree)
         with patch("a11y_bridge.click", return_value={
             "ok": False, "performed": False, "error": "timed out", "action_id": "favlost1",
         }) as click, patch("a11y_bridge.dump_xml", return_value=tree):
             row = execute_click(
-                nodes[0], nodes, W, H, expected_pkg=PKG, kind="favorite", expect="favorite",
+                nodes[1], nodes, W, H, expected_pkg=PKG, kind="favorite", expect="favorite",
                 dump_fn=lambda: tree,
             )
         click.assert_called_once()

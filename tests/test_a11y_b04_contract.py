@@ -79,6 +79,9 @@ class TestB04CrossBranchContract(unittest.TestCase):
         for row in rows:
             self.assertEqual(row["schema_version"], "b04_real_tree_v1")
             self.assertIs(row["sanitized"], True)
+            stored = row.get("target_action") or {}
+            extra = [key for key in stored if key not in ("action", "id", "text")]
+            self.assertEqual(extra, [], msg=row.get("scenario"))
             action, hit = resolve_b04_target(row)
             self.assertIsNotNone(action, msg=row.get("scenario"))
             resolved.append((row, action, hit))

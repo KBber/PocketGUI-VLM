@@ -82,15 +82,23 @@ class TestIdentityRebound(unittest.TestCase):
         self.assertEqual(row["error"], "stale_control")
 
 
+def note_tree(title: str, favorite: str, pkg: str = PKG) -> str:
+    return xml(
+        node(package=pkg, text=title, bounds="[40,400][800,520]"),
+        node(**{
+            "package": pkg, "content-desc": favorite, "clickable": "true",
+            "bounds": "[900,1600][1080,1760]",
+        }),
+    )
+
+
 class TestFavoriteGuards(unittest.TestCase):
     def test_already_saved_is_skipped(self):
-        tree = xml(node(**{
-            "content-desc": "已收藏", "clickable": "true", "bounds": "[900,1600][1080,1760]",
-        }))
+        tree = note_tree("笔记甲", "已收藏")
         nodes = parse(tree)
         with patch("a11y_bridge.click") as click:
             row = execute_click(
-                nodes[0], nodes, W, H, expected_pkg=PKG, kind="favorite", expect="favorite",
+                nodes[1], nodes, W, H, expected_pkg=PKG, kind="favorite", expect="favorite",
                 dump_fn=lambda: tree,
             )
         click.assert_not_called()
@@ -98,33 +106,25 @@ class TestFavoriteGuards(unittest.TestCase):
         self.assertTrue(row["verified"])
 
     def test_saved_to_unsaved_is_not_favorite_success(self):
-        saved = xml(node(**{
-            "content-desc": "未收藏", "clickable": "true", "bounds": "[900,1600][1080,1760]",
-        }))
-        unsaved_after_wrong = xml(node(**{
-            "content-desc": "未收藏", "clickable": "true", "bounds": "[900,1600][1080,1760]",
-        }))
+        saved = note_tree("笔记甲", "未收藏")
+        unsaved_after_wrong = note_tree("笔记甲", "未收藏")
         # Start unsaved, click, readback still unsaved: not success.
         nodes = parse(saved)
         with patch("a11y_bridge.click", return_value={
             "ok": True, "performed": True, "changed": True, "action_id": "favkeep",
         }):
             row = execute_click(
-                nodes[0], nodes, W, H, expected_pkg=PKG, kind="favorite",
+                nodes[1], nodes, W, H, expected_pkg=PKG, kind="favorite",
                 dump_fn=lambda: unsaved_after_wrong,
             )
         self.assertFalse(row["verified"])
 
-        before = parse(xml(node(**{
-            "content-desc": "已收藏", "clickable": "true", "bounds": "[900,1600][1080,1760]",
-        })))
-        after = parse(xml(node(**{
-            "content-desc": "未收藏", "clickable": "true", "bounds": "[900,1600][1080,1760]",
-        })))
+        before = parse(note_tree("笔记甲", "已收藏"))
+        after = parse(note_tree("笔记甲", "未收藏"))
         diff = state_diff(before, after, PKG)
         self.assertIn("favorite_flipped", diff["kinds"])
-        self.assertFalse(favorite_transition(before, after, before[0], direction="favorite"))
-        self.assertTrue(favorite_transition(before, after, before[0], direction="unfavorite"))
+        self.assertFalse(favorite_transition(before, after, before[1], direction="favorite"))
+        self.assertTrue(favorite_transition(before, after, before[1], direction="unfavorite"))
 
     def test_appeared_saved_control_is_not_success(self):
         before = parse(xml(node(text="首页", clickable="true", bounds="[40,2200][200,2360]")))
@@ -145,15 +145,13 @@ class TestFavoriteGuards(unittest.TestCase):
         self.assertEqual(row["error"], "favorite_unknown")
 
     def test_lost_receipt_keeps_performed_none(self):
-        tree = xml(node(**{
-            "content-desc": "未收藏", "clickable": "true", "bounds": "[900,1600][1080,1760]",
-        }))
+        tree = note_tree("笔记甲", "未收藏")
         nodes = parse(tree)
         with patch("a11y_bridge.click", return_value={
             "ok": False, "performed": False, "error": "timed out", "action_id": "favlost2",
         }) as click:
             row = execute_click(
-                nodes[0], nodes, W, H, expected_pkg=PKG, kind="favorite", dump_fn=lambda: tree,
+                nodes[1], nodes, W, H, expected_pkg=PKG, kind="favorite", dump_fn=lambda: tree,
             )
         click.assert_called_once()
         self.assertIsNone(row["performed"])
@@ -161,18 +159,14 @@ class TestFavoriteGuards(unittest.TestCase):
         self.assertFalse(row["retryable"])
 
     def test_unsaved_to_saved_same_target_verifies(self):
-        before = xml(node(**{
-            "content-desc": "未收藏", "clickable": "true", "bounds": "[900,1600][1080,1760]",
-        }))
-        after = xml(node(**{
-            "content-desc": "已收藏", "clickable": "true", "bounds": "[900,1600][1080,1760]",
-        }))
+        before = note_tree("笔记甲", "未收藏")
+        after = note_tree("笔记甲", "已收藏")
         nodes = parse(before)
         with patch("a11y_bridge.click", return_value={
             "ok": True, "performed": True, "changed": True, "action_id": "favok01",
         }):
             row = execute_click(
-                nodes[0], nodes, W, H, expected_pkg=PKG, kind="favorite", dump_fn=lambda: after,
+                nodes[1], nodes, W, H, expected_pkg=PKG, kind="favorite", dump_fn=lambda: after,
             )
         self.assertTrue(row["verified"])
 

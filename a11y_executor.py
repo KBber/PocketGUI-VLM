@@ -40,6 +40,8 @@ REJECTED_ERRORS = frozenset({
     "semantic_conflict",
     "favorite_unknown",
     "already_in_state",
+    "content_unknown",
+    "content_changed",
 })
 
 # Whole-label favorite-control patterns. Substrings such as 未选中 / 未收藏 are not enough:
@@ -154,14 +156,7 @@ def resolve_click_for_node(
                 chosen = cur
                 break
             cur = cur.parent
-        if chosen is None:
-            cx, cy = target.center
-            containing = [
-                c for c in candidates(nodes, width, height)
-                if c.attr.get("package") == pkg and c.flag("clickable") and c.contains(cx, cy)
-            ]
-            if containing:
-                chosen = min(containing, key=lambda c: c.area)
+        # No geometric fallback: overlapping unrelated clickables must not be authorized.
     if chosen is None or not chosen.flag("clickable"):
         raise A11yActionRejected("not_clickable")
     if chosen.flag("password"):

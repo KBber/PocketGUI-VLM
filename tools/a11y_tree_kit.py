@@ -67,12 +67,12 @@ def mock_record(scenario: str, split_hint: str = "train") -> dict:
     }
     xml = _xml(pkg, bodies[scenario]) if scenario != "empty_tree" else "<hierarchy></hierarchy>"
     action = {
-        "nav_settings": {"action": "click", "target_label": "设置"},
+        "nav_settings": {"action": "click"},
         "system_search": {"action": "type", "text": "WLAN"},
         "douyin_feed": {"action": "swipe_up"},
-        "xhs_detail": {"action": "click", "target_label": "收藏 93"},
-        "bili_grid": {"action": "click", "target_label": "视频 端侧部署"},
-        "popup": {"action": "click", "target_label": "我知道了"},
+        "xhs_detail": {"action": "click"},
+        "bili_grid": {"action": "click"},
+        "popup": {"action": "click"},
         "live": {"action": "swipe_up"},
         "search_fail": {"action": "back"},
         "empty_tree": {"action": "back"},

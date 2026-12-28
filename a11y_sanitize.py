@@ -8,6 +8,7 @@ from xml.sax.saxutils import escape
 
 SCHEMA_VERSION = "b04_real_tree_v1"
 REDACTED = "[redacted]"
+SAFE_INPUT_VALUES = frozenset({"", REDACTED, "[phone]", "[email]", "[id]", "[input]"})
 
 _PHONE = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
 _EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
@@ -26,6 +27,12 @@ _SENSITIVE_KEYS = frozenset({
     "typed_text",
 })
 _XML_SECRET_ATTRS = ("text", "content-desc", "hint")
+_NODE_MARKERS = (
+    "password", "editable", "class", "bounds", "resource-id", "resource_id",
+    "content-desc", "content_desc", "clickable", "focused", "hint", "package",
+)
+_NODE_TEXT_KEYS = ("text", "content-desc", "content_desc", "hint")
+_NODE_INPUT_KEYS = ("text",)
 
 
 def pii_hits(text: str) -> List[str]:
@@ -59,6 +66,63 @@ def _xml_escape(value: str) -> str:
     return escape(value, {'"': "&quot;"})
 
 
+def _truthy(value: Any) -> bool:
+    if value is True:
+        return True
+    if isinstance(value, str) and value.strip().lower() == "true":
+        return True
+    return False
+
+
+_RECORD_MARKERS = (
+    "schema_version", "sanitized", "goal", "target_action", "raw_xml", "episode_id",
+)
+
+
+def _looks_like_node(value: Any) -> bool:
+    if not isinstance(value, dict):
+        return False
+    if any(key in value for key in _RECORD_MARKERS):
+        return False
+    return any(key in value for key in _NODE_MARKERS)
+
+
+def _node_is_password(node: Dict) -> bool:
+    return _truthy(node.get("password"))
+
+
+def _node_is_input(node: Dict) -> bool:
+    cls = str(node.get("class") or node.get("class_name") or "")
+    return _truthy(node.get("editable")) or "EditText" in cls
+
+
+def _sanitize_node_value(node: Dict, key: str, raw: Any) -> Any:
+    if not isinstance(raw, str):
+        return raw
+    password = _node_is_password(node)
+    editable = _node_is_input(node)
+    if password and raw:
+        return REDACTED
+    if editable and key in _NODE_INPUT_KEYS and raw:
+        return REDACTED
+    return redact_text(raw)
+
+
+def _sanitize_node_dict(node: Dict) -> Dict:
+    cleaned = {}
+    for key, value in node.items():
+        if key in _NODE_TEXT_KEYS:
+            cleaned[key] = _sanitize_node_value(node, key, value)
+        elif key in ("children", "nodes") and isinstance(value, list):
+            cleaned[key] = [
+                _sanitize_node_dict(item) if _looks_like_node(item) else _walk(item, key)
+                for item in value
+            ]
+        else:
+            cleaned[key] = _walk(value, key)
+    return cleaned
+
+
 def sanitize_xml(xml: str) -> str:
     """Parse TreeDumper / uiautomator XML and redact sensitive node payloads."""
     if not xml or "<hierarchy" not in xml:
@@ -77,8 +141,8 @@ def sanitize_xml(xml: str) -> str:
                 continue
             if password and raw:
                 el.set(attr, REDACTED)
-            elif editable and attr == "text" and raw and pii_hits(raw):
-                el.set(attr, redact_text(raw))
+            elif editable and attr == "text" and raw:
+                el.set(attr, REDACTED)
             else:
                 el.set(attr, redact_text(raw))
         for child in list(el):
@@ -112,15 +176,116 @@ def _walk(value: Any, key: str = "") -> Any:
             return sanitize_xml(value)
         return redact_text(value)
     if isinstance(value, list):
+        if key == "nodes":
+            return [
+                _sanitize_node_dict(item) if _looks_like_node(item) else _walk(item, key)
+                for item in value
+            ]
         return [_walk(v, key) for v in value]
     if isinstance(value, dict):
+        if _looks_like_node(value):
+            return _sanitize_node_dict(value)
         return {k: _walk(v, k) for k, v in value.items()}
     return value
+
+
+def review_sanitized(row: Dict) -> List[str]:
+    """Independent recheck. Returns leak reasons; empty means the record is clean."""
+    issues: List[str] = []
+
+    def walk_xml(xml: str) -> None:
+        if not xml or "<hierarchy" not in xml:
+            hits = pii_hits(xml)
+            if hits:
+                issues.append("unsanitized_raw_xml:" + ",".join(hits))
+            return
+        start = xml.index("<hierarchy")
+        end = xml.rindex(">") + 1
+        root = ET.fromstring(xml[start:end])
+
+        def walk(el: ET.Element) -> None:
+            password = (el.get("password") or "").lower() == "true"
+            editable = (el.get("editable") or "").lower() == "true" or "EditText" in (el.get("class") or "")
+            for attr in _XML_SECRET_ATTRS:
+                raw = el.get(attr) or ""
+                if password and raw and raw not in SAFE_INPUT_VALUES:
+                    issues.append("unsanitized_password_node")
+                if editable and attr == "text" and raw not in SAFE_INPUT_VALUES:
+                    issues.append("unsanitized_input_text")
+                hits = pii_hits(raw)
+                if hits:
+                    issues.append("unsanitized_raw_xml:" + ",".join(hits))
+            for attr, raw in el.attrib.items():
+                if attr == "password":
+                    continue
+                hits = pii_hits(raw or "")
+                if hits:
+                    issues.append("unsanitized_raw_xml:" + ",".join(hits))
+            for child in list(el):
+                walk(child)
+
+        walk(root)
+
+    def walk_node(node: Dict) -> None:
+        password = _node_is_password(node)
+        editable = _node_is_input(node)
+        for key in _NODE_TEXT_KEYS:
+            raw = node.get(key)
+            if not isinstance(raw, str):
+                continue
+            if password and raw not in SAFE_INPUT_VALUES:
+                issues.append("unsanitized_password_node")
+            if editable and key in _NODE_INPUT_KEYS and raw not in SAFE_INPUT_VALUES:
+                issues.append("unsanitized_input_text")
+            hits = pii_hits(raw)
+            if hits:
+                issues.append("unsanitized_node:" + ",".join(hits))
+        for child_key in ("children", "nodes"):
+            children = node.get(child_key)
+            if isinstance(children, list):
+                for item in children:
+                    if _looks_like_node(item):
+                        walk_node(item)
+
+    def walk_value(value: Any, key: str = "") -> None:
+        if _sensitive_key(key):
+            if value not in (None, "", False, True, REDACTED) and not (
+                isinstance(value, str) and value in SAFE_INPUT_VALUES
+            ):
+                issues.append("unsanitized_field:" + key)
+            return
+        if isinstance(value, str):
+            if key == "raw_xml" or "<hierarchy" in value:
+                walk_xml(value)
+                return
+            hits = pii_hits(value)
+            if hits:
+                issues.append(f"unsanitized_{key or 'text'}:" + ",".join(hits))
+            return
+        if isinstance(value, list):
+            for item in value:
+                if key == "nodes" and _looks_like_node(item):
+                    walk_node(item)
+                else:
+                    walk_value(item, key)
+            return
+        if isinstance(value, dict):
+            if _looks_like_node(value):
+                walk_node(value)
+                return
+            for child_key, child in value.items():
+                walk_value(child, child_key)
+
+    walk_value(row)
+    return issues
 
 
 def sanitize_record(row: Dict) -> Dict:
     cleaned = _walk(dict(row))
     cleaned["schema_version"] = SCHEMA_VERSION
+    issues = review_sanitized(cleaned)
+    if issues:
+        raise ValueError("sanitize_recheck_failed:" + ",".join(issues))
     cleaned["sanitized"] = True
     assert_record_clean(cleaned)
     return cleaned
@@ -131,59 +296,17 @@ def inspect_text(text: str, field: str) -> List[str]:
 
 
 def _assert_xml_clean(xml: str) -> None:
-    if not xml or "<hierarchy" not in xml:
-        hits = pii_hits(xml)
-        if hits:
-            raise ValueError("unsanitized_raw_xml:" + ",".join(hits))
-        return
-    start = xml.index("<hierarchy")
-    end = xml.rindex(">") + 1
-    root = ET.fromstring(xml[start:end])
-
-    def walk(el: ET.Element) -> None:
-        password = (el.get("password") or "").lower() == "true"
-        for attr in _XML_SECRET_ATTRS:
-            raw = el.get(attr) or ""
-            if password and raw and raw != REDACTED:
-                raise ValueError("unsanitized_password_node")
-            hits = pii_hits(raw)
-            if hits:
-                raise ValueError("unsanitized_raw_xml:" + ",".join(hits))
-        # Attribute values other than boolean password flags.
-        for attr, raw in el.attrib.items():
-            if attr == "password":
-                continue
-            hits = pii_hits(raw or "")
-            if hits:
-                raise ValueError("unsanitized_raw_xml:" + ",".join(hits))
-        for child in list(el):
-            walk(child)
-
-    walk(root)
+    issues = []
+    probe = {"raw_xml": xml}
+    issues.extend(review_sanitized(probe))
+    if issues:
+        raise ValueError(issues[0])
 
 
 def _assert_value_clean(value: Any, key: str = "") -> None:
-    if _sensitive_key(key):
-        if value not in (None, "", False, True, REDACTED) and not (
-            isinstance(value, str) and value in ("[phone]", "[email]", "[id]", REDACTED)
-        ):
-            raise ValueError("unsanitized_field:" + key)
-        return
-    if isinstance(value, str):
-        if key == "raw_xml" or "<hierarchy" in value:
-            _assert_xml_clean(value)
-            return
-        hits = pii_hits(value)
-        if hits:
-            raise ValueError(f"unsanitized_{key or 'text'}:" + ",".join(hits))
-        return
-    if isinstance(value, list):
-        for item in value:
-            _assert_value_clean(item, key)
-        return
-    if isinstance(value, dict):
-        for child_key, child in value.items():
-            _assert_value_clean(child, child_key)
+    issues = review_sanitized({key or "value": value} if key else (value if isinstance(value, dict) else {"value": value}))
+    if issues:
+        raise ValueError(issues[0])
 
 
 def assert_record_clean(row: Dict) -> None:
@@ -191,7 +314,9 @@ def assert_record_clean(row: Dict) -> None:
         raise ValueError("bad_schema_version")
     if row.get("sanitized") is not True:
         raise ValueError("sanitized_flag_required")
-    _assert_value_clean(row)
+    issues = review_sanitized(row)
+    if issues:
+        raise ValueError(issues[0])
     for field in ("goal", "pkg"):
         if field in row and isinstance(row[field], str) and pii_hits(row[field]):
             raise ValueError(f"unsanitized_{field}:" + ",".join(pii_hits(row[field])))

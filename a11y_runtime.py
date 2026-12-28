@@ -14,7 +14,15 @@ from a11y_executor import (
     resolve_click_for_node,
     resolve_editable_for_node,
 )
-from a11y_identity import RelocateError, relocate, resolve_main_scroll, snapshot_identity
+from a11y_identity import (
+    RelocateError,
+    content_dict,
+    relocate,
+    require_same_content,
+    resolve_main_scroll,
+    snapshot_content,
+    snapshot_identity,
+)
 from a11y_verify import (
     action_verified,
     classify_tree,
@@ -119,12 +127,19 @@ def execute_click(
                 evidence=readback_evidence(before, expected_pkg),
             )
         wanted = "saved" if kind == "favorite" else "unsaved"
+        content = snapshot_content(before, expected_pkg)
+        if not content.known():
+            return empty_result(
+                error="content_unknown", elapsed_ms=_ms(t0), retryable=False,
+                evidence=readback_evidence(before, expected_pkg),
+                target={"package": expected_pkg, "content": content_dict(content)},
+            )
         if state == wanted:
             return empty_result(
                 performed=False, verified=True, error=None, retryable=False,
                 elapsed_ms=_ms(t0), recovery="already_in_state",
                 evidence=readback_evidence(before, expected_pkg),
-                target={"package": expected_pkg, "favorite": state},
+                target={"package": expected_pkg, "favorite": state, "content": content_dict(content)},
             )
         target = fav_target
         expect = "favorite"
@@ -146,6 +161,7 @@ def execute_click(
                 identity, fresh, expected_pkg=pkg or expected_pkg, require_clickable=True,
             )
             if kind in ("favorite", "unfavorite"):
+                require_same_content(before, fresh, expected_pkg=pkg or expected_pkg)
                 live_state = favorite_state(live)
                 wanted = "unsaved" if kind == "favorite" else "saved"
                 if live_state != wanted:
@@ -178,8 +194,10 @@ def execute_click(
         after = _nodes_from_dump(dump_fn)
         diff = state_diff(before, after, expected_pkg)
         verified = False
-        if kind in ("favorite", "unfavorite"):
-            verified = favorite_transition(before, after, target, direction=kind)
+        if kind in ("favorite", "unfavorite") and classify_tree(after, expected_pkg) == "ready":
+            verified = favorite_transition(
+                before, after, target, direction=kind, expected_pkg=expected_pkg,
+            )
         return empty_result(
             performed=None, verified=verified, error=exc.reason, retryable=False,
             before=readback_evidence(before, expected_pkg),
@@ -192,7 +210,12 @@ def execute_click(
     after = _nodes_from_dump(dump_fn)
     diff = state_diff(before, after, expected_pkg)
     if kind in ("favorite", "unfavorite"):
-        verified = favorite_transition(before, after, target, direction=kind)
+        verified = (
+            classify_tree(after, expected_pkg) == "ready"
+            and favorite_transition(
+                before, after, target, direction=kind, expected_pkg=expected_pkg,
+            )
+        )
     else:
         verified = action_verified(diff, expect=expect)
     recovery = None

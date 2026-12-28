@@ -1,5 +1,15 @@
 # Cursor 工作日志
 
+## 2026-12-28 · Cursor · C09.2 内容身份、点击旁路与脱敏复核
+
+- 目录 `feat/cursor-a11y`，基线 `4d7a001`。工作树开工时干净。未改 `main`、`log.md`、Hybrid、`social_agent.py`、`voice_control.py` 与 B04 训练脚本。只读参考 `d35a1a3` 的 `load_real_desensitized_trees`。未连接手机、未装 APK、未跑模型、未启动 Colab。
+- P0-1：新增 `ContentIdentity`，绑定包名、标题、作者和稳定正文。`resource-id` 与 `bounds` 不能单独证明内容身份。修复前：笔记甲未收藏→笔记乙已收藏、当前 App 未收藏→其他 App 已收藏均判验证成功；`stale_control` 后内容已切换仍会点击新内容收藏。修复后上述验证均为假；内容切换后第二次点击 0 次，错误 `content_changed`；身份未知拒绝执行。同一笔记未收藏→已收藏仍可验证。
+- P0-2：`text` / `content-desc` / `hint` 任一字段冲突即否决。修复前「搜索」变「关注」、`content-desc` 同为「工具栏」仍会再点关注。修复后 `semantic_conflict`，错误目标点击 0 次。同一棵树中不可点击「搜索」与「关注」几何重叠时，修复前会绑到关注；修复后 `not_clickable`。明确父子关系的内层文本仍绑定可点击父行。
+- P0-3：XML 与 JSON 按节点上下文统一脱敏。修复前 `nodes=[{"password":true,"text":"SYNTHETIC_PIN"}]` 经 `sanitize_record` 后仍保留原文且 `sanitized=true`；普通 EditText 私人输入也会保留。修复后密码节点和输入框文本为 `[redacted]`，空输入与公开按钮保留。`review_sanitized` 独立复核，负例不能只靠标志位通过。
+- P1：页面差分分开控件变化、内容更换、页面导航、滚动变化和噪声。未收藏→已收藏记为 `favorite_flipped` / `control_state_changed`，不再返回 `page_changed`，scroll 验证为假。Feed 内容更换仍可验证 scroll。
+- P1：`target_label` / `target_bounds` 只保留在顶层。`target_action` 只含 `action` / `id` / `text`。`d35a1a3` 读取器实测 11/11 导入，训练答案无内嵌 `target_label`。
+- `tools\start.cmd` 通过。`test_a11y_c092.py` 15 项、`test_a11y_c091.py` 18 项、`test_a11y_c09.py` 19 项、`test_a11y_b04_contract.py` 1 项通过。全量 295 项，294 通过，缺本地 `ui.xml` 跳过 1 项。等待合并审核。真机项仍未覆盖。未自行合并。
+
 ## 2026-12-28 · Cursor · C09.1 审计反例修复
 
 - 目录 `feat/cursor-a11y`，基线 `e0529bf`。工作树开工时干净。未改 `main`、`log.md`、Hybrid、`social_agent.py`、`voice_control.py` 与 B04 训练脚本。只读参考 `d35a1a3` 的 `load_real_desensitized_trees`。未连接手机、未装 APK、未跑模型。

@@ -94,7 +94,21 @@ def snapshot_identity(node: Node) -> ControlIdentity:
     )
 
 
+def _field_conflict(old: str, new: str) -> bool:
+    return bool(old and new and old != new)
+
+
 def _labels_compatible(identity: ControlIdentity, node: Node) -> bool:
+    """All overlapping action fields must agree. One shared desc cannot hide a text conflict."""
+    live_text = node.attr.get("text", "").strip()
+    live_desc = node.attr.get("content-desc", "").strip()
+    live_hint = node.attr.get("hint", "").strip()
+    if _field_conflict(identity.text, live_text):
+        return False
+    if _field_conflict(identity.content_desc, live_desc):
+        return False
+    if _field_conflict(identity.hint, live_hint):
+        return False
     wanted = identity.action_labels()
     live = _node_action_labels(node)
     if not wanted:
@@ -112,6 +126,112 @@ def _same_semantics(identity: ControlIdentity, node: Node) -> bool:
             return False
         return True
     return rid_equal
+
+
+_CHROME_CONTENT = frozenset({
+    "首页", "搜索", "我", "消息", "关注", "朋友", "返回", "关闭", "我知道了",
+    "设置", "取消", "确定", "允许", "拒绝",
+})
+_ACTION_CONTENT = ("收藏", "点赞", "评论", "分享", "关注", "按钮", "未选中", "已选中")
+
+
+@dataclass(frozen=True)
+class ContentIdentity:
+    package: str
+    title: str
+    author: str
+    body: str
+    container_id: str
+
+    def known(self) -> bool:
+        # resource-id / container id alone cannot prove content identity.
+        return bool(self.title or self.author or self.body)
+
+    def same_as(self, other: "ContentIdentity") -> bool:
+        if not self.known() or not other.known():
+            return False
+        if self.package and other.package and self.package != other.package:
+            return False
+        for left, right in (
+            (self.title, other.title),
+            (self.author, other.author),
+            (self.body, other.body),
+            (self.container_id, other.container_id),
+        ):
+            if left and right and left != right:
+                return False
+        return bool(
+            (self.title and self.title == other.title)
+            or (self.author and self.author == other.author)
+            or (self.body and self.body == other.body)
+            or (self.container_id and self.container_id == other.container_id)
+        )
+
+
+def _content_label(node: Node) -> str:
+    return (node.attr.get("text") or node.attr.get("content-desc") or "").strip()
+
+
+def _is_action_or_chrome(label: str) -> bool:
+    if not label or label in _CHROME_CONTENT:
+        return True
+    return any(token in label for token in _ACTION_CONTENT)
+
+
+def snapshot_content(nodes: Sequence[Node], expected_pkg: str = "") -> ContentIdentity:
+    """Bind the visible content item. resource-id/bounds of a favorite button are not enough."""
+    pkg = expected_pkg or foreground_package(nodes) or ""
+    title = ""
+    author = ""
+    body = ""
+    container_id = ""
+    for node in nodes:
+        if node.area <= 0:
+            continue
+        if pkg and node.attr.get("package", "") not in ("", pkg):
+            continue
+        label = _content_label(node)
+        rid = node.attr.get("resource-id", "").strip()
+        cls = node.attr.get("class", "")
+        list_container = (
+            node.flag("scrollable") or "Recycler" in cls or "ViewPager" in cls
+        )
+        if not container_id and rid and not list_container and (
+            rid.endswith("/content") or rid.endswith(":id/content")
+            or rid.endswith("/note") or "content" in rid.lower()
+        ):
+            container_id = rid
+        if not label or _is_action_or_chrome(label):
+            continue
+        if not author and (label.startswith("@") or label.startswith("作者")):
+            author = label
+            continue
+        if not node.flag("clickable") and not title:
+            title = label
+            continue
+        if not node.flag("clickable") and label != title and len(label) > len(body):
+            body = label
+            continue
+        if node.flag("clickable") and not title and len(label) >= 2:
+            title = label
+    return ContentIdentity(pkg, title, author, body, container_id)
+
+
+def require_same_content(
+    before: Sequence[Node],
+    after: Sequence[Node],
+    *,
+    expected_pkg: str = "",
+) -> ContentIdentity:
+    left = snapshot_content(before, expected_pkg)
+    right = snapshot_content(after, expected_pkg)
+    if not left.known() or not right.known():
+        raise RelocateError("content_unknown")
+    if not left.same_as(right):
+        raise RelocateError("content_changed")
+    if expected_pkg and right.package and right.package != expected_pkg:
+        raise RelocateError("package_mismatch")
+    return left
 
 
 def relocate(
@@ -140,6 +260,18 @@ def relocate(
         if rid_hits and not any(_labels_compatible(identity, n) for n in rid_hits):
             raise RelocateError("semantic_conflict", candidates=len(rid_hits))
     hits = [n for n in pool if _same_semantics(identity, n)]
+    if not hits:
+        conflict_hits = [
+            n for n in pool
+            if identity.action_labels()
+            and not _labels_compatible(identity, n)
+            and (
+                (identity.resource_id and n.attr.get("resource-id", "") == identity.resource_id)
+                or n.bounds == identity.bounds
+            )
+        ]
+        if conflict_hits:
+            raise RelocateError("semantic_conflict", candidates=len(conflict_hits))
     if identity.class_name:
         class_hits = [n for n in hits if n.attr.get("class", "") == identity.class_name]
         if class_hits:
@@ -251,4 +383,15 @@ def identity_dict(identity: ControlIdentity) -> Dict:
         "clickable": identity.clickable,
         "editable": identity.editable,
         "scrollable": identity.scrollable,
+    }
+
+
+def content_dict(identity: ContentIdentity) -> Dict:
+    return {
+        "package": identity.package,
+        "title": identity.title,
+        "author": identity.author,
+        "body": identity.body,
+        "container_id": identity.container_id,
+        "known": identity.known(),
     }
