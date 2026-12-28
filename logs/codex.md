@@ -170,3 +170,12 @@ python hybrid_agent.py --asr-text "去小红书搜端侧大模型，点进相关
 |吸尘器5|22/30|3/30|0/40|0/70|16/16|23/24|157.37/261.02|
 
 - python tools/bench_voice_stop.py 双线程动作间隙 1000 次，终稿到锁停 P50/P95/max 0.0102/0.02451/0.2454 ms，新增动作 0，不含端点等待、解码或在途桥调用。tools/start.cmd 通过，python -X utf8 -m unittest discover -s tests 共 247 项，246 通过，缺 ui.xml 跳过 1。下一步用 tools/minimax_controls.jsonl 按序生成单独的连续控制场次，按 gap_ms 拼接，在模拟任务仍运行时验证各步，不混入独立单句集。无需真人录音。
+
+
+## 2026-12-28 · Codex · 连续控制的撤权与任务版本
+
+- 负责人 Codex，feat/codex-core，前次提交 bd1af6077cb83aa27edd3a9b620d9a614f163d7a。本节与实现同一提交，可单独 revert。主线 2607659 已包含在分支中，交用户合并。
+- 修复运行中疑似损坏的撤回终稿返回澄清后仍可收藏的问题。ASR 的 ambiguous_save、unclear_social_topic 会暂停并撤权，明确继续也只读。普通拒绝和 partial 保持原状态。暂停、取消或结束的任务快照不再显示可执行动作。
+- 监听线程在输出前绑定本次版本，每个版本仅领取一次。进度不回退。任务结束后旧凭证失效，Hybrid 忽略被替代任务的成功状态，保留已发生的动作计数。
+- 轻量验证通过。入口及改动 Python 文件编译检查、git diff --cached --check。用 python -B -X utf8 -m unittest 指定 test_voice_control.VoiceTests 的 9 个纯文本及 mock 用例（排除 test_manifest 和 test_continuous_pcm），加 test_hybrid_social 中 test_voice_stop 和 test_final_pause_blocks_next_bridge_action，11/11 通过。tools/minimax_controls.jsonl 的 10 步预制文本按序通过。模拟线程在 5 条任务完成 1 条时撤权、暂停、继续，旧收藏调用 0，恢复后余 4 条且无收藏权限。
+- 未运行全量测试、音频评测、推理或压测，未使用设备或云端。连续控制 WAV 尚缺，真实识别、VAD 时延及在途桥调用未验证。后续仅在用户确认的云端验证 MiniMax 音频。

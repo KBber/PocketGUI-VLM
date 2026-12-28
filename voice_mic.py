@@ -6,7 +6,7 @@ import json
 from queue import Queue, Full, Empty
 from threading import Event
 
-from asr_adapter import SenseVoice
+from asr_adapter import SenseVoice, Transcript
 from hybrid_intent import Utterance
 from voice_control import SocialControl
 
@@ -49,12 +49,19 @@ def listen(frames, decode, control, executor, emit=print):
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         try:
-            for seq, pcm in enumerate(segments(frames), 1):
-                final = Utterance(decode(pcm), "asr")
-                status = control.submit(final, seq)
-                emit(json.dumps({"status": status, "task": control.snapshot()}, ensure_ascii=False))
+            for seq, pcm in enumerate(segments(frames), control.last + 1):
+                event = decode(pcm)
+                if isinstance(event, Transcript):
+                    if event.final is not True:
+                        continue
+                    event = event.text
+                # Bind work to the exact revision accepted, before any I/O or callbacks.
+                with control.lock:
+                    status = control.submit(Utterance(event, "asr"), seq)
+                    task = control.snapshot()
+                emit(json.dumps({"status": status, "task": task}, ensure_ascii=False))
                 if executor and status == "running":
-                    pool.submit(work, control.version)
+                    pool.submit(work, task["version"])
         finally:
             control.accept(Utterance("算了", "asr"))
 

@@ -30,11 +30,12 @@ class Ticket:
 
     def __call__(self):
         with self.lock:
-            return self.owner.stopped.is_set() or self.version != self.owner.version
+            return (self.owner.state != "running" or self.owner.stopped.is_set()
+                    or self.version != self.owner.version)
 
     def progress(self, count):
         with self.lock:
-            if not self():
+            if not self() and self.owner.completed < count <= self.owner.plan.limit:
                 self.owner.completed = count
 
 
@@ -43,6 +44,7 @@ class SocialControl:
         self.lock = RLock()
         self.stopped = Event()
         self.version = self.last = self.completed = 0
+        self._claimed = None
         self.plan = None
         self.state = "idle"
         self.verify = verify_existing
@@ -52,9 +54,12 @@ class SocialControl:
             p = self.plan
             if not p:
                 return None
-            allowed = [p.action] + (["detail"] if p.detail else [])
+            running = self.state == "running" and not self.stopped.is_set()
+            allowed = [p.action] if running else []
+            if running and p.detail:
+                allowed.append("detail")
             forbidden = ["comment", "post", "message", "follow", "order"]
-            (allowed if p.save and not self.verify else forbidden).append("save")
+            (allowed if running and p.save and not self.verify else forbidden).append("save")
             return asdict(PlannerTask(p.app, p.action, p.topic, p.limit, tuple(allowed),
                                       tuple(forbidden), self.version, self.state == "cancelled", self.state))
 
@@ -70,10 +75,19 @@ class SocialControl:
             intent = route(utterance)
             if not isinstance(utterance.text, str) or intent.reason == "invalid_input":
                 return "reject"
-            text = unicodedata.normalize("NFKC", utterance.text).strip(" ,。.!?")
+            text = re.sub(r"\s+", "", unicodedata.normalize("NFKC", utterance.text)).strip(",。.!?")
             active = self.state in ("running", "paused")
-            if text in ("别收藏了", "别收藏", "不要收藏了") and active:
+            if active and re.fullmatch(r"(?:先)?(?:别|不要)[,。]?收藏(?:了)?", text):
                 self.plan = replace(self.plan, save=False)
+            elif (active and utterance.source == "asr" and intent.status == "clarify"
+                  and intent.reason in ("ambiguous_save", "unclear_social_topic")):
+                # A damaged tail can be a withdrawal. Never carry permission
+                # through clarification, even after an explicit resume.
+                self.plan = replace(self.plan, save=False)
+                self.stopped.set()
+                self.version += 1
+                self.state = "paused"
+                return "clarify"
             elif intent.status == "cancelled":
                 self.stopped.set()
                 self.version += 1
@@ -112,18 +126,32 @@ class SocialControl:
                 self.state = "idle"
             return self.accept(utterance, sequence)
 
-    def execute(self, version, executor):
+    def claim(self, version):
+        """One execution per revision, including callers outside the mic worker."""
         with self.lock:
             ticket = Ticket(self)
-            if version != self.version or self.state != "running":
+            if version != self.version or ticket() or self._claimed == version:
                 return
-            left = self.plan.limit - self.completed
+            self._claimed = version
+            return ticket
+
+    def finish(self, ticket):
+        with self.lock:
+            if ticket():
+                return False
+            self.state = "done"
+            return True
+
+    def execute(self, version, executor):
+        with self.lock:
+            ticket = self.claim(version)
+            if ticket is None:
+                return
+            left = self.plan.limit - ticket.offset
             plan = replace(self.plan, limit=left)
         try:
             result = executor(plan, cancelled=ticket) if left > 0 else {"status": "done"}
-            if not ticket():
-                return result
         finally:
-            with self.lock:
-                if not ticket():
-                    self.state = "done"
+            current = self.finish(ticket)
+        if current:
+            return result

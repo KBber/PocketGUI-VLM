@@ -1,13 +1,13 @@
 """Offline-default Hybrid entry point, with opt-in live `a11y_bridge` v0.2.x and C07-gated TextRouter."""
 import argparse
 from dataclasses import asdict, dataclass
-from voice_control import SocialControl, Ticket
 import json
 from pathlib import Path
 import sys
 from typing import Callable, Optional
 
 from asr_adapter import ASRSession, Transcript, no_action, recognize_file
+from voice_control import SocialControl
 from hybrid_intent import (
     C07GateError,
     Intent,
@@ -213,14 +213,16 @@ def run(utterance: Utterance, bridge: Optional[AccessibilityBridge] = None, *,
             with latch.lock:
                 if latch.stopped.is_set():
                     return dict(result, status="cancelled", reason="cancelled")
-                latch.accept(utterance)
-                ticket = Ticket(latch)
+                if latch.accept(utterance) != "running":
+                    return dict(result, status="reject", reason="task_not_started")
+                ticket = latch.claim(latch.version)
+                if ticket is None:
+                    return dict(result, status="cancelled", reason="task_superseded")
             try:
                 result.update(social_executor(intent.social, cancelled=ticket))
             finally:
-                with latch.lock:
-                    if not ticket():
-                        latch.state = "done"
+                if not latch.finish(ticket):
+                    result.update(status="cancelled", reason="task_superseded")
         return result
     if intent.status != "ready" or not intent.goal or bridge is None:
         return result
