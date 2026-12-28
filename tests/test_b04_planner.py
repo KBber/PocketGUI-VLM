@@ -386,8 +386,8 @@ windows {
 
     def test_run_b04_planner_dry_run_and_trainer_state_checkpoint_resolution(self):
         for size, expected_base, expected_gguf in (
-            ("3b", "Qwen/Qwen2.5-3B-Instruct", "pocketgui-planner-3b-q4_0.gguf"),
-            ("1.5b", "Qwen/Qwen2.5-1.5B-Instruct", "pocketgui-planner-1.5b-q4_0.gguf"),
+            ("3b", "Qwen/Qwen2.5-3B-Instruct", "pocketgui-planner-v2-3b-q4_0.gguf"),
+            ("1.5b", "Qwen/Qwen2.5-1.5B-Instruct", "pocketgui-planner-v2-1.5b-q4_0.gguf"),
         ):
             buf = io.StringIO()
             with redirect_stdout(buf):
@@ -396,9 +396,12 @@ windows {
             plan = json.loads(buf.getvalue())
             self.assertEqual(plan["base_model"], expected_base)
             self.assertEqual(plan["expected_artifact"], expected_gguf)
+            self.assertEqual(plan["epochs"], 2)
+            self.assertEqual(plan["save_total_limit"], 6)
             self.assertEqual(plan["checkpoint_selection"], "trainer_state.json:best_model_checkpoint")
             self.assertIn("--tuner_type lora", plan["sft_cmd"])
             self.assertIn("--load_best_model_at_end true", plan["sft_cmd"])
+            self.assertIn("--num_train_epochs 2", plan["sft_cmd"])
             self.assertNotIn("VL", plan["base_model"])
             self.assertNotIn("pocketgui-3b", plan["sft_cmd"])
 
@@ -459,11 +462,237 @@ windows {
             pert_elems[pert_gold["id"]].label,
         )
 
-        # Verify offline prefill budget retention across 500/350/250
+        # Verify offline prefill budget retention across 500/350/250 (350 & 250 use compact prompt)
         ret = prefill_ablation.run_offline_budget_retention_study(va, budgets=(500, 350, 250))
         er = ret["eval_set_retention"]
         self.assertGreaterEqual(er["500"]["target_retention_rate"], er["250"]["target_retention_rate"])
+        self.assertLessEqual(er["350"]["est_tokens_max"], 350)
         self.assertLessEqual(er["250"]["est_tokens_max"], 250)
+        self.assertEqual(er["350"]["prompt_variant"], "compact")
+        self.assertEqual(er["500"]["prompt_variant"], "full")
+
+    def test_hardened_done_verifier_and_c09_adapter_interface(self):
+        # 1. Wrong app (browser) rejected when goal does not ask for browser
+        elem_video = planner.IndexedElement(
+            idx=0, node=None, cls_short="Btn", label="收藏", primary_label="收藏",
+            flags=("clk",), bounds=(40, 200, 200, 300), clickable=True, editable=False,
+        )
+        ok, reason = planner.default_done_verifier({
+            "goal": "搜索端侧模型并收藏",
+            "result": "已收藏端侧模型",
+            "pkg": "com.android.browser",
+            "elements": [elem_video],
+            "raw_nodes": [],
+        })
+        self.assertFalse(ok)
+        self.assertIn("wrong_app:com.android.browser", reason)
+
+        # 2. Unverified favorite/save rejected even in right app
+        ok, reason = planner.default_done_verifier({
+            "goal": "搜索端侧模型并收藏",
+            "result": "已收藏端侧模型",
+            "pkg": "com.example.video",
+            "elements": [elem_video],
+            "raw_nodes": [],
+        })
+        self.assertFalse(ok)
+        self.assertEqual(reason, "save_not_verified")
+
+        # 3. Verified saved state + grounded evidence passes
+        elem_saved = planner.IndexedElement(
+            idx=0, node=None, cls_short="Btn", label="已收藏", primary_label="已收藏",
+            flags=("clk", "sel"), bounds=(40, 200, 200, 300), clickable=True, editable=False,
+        )
+        elem_title = planner.IndexedElement(
+            idx=1, node=None, cls_short="Text", label="端侧模型部署教程", primary_label="端侧模型部署教程",
+            flags=("txt",), bounds=(40, 320, 600, 400), clickable=False, editable=False,
+        )
+        ok, reason = planner.default_done_verifier({
+            "goal": "搜索端侧模型并收藏",
+            "result": "已收藏端侧模型部署教程",
+            "pkg": "com.example.video",
+            "elements": [elem_saved, elem_title],
+            "raw_nodes": [],
+        })
+        self.assertTrue(ok, reason)
+
+        # 4. Placeholder or ungrounded result rejected
+        ok, reason = planner.default_done_verifier({
+            "goal": "查看蓝牙开关状态",
+            "result": "done",
+            "pkg": "com.android.settings",
+            "elements": [elem_title],
+            "raw_nodes": [],
+        })
+        self.assertFalse(ok)
+        self.assertIn("missing_task_evidence", reason)
+
+        # 5. Cursor C09 adapter protocol hook in run_task_loop
+        class _MockC09Adapter:
+            def __init__(self):
+                self.dumped = 0
+                self.executed = []
+                self.verified = 0
+
+            def dump_active_tree(self, *, retries: int = 3):
+                self.dumped += 1
+                return (
+                    '<hierarchy rotation="0">'
+                    '<node text="端侧模型" content-desc="已收藏" class="android.widget.Button" '
+                    'package="com.example.video" clickable="true" selected="true" enabled="true" bounds="[40,200][300,300]" />'
+                    '</hierarchy>'
+                )
+
+            def execute_action(self, action, elements, pkg, width, height):
+                self.executed.append(action)
+                return {"ok": True, "error": "", "detail": "c09_ok"}
+
+            def verify_done(self, ctx):
+                self.verified += 1
+                return True, "c09_readback_ok"
+
+        adapter = _MockC09Adapter()
+        self.assertIsInstance(adapter, planner.C09ExecutionAdapter)
+        seq = iter([
+            ('{"action":"click","id":0}', {"prompt_n": 100, "predicted_n": 8}, {}),
+            ('{"action":"done","result":"已收藏端侧模型"}', {"prompt_n": 110, "predicted_n": 10}, {}),
+        ])
+        with mock.patch.object(planner, "chat", side_effect=lambda **kw: next(seq)), \
+             mock.patch.object(planner.time, "sleep"):
+            rep = planner.run_task_loop(
+                "搜索端侧模型并收藏",
+                base_url="http://127.0.0.1:18084",
+                max_steps=3,
+                c09_adapter=adapter,
+            )
+        self.assertEqual(rep["status"], "done")
+        self.assertEqual(rep["execution_backend"], "c09_adapter")
+        self.assertEqual(len(adapter.executed), 1)
+        self.assertEqual(adapter.verified, 1)
+        self.assertGreaterEqual(adapter.dumped, 2)
+
+    def test_eval_resume_rejects_config_drift_and_compare_markdown(self):
+        _, va = b04_data.build_datasets(
+            train_parquet=None,
+            val_parquet=None,
+            train_size=80,
+            val_size=20,
+            zh_ratio=1.0,
+            seed=20261226,
+        )
+        subset = va[:2]
+        with tempfile.TemporaryDirectory() as td:
+            pred_path = Path(td) / "preds.jsonl"
+            call_count = {"n": 0}
+
+            def _fake_chat(**kwargs):
+                call_count["n"] += 1
+                return ('{"action":"back"}', {"prompt_n": 120, "predicted_n": 6, "prompt_ms": 50.0, "predicted_ms": 10.0}, {})
+
+            with mock.patch.object(b04_eval, "chat", side_effect=_fake_chat):
+                # First run evaluates 2 rows and writes per-step provenance
+                out1, recs1 = b04_eval.evaluate_model_on_rows(
+                    subset,
+                    base_url="http://colab-remote:18084",
+                    prompt_mode="v2",
+                    checkpoint_jsonl=pred_path,
+                    data_sha256="data_hash_1",
+                    model_tag="v2",
+                    model_sha256="model_hash_A",
+                )
+                self.assertEqual(call_count["n"], 2)
+                self.assertEqual(len(recs1), 2)
+                self.assertEqual(recs1[0]["model_sha256"], "model_hash_A")
+                self.assertEqual(recs1[0]["data_sha256"], "data_hash_1")
+                self.assertTrue(recs1[0]["sample_id"].startswith("clean_0001_"))
+                self.assertIn("config_fingerprint", recs1[0])
+
+                # Same config resumes cleanly with 0 extra LLM calls
+                out2, recs2 = b04_eval.evaluate_model_on_rows(
+                    subset,
+                    base_url="http://colab-remote:18084",
+                    prompt_mode="v2",
+                    checkpoint_jsonl=pred_path,
+                    data_sha256="data_hash_1",
+                    model_tag="v2",
+                    model_sha256="model_hash_A",
+                )
+                self.assertEqual(call_count["n"], 2)
+                self.assertEqual(len(recs2), 2)
+                self.assertEqual(out1["overall"]["action_accuracy"], out2["overall"]["action_accuracy"])
+
+                # Changed model_sha256 MUST refuse to reuse old predictions!
+                with self.assertRaises(ValueError):
+                    b04_eval.evaluate_model_on_rows(
+                        subset,
+                        base_url="http://colab-remote:18084",
+                        prompt_mode="v2",
+                        checkpoint_jsonl=pred_path,
+                        data_sha256="data_hash_1",
+                        model_tag="v2",
+                        model_sha256="model_hash_B",
+                    )
+
+                # Changed prompt_mode MUST also refuse to reuse old predictions!
+                with self.assertRaises(ValueError):
+                    b04_eval.evaluate_model_on_rows(
+                        subset,
+                        base_url="http://colab-remote:18084",
+                        prompt_mode="v1",
+                        checkpoint_jsonl=pred_path,
+                        data_sha256="data_hash_1",
+                        model_tag="v2",
+                        model_sha256="model_hash_A",
+                    )
+
+        # Verify strict v1 vs v2 comparison Markdown builder
+        def _mock_rep(action_acc: float, target_acc: float, exact_acc: float, false_done: float, pert_acc: float, data_sha: str = "sha_same"):
+            return {
+                "eval_data_sha256": data_sha,
+                "eval_n": 300,
+                "perturb_n": 120,
+                "use_grammar": True,
+                "model_tag": "mock",
+                "model": {
+                    "overall": {
+                        "n": 300,
+                        "action_accuracy": action_acc,
+                        "target_accuracy": target_acc,
+                        "exact_action_match": exact_acc,
+                        "false_done_rate": false_done,
+                        "recovery_accuracy": 0.85,
+                    },
+                    "en": {"n": 210, "action_accuracy": action_acc, "exact_action_match": exact_acc},
+                    "zh": {"n": 90, "action_accuracy": action_acc, "exact_action_match": exact_acc},
+                    "no_premature_done_slices": {
+                        "empty_tree": {"n": 10, "exact_action_match": 0.9, "false_done_rate": 0.0},
+                        "wrong_app": {"n": 10, "exact_action_match": 0.8, "false_done_rate": 0.0},
+                        "search_incomplete": {"n": 10, "exact_action_match": 0.8, "false_done_rate": 0.0},
+                        "not_saved": {"n": 10, "exact_action_match": 0.8, "false_done_rate": 0.0},
+                        "consecutive_failures": {"n": 20, "exact_action_match": 0.85, "false_done_rate": 0.0},
+                    },
+                },
+                "id_perturbation": {
+                    "n": 120,
+                    "original_exact_match": exact_acc,
+                    "perturbed_exact_match": pert_acc,
+                    "delta_exact_match": round(pert_acc - exact_acc, 4),
+                    "target_accuracy_drop": round(exact_acc - pert_acc, 4),
+                },
+            }
+
+        rep_v1 = _mock_rep(0.60, 0.53, 0.47, 0.12, 0.45)
+        rep_v2 = _mock_rep(0.84, 0.78, 0.74, 0.02, 0.72)
+        md = b04_eval.build_v1_vs_v2_compare_markdown(rep_v1, rep_v2)
+        self.assertIn("Action Accuracy", md)
+        self.assertIn("PASS: Action Accuracy >= 80%", md)
+        self.assertIn("PASS: False Done Rate <= 3%", md)
+        self.assertIn("not_saved", md)
+        self.assertIn("consecutive_failures", md)
+
+        # Mismatched data SHA must raise ValueError
+        with self.assertRaises(ValueError):
+            b04_eval.build_v1_vs_v2_compare_markdown(rep_v1, _mock_rep(0.84, 0.78, 0.74, 0.02, 0.72, data_sha="sha_diff"))
 
 
 if __name__ == "__main__":

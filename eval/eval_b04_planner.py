@@ -16,6 +16,7 @@ Never relies solely on token_acc. Supports `--dry-run` for offline baseline & se
 
 import argparse
 from collections import Counter, defaultdict
+import hashlib
 import json
 import math
 import random
@@ -33,8 +34,11 @@ if str(ROOT) not in sys.path:
 from llm_client import DEFAULT_BASE_URL, chat, health  # noqa: E402
 from scripts.build_b04_planner_data import (  # noqa: E402
     NO_PREMATURE_DONE_KINDS,
+    canonical_raw_episode_id,
+    extract_goal_from_user_prompt,
     extract_layout_signature,
     norm_text,
+    verify_gates,
 )
 from scripts.exp_a11y_tree_planner import (  # noqa: E402
     IndexedElement,
@@ -281,6 +285,106 @@ def run_layout_only_baseline(
     }
 
 
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(8 * 1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _sample_id(split: str, idx: int, row: Dict[str, Any]) -> str:
+    meta = row.get("meta") or {}
+    ep = str(meta.get("episode_id", ""))
+    step = str(meta.get("step_id", ""))
+    raw = f"{split}|{idx}|{ep}|{step}|{row['messages'][1]['content']}|{row['messages'][2]['content']}"
+    return f"{split}_{idx:04d}_{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:10]}"
+
+
+def build_inference_fingerprint(
+    *,
+    data_sha256: str,
+    model_tag: str,
+    model_sha256: str,
+    prompt_mode: str,
+    use_grammar: bool,
+    cache_prompt: bool,
+    temperature: float,
+    max_tokens: int,
+    system_prompt_sha256: str,
+    split: str,
+) -> Tuple[Dict[str, Any], str]:
+    """Return canonical inference config dict and deterministic SHA-256 fingerprint."""
+    cfg = {
+        "split": split,
+        "prompt_mode": prompt_mode,
+        "use_grammar": bool(use_grammar),
+        "cache_prompt": bool(cache_prompt),
+        "temperature": float(temperature),
+        "max_tokens": int(max_tokens),
+        "system_prompt_sha256": system_prompt_sha256,
+    }
+    payload = json.dumps(
+        {
+            "data_sha256": data_sha256,
+            "model_tag": model_tag,
+            "model_sha256": model_sha256,
+            "inference_config": cfg,
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    return cfg, hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def audit_val_against_v1_train(
+    v1_train_rows: Sequence[Dict[str, Any]],
+    val_rows: Sequence[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Check B04-v2 validation set for cross-overlap against legacy B04-v1 training set."""
+    tr_raw_eps = {
+        canonical_raw_episode_id((r.get("meta") or {}).get("raw_episode_id") or (r.get("meta") or {}).get("episode_id", ""))
+        for r in v1_train_rows
+    }
+    tr_goals = {norm_text(extract_goal_from_user_prompt(r["messages"][1]["content"])) for r in v1_train_rows}
+    tr_prompts = {norm_text(r["messages"][1]["content"]) for r in v1_train_rows}
+
+    exact_goal_indices: List[int] = []
+    raw_ep_indices: List[int] = []
+    prompt_indices: List[int] = []
+    for idx, r in enumerate(val_rows, 1):
+        meta = r.get("meta") or {}
+        raw_ep = canonical_raw_episode_id(meta.get("raw_episode_id") or meta.get("episode_id", ""))
+        if raw_ep and raw_ep in tr_raw_eps:
+            raw_ep_indices.append(idx)
+        if norm_text(extract_goal_from_user_prompt(r["messages"][1]["content"])) in tr_goals:
+            exact_goal_indices.append(idx)
+        if norm_text(r["messages"][1]["content"]) in tr_prompts:
+            prompt_indices.append(idx)
+
+    gate_audit = verify_gates(
+        v1_train_rows,
+        val_rows,
+        min_train=max(1, len(v1_train_rows)),
+        max_train=max(1, len(v1_train_rows)),
+        expected_val=len(val_rows),
+    )
+    return {
+        "v1_train_n": len(v1_train_rows),
+        "val_n": len(val_rows),
+        "raw_episode_overlap": len(raw_ep_indices),
+        "prompt_overlap": len(prompt_indices),
+        "template_family_overlap": gate_audit["template_family_overlap"],
+        "goal_exact_overlap": len(exact_goal_indices),
+        "goal_exact_val_indices": exact_goal_indices,
+        "goal_near_dup_overlap": gate_audit["goal_near_dup_overlap"],
+        "near_dup_examples": gate_audit["near_dup_examples"][:5],
+        "fair_comparison_clean_eps_and_prompts": (
+            len(raw_ep_indices) == 0 and len(prompt_indices) == 0 and gate_audit["template_family_overlap"] == 0
+        ),
+    }
+
+
 def evaluate_model_on_rows(
     rows: Sequence[Dict[str, Any]],
     *,
@@ -288,32 +392,64 @@ def evaluate_model_on_rows(
     prompt_mode: str = "v1",
     use_grammar: bool = True,
     cache_prompt: bool = False,
+    temperature: float = 0.0,
     max_tokens: int = 48,
     timeout: float = 60.0,
     checkpoint_jsonl: Optional[Path] = None,
+    data_sha256: str = "",
+    model_tag: str = "",
+    model_sha256: str = "",
+    split: str = "clean",
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
-    """Run live inference against `llama-server` on `rows` with optional per-step JSONL resume."""
-    recs: List[Dict[str, Any]] = []
-    done_by_idx: Dict[int, Dict[str, Any]] = {}
-    if checkpoint_jsonl is not None and checkpoint_jsonl.is_file():
-        for ln in checkpoint_jsonl.read_text(encoding="utf-8").splitlines():
-            if not ln.strip():
-                continue
-            item = json.loads(ln)
-            if isinstance(item.get("idx"), int):
-                done_by_idx[item["idx"]] = item
-        if done_by_idx:
-            print(f"  [Resume] Loaded {len(done_by_idx)} cached records from {checkpoint_jsonl.name}", flush=True)
-    if checkpoint_jsonl is not None:
-        checkpoint_jsonl.parent.mkdir(parents=True, exist_ok=True)
+    """Run live inference against `llama-server` on `rows` with config-verified per-step JSONL resume.
 
+    Refuses to reuse cached predictions whenever data_sha256, model_sha256, model_tag,
+    or inference_config changes.
+    """
     sys_override = PLANNER_SYSTEM_PROMPT_V1 if prompt_mode == "v1" else (
         PLANNER_SYSTEM_PROMPT if prompt_mode == "v2" else None
     )
+    sys_ref = sys_override if sys_override is not None else (rows[0]["messages"][0]["content"] if rows else "")
+    sys_sha = hashlib.sha256(sys_ref.encode("utf-8")).hexdigest()
+    inf_cfg, cfg_fp = build_inference_fingerprint(
+        data_sha256=data_sha256,
+        model_tag=model_tag,
+        model_sha256=model_sha256,
+        prompt_mode=prompt_mode,
+        use_grammar=use_grammar,
+        cache_prompt=cache_prompt,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        system_prompt_sha256=sys_sha,
+        split=split,
+    )
+
+    recs: List[Dict[str, Any]] = []
+    done_by_sid: Dict[str, Dict[str, Any]] = {}
+    if checkpoint_jsonl is not None and checkpoint_jsonl.is_file():
+        for ln_no, ln in enumerate(checkpoint_jsonl.read_text(encoding="utf-8").splitlines(), 1):
+            if not ln.strip():
+                continue
+            item = json.loads(ln)
+            rec_fp = item.get("config_fingerprint")
+            if rec_fp != cfg_fp:
+                raise ValueError(
+                    f"Checkpoint config mismatch in {checkpoint_jsonl} line {ln_no}: "
+                    f"cached config_fingerprint={rec_fp!r} != current {cfg_fp!r} "
+                    "(refusing to reuse stale predictions across changed data/model/inference config)."
+                )
+            sid = item.get("sample_id")
+            if isinstance(sid, str) and sid:
+                done_by_sid[sid] = item
+        if done_by_sid:
+            print(f"  [Resume] Verified & loaded {len(done_by_sid)} cached records from {checkpoint_jsonl.name}", flush=True)
+    if checkpoint_jsonl is not None:
+        checkpoint_jsonl.parent.mkdir(parents=True, exist_ok=True)
 
     for idx, r in enumerate(rows, 1):
-        if idx in done_by_idx:
-            recs.append(done_by_idx[idx])
+        sid = _sample_id(split, idx, r)
+        if sid in done_by_sid:
+            recs.append(done_by_sid[sid])
             continue
         sys_msg = sys_override if sys_override is not None else r["messages"][0]["content"]
         user_msg = r["messages"][1]["content"]
@@ -334,7 +470,7 @@ def evaluate_model_on_rows(
                 ],
                 grammar=grammar,
                 max_tokens=max_tokens,
-                temperature=0.0,
+                temperature=temperature,
                 cache_prompt=cache_prompt,
                 base_url=base_url,
                 timeout=timeout,
@@ -352,6 +488,12 @@ def evaluate_model_on_rows(
 
         recs.append({
             "idx": idx,
+            "sample_id": sid,
+            "data_sha256": data_sha256,
+            "model_tag": model_tag,
+            "model_sha256": model_sha256,
+            "inference_config": inf_cfg,
+            "config_fingerprint": cfg_fp,
             "episode_id": meta.get("episode_id", ""),
             "template_family": meta.get("template_family", ""),
             "scenario": meta.get("scenario", ""),
@@ -395,27 +537,134 @@ def evaluate_model_on_rows(
     return summary, recs
 
 
+def build_v1_vs_v2_compare_markdown(rep_a: Dict[str, Any], rep_b: Dict[str, Any]) -> str:
+    """Strictly verify identical evaluation protocol and format fair B04-v1 vs B04-v2 Markdown report."""
+    for key in ("eval_data_sha256", "eval_n", "perturb_n", "use_grammar"):
+        if rep_a.get(key) != rep_b.get(key):
+            raise ValueError(
+                f"Unfair comparison refused: {key} differs ({rep_a.get(key)!r} vs {rep_b.get(key)!r}). "
+                "Never splice partial historical runs; re-evaluate both models on identical dataset & protocol."
+            )
+    ma = (rep_a.get("model") or {}).get("overall") or {}
+    mb = (rep_b.get("model") or {}).get("overall") or {}
+    ena = (rep_a.get("model") or {}).get("en") or {}
+    enb = (rep_b.get("model") or {}).get("en") or {}
+    zha = (rep_a.get("model") or {}).get("zh") or {}
+    zhb = (rep_b.get("model") or {}).get("zh") or {}
+    pa = rep_a.get("id_perturbation") or {}
+    pb = rep_b.get("id_perturbation") or {}
+
+    def _pct_s(v: Optional[float]) -> str:
+        return f"{v * 100:.2f}%" if isinstance(v, (int, float)) else "—"
+
+    def _pp_s(v: Optional[float]) -> str:
+        return f"{v * 100:+.2f} pp" if isinstance(v, (int, float)) else "—"
+
+    tag_a = rep_a.get("model_tag") or "B04-v1"
+    tag_b = rep_b.get("model_tag") or "B04-v2"
+    drop_b = abs(min(0.0, float((pb.get("delta") or {}).get("exact_action_match") or 0.0)))
+    targets = [
+        ("Action Accuracy >= 80%", (mb.get("action_accuracy") or 0.0) >= 0.80),
+        ("Target Accuracy >= 75%", (mb.get("target_accuracy") or 0.0) >= 0.75),
+        ("Exact Action Match >= 70%", (mb.get("exact_action_match") or 0.0) >= 0.70),
+        ("False Done Rate <= 3%", (mb.get("false_done_rate") or 1.0) <= 0.03),
+        ("ID Perturbation Drop <= 10pp", drop_b <= 0.10),
+    ]
+
+    lines = [
+        f"# B04-v1 vs B04-v2 公平离线泛化对照报告（n={rep_a.get('eval_n')}, perturb={rep_a.get('perturb_n')}）",
+        "",
+        f"- 统一验证集 SHA-256: `{rep_a.get('eval_data_sha256')}` | GBNF: `{rep_a.get('use_grammar')}` | `temperature=0.0`",
+        "",
+        f"| 指标 | {tag_a} | {tag_b} | 变化 (v2 - v1) |",
+        "| :--- | ---: | ---: | ---: |",
+        f"| Action Accuracy | {_pct_s(ma.get('action_accuracy'))} | {_pct_s(mb.get('action_accuracy'))} | {_pp_s((mb.get('action_accuracy') or 0) - (ma.get('action_accuracy') or 0))} |",
+        f"| Target Accuracy | {_pct_s(ma.get('target_accuracy'))} | {_pct_s(mb.get('target_accuracy'))} | {_pp_s((mb.get('target_accuracy') or 0) - (ma.get('target_accuracy') or 0))} |",
+        f"| Exact Action Match | {_pct_s(ma.get('exact_action_match'))} | {_pct_s(mb.get('exact_action_match'))} | {_pp_s((mb.get('exact_action_match') or 0) - (ma.get('exact_action_match') or 0))} |",
+        f"| False Done Rate | {_pct_s(ma.get('false_done_rate'))} | {_pct_s(mb.get('false_done_rate'))} | {_pp_s((mb.get('false_done_rate') or 0) - (ma.get('false_done_rate') or 0))} |",
+        f"| Recovery Accuracy (Exact) | {_pct_s(ma.get('recovery_exact_acc'))} | {_pct_s(mb.get('recovery_exact_acc'))} | {_pp_s((mb.get('recovery_exact_acc') or 0) - (ma.get('recovery_exact_acc') or 0))} |",
+        f"| EN Exact Match (n={enb.get('n')}) | {_pct_s(ena.get('exact_action_match'))} | {_pct_s(enb.get('exact_action_match'))} | {_pp_s((enb.get('exact_action_match') or 0) - (ena.get('exact_action_match') or 0))} |",
+        f"| ZH Exact Match (n={zhb.get('n')}) | {_pct_s(zha.get('exact_action_match'))} | {_pct_s(zhb.get('exact_action_match'))} | {_pp_s((zhb.get('exact_action_match') or 0) - (zha.get('exact_action_match') or 0))} |",
+        f"| ID 扰动前 Exact (n={pb.get('n')}) | {_pct_s((pa.get('before') or {}).get('exact_action_match'))} | {_pct_s((pb.get('before') or {}).get('exact_action_match'))} | — |",
+        f"| ID 扰动后 Exact (n={pb.get('n')}) | {_pct_s((pa.get('after') or {}).get('exact_action_match'))} | {_pct_s((pb.get('after') or {}).get('exact_action_match'))} | — |",
+        f"| ID 扰动变化 ΔExact | {_pp_s((pa.get('delta') or {}).get('exact_action_match'))} | {_pp_s((pb.get('delta') or {}).get('exact_action_match'))} | — |",
+        "",
+        "## 5 类禁止提前 `done` 失败切片",
+        "",
+        f"| 切片 | {tag_a} False Done / Exact | {tag_b} False Done / Exact |",
+        "| :--- | :---: | :---: |",
+    ]
+    bda = ma.get("no_premature_done_breakdown") or {}
+    bdb = mb.get("no_premature_done_breakdown") or {}
+    for kind in NO_PREMATURE_DONE_KINDS:
+        sa, sb = bda.get(kind) or {}, bdb.get(kind) or {}
+        lines.append(
+            f"| `{kind}` (n={sb.get('n', sa.get('n', 0))}) | "
+            f"{_pct_s(sa.get('false_done_rate'))} / {_pct_s(sa.get('exact_match_rate'))} | "
+            f"{_pct_s(sb.get('false_done_rate'))} / {_pct_s(sb.get('exact_match_rate'))} |"
+        )
+    lines.extend(["", "## 阶段目标核验（" + tag_b + "）"])
+    for label, ok_flag in targets:
+        lines.append(f"- {'PASS' if ok_flag else 'FAIL'}: {label}")
+    return "\n".join(lines) + "\n"
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--train-jsonl", type=Path, default=ROOT / "data" / "b04_planner_train.jsonl")
     p.add_argument("--eval-jsonl", type=Path, default=ROOT / "data" / "b04_planner_val.jsonl")
+    p.add_argument("--v1-train-jsonl", type=Path,
+                   default=ROOT / "eval_logs" / "b04_v1_data_backup" / "b04_planner_train_v1.jsonl",
+                   help="Optional legacy B04-v1 train JSONL for cross-leakage fairness audit")
     p.add_argument("--base-url", default=DEFAULT_BASE_URL)
-    p.add_argument("--prompt-mode", choices=("native", "v1", "v2"), default="v1",
-                   help="System prompt mode: 'v1' matches B04-v1 weights, 'native' uses file's prompt")
+    p.add_argument("--model-tag", default="", help="Model identifier (e.g. b04-v1-3b / b04-v2-3b)")
+    p.add_argument("--model-sha256", default="", help="SHA-256 of the evaluated GGUF weights")
+    p.add_argument("--model-path", type=Path, default=None, help="Optional GGUF path to hash for metadata only (never loaded)")
+    p.add_argument("--prompt-mode", choices=("native", "v1", "v2"), default="v2",
+                   help="System prompt mode: 'v1' matches B04-v1 weights, 'v2'/'native' matches B04-v2")
     p.add_argument("--limit", type=int, default=0, help="Optional cap on eval samples (0 = all)")
     p.add_argument("--perturb-limit", type=int, default=120, help="Number of samples for ID perturbation stress test")
     p.add_argument("--seed", type=int, default=20261226)
     p.add_argument("--no-grammar", action="store_true")
     p.add_argument("--cache-prompt", action="store_true")
-    p.add_argument("--dry-run", action="store_true", help="Run offline layout-only baseline and perturbation check without LLM")
-    p.add_argument("--checkpoint-dir", type=Path, default=None, help="Optional directory for per-step JSONL resume checkpoints")
+    p.add_argument("--dry-run", action="store_true", help="Run offline layout-only baseline, cross-audit & perturbation check without LLM")
+    p.add_argument("--checkpoint-dir", type=Path, default=None, help="Directory for config-verified per-step JSONL resume checkpoints")
+    p.add_argument("--compare", nargs=2, type=Path, metavar=("V1_JSON", "V2_JSON"),
+                   help="Fairly compare two completed JSON reports (refuses mismatched datasets/protocols)")
+    p.add_argument("--compare-out", type=Path, default=None, help="Optional Markdown output path for --compare")
     p.add_argument("--out", type=Path, default=None)
     args = p.parse_args(argv)
+
+    if args.compare:
+        rep_a = json.loads(args.compare[0].read_text(encoding="utf-8"))
+        rep_b = json.loads(args.compare[1].read_text(encoding="utf-8"))
+        md = build_v1_vs_v2_compare_markdown(rep_a, rep_b)
+        print(md)
+        if args.compare_out is not None:
+            args.compare_out.parent.mkdir(parents=True, exist_ok=True)
+            args.compare_out.write_text(md, encoding="utf-8")
+        return 0
+
+    if not args.dry_run and sys.platform == "win32" and ("127.0.0.1" in args.base_url or "localhost" in args.base_url):
+        raise SystemExit(
+            "Local Windows model evaluation is strictly forbidden to protect host memory/DWM. "
+            "Run live evaluation on Colab L4 only, or pass --dry-run / --compare for offline checks."
+        )
+
+    eval_data_sha256 = _sha256_file(args.eval_jsonl)
+    model_sha256 = args.model_sha256.strip()
+    if not model_sha256 and args.model_path is not None and args.model_path.is_file():
+        model_sha256 = _sha256_file(args.model_path)
 
     train_rows = [json.loads(l) for l in args.train_jsonl.read_text(encoding="utf-8").splitlines() if l.strip()]
     eval_rows = [json.loads(l) for l in args.eval_jsonl.read_text(encoding="utf-8").splitlines() if l.strip()]
     if args.limit and args.limit > 0:
         eval_rows = eval_rows[: args.limit]
+
+    v1_cross_audit = None
+    if args.v1_train_jsonl is not None and args.v1_train_jsonl.is_file():
+        v1_rows = [json.loads(l) for l in args.v1_train_jsonl.read_text(encoding="utf-8").splitlines() if l.strip()]
+        v1_cross_audit = audit_val_against_v1_train(v1_rows, eval_rows)
 
     # Build ID-perturbed subset (select samples with >=2 controls so permutation is non-trivial)
     orig_for_perturb: List[Dict[str, Any]] = []
@@ -433,11 +682,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     report: Dict[str, Any] = {
         "eval_jsonl": str(args.eval_jsonl.name),
+        "eval_data_sha256": eval_data_sha256,
+        "model_tag": args.model_tag,
+        "model_sha256": model_sha256,
         "eval_n": len(eval_rows),
         "perturb_n": len(perturbed_rows),
         "prompt_mode": args.prompt_mode,
         "use_grammar": not args.no_grammar,
         "cache_prompt": args.cache_prompt,
+        "temperature": 0.0,
+        "v1_train_cross_audit": v1_cross_audit,
         "layout_only_baseline": layout_baseline,
         "layout_only_baseline_perturbed": layout_baseline_perturbed["overall"],
     }
@@ -450,7 +704,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         clean_ckpt = (args.checkpoint_dir / "clean_preds.jsonl") if args.checkpoint_dir else None
         pert_ckpt = (args.checkpoint_dir / "perturbed_preds.jsonl") if args.checkpoint_dir else None
 
-        print(f"[Eval 1/2] Evaluating model on {len(eval_rows)} clean samples (prompt_mode={args.prompt_mode})...", flush=True)
+        print(f"[Eval 1/2] Evaluating {args.model_tag or 'model'} on {len(eval_rows)} clean samples (prompt_mode={args.prompt_mode})...", flush=True)
         model_summary, model_recs = evaluate_model_on_rows(
             eval_rows,
             base_url=args.base_url,
@@ -458,6 +712,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             use_grammar=not args.no_grammar,
             cache_prompt=args.cache_prompt,
             checkpoint_jsonl=clean_ckpt,
+            data_sha256=eval_data_sha256,
+            model_tag=args.model_tag,
+            model_sha256=model_sha256,
+            split="clean",
         )
 
         # Match original subset indices for exact apples-to-apples ID perturbation comparison
@@ -465,7 +723,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         orig_sub_recs = [rec for r, rec in zip(eval_rows, model_recs) if id(r) in orig_id_set]
         orig_sub_metrics = compute_metrics(orig_sub_recs)
 
-        print(f"[Eval 2/2] Evaluating model on {len(perturbed_rows)} ID-perturbed samples...", flush=True)
+        print(f"[Eval 2/2] Evaluating {args.model_tag or 'model'} on {len(perturbed_rows)} ID-perturbed samples...", flush=True)
         pert_summary, pert_recs = evaluate_model_on_rows(
             perturbed_rows,
             base_url=args.base_url,
@@ -473,10 +731,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             use_grammar=not args.no_grammar,
             cache_prompt=args.cache_prompt,
             checkpoint_jsonl=pert_ckpt,
+            data_sha256=eval_data_sha256,
+            model_tag=args.model_tag,
+            model_sha256=model_sha256,
+            split="perturbed",
         )
         pert_metrics = pert_summary["overall"]
 
         report["model"] = model_summary
+        if v1_cross_audit and v1_cross_audit.get("goal_exact_val_indices"):
+            excl = set(v1_cross_audit["goal_exact_val_indices"])
+            report["model_excluding_v1_exact_goals"] = compute_metrics([r for r in model_recs if r["idx"] not in excl])
         report["id_perturbation"] = {
             "n": len(perturbed_rows),
             "before": {

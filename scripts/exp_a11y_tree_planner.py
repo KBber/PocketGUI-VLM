@@ -24,7 +24,7 @@ import re
 import sys
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Tuple, Union, runtime_checkable
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -64,6 +64,89 @@ UNSAFE_TAP_FALLBACK_ERRORS = frozenset({
 })
 
 DoneVerifier = Callable[[Dict[str, Any]], Tuple[bool, str]]
+
+
+@runtime_checkable
+class C09ExecutionAdapter(Protocol):
+    """Reserved execution/verification adapter interface for Cursor's C09 native bridge."""
+
+    def dump_active_tree(self, *, retries: int = 3) -> Optional[str]:
+        ...
+
+    def execute_action(
+        self,
+        action: Dict[str, Any],
+        elements: Sequence["IndexedElement"],
+        pkg: str,
+        width: int,
+        height: int,
+    ) -> Dict[str, Any]:
+        ...
+
+    def verify_done(self, ctx: Dict[str, Any]) -> Tuple[bool, str]:
+        ...
+
+
+@dataclass(frozen=True)
+class DonePolicy:
+    """Generic completion-verification policy (zero app-specific hardcoding)."""
+
+    expected_packages: Tuple[str, ...] = ()
+    forbidden_packages: Tuple[str, ...] = ()
+    require_saved: Optional[bool] = None  # None = auto-infer from goal text
+    require_evidence_terms: Tuple[str, ...] = ()
+    require_screen_grounding: bool = True
+    reject_unrequested_launcher_or_browser: bool = True
+
+
+_PLACEHOLDER_DONE_RESULTS = frozenset({
+    "done",
+    "ok",
+    "okay",
+    "success",
+    "completed",
+    "finished",
+    "完成",
+    "已完成",
+    "好了",
+    "成功",
+    "已操作",
+    "操作完成",
+})
+
+_SAVE_GOAL_KEYWORDS = ("收藏", "加入收藏", "书签", "bookmark", "favorite", "favourite", "save to")
+_SAVED_STATE_POSITIVE_TEXT = (
+    "已收藏",
+    "取消收藏",
+    "已选中",
+    "已加入收藏",
+    "saved",
+    "bookmarked",
+    "favorited",
+    "favourited",
+    "remove from",
+    "unsave",
+)
+_SAVE_CONTROL_KEYWORDS = ("收藏", "bookmark", "favorite", "favourite", "save", "star")
+_BROWSER_LAUNCHER_PKG_MARKERS = (
+    "browser",
+    "chrome",
+    "miui.home",
+    "launcher",
+    "quicksearchbox",
+)
+_BROWSER_LAUNCHER_GOAL_KEYWORDS = (
+    "浏览器",
+    "网页",
+    "桌面",
+    "主屏幕",
+    "主页",
+    "browser",
+    "chrome",
+    "web",
+    "home screen",
+    "launcher",
+)
 
 _CLASS_SHORT = {
     "TextView": "Text",
@@ -562,20 +645,117 @@ def _bounds_center(bounds: Tuple[int, int, int, int]) -> Optional[Tuple[int, int
     return (x1 + x2) // 2, (y1 + y2) // 2
 
 
-def default_done_verifier(ctx: Dict[str, Any]) -> Tuple[bool, str]:
-    """Built-in minimal external verifier hook for `done` (rejects empty-tree transitions).
+def _extract_grounding_tokens(text: str) -> List[str]:
+    """Extract meaningful >=2-char ASCII words and CJK bigrams for generic screen grounding."""
+    raw = str(text or "").lower()
+    stop_cjk = {"打开", "进入", "点击", "查看", "完成", "任务", "应用", "软件", "页面", "已经", "确认"}
+    tokens: List[str] = []
+    for tok in re.findall(r"[a-z0-9_.-]{2,}", raw):
+        tokens.append(tok)
+    for run in re.findall(r"[\u4e00-\u9fff]{2,}", raw):
+        if run in stop_cjk:
+            continue
+        if len(run) <= 4:
+            tokens.append(run)
+        for i in range(len(run) - 1):
+            bg = run[i : i + 2]
+            if bg not in stop_cjk:
+                tokens.append(bg)
+    return tokens
 
-    Callers / native bridge integrations can pass a stricter `done_verifier` to enforce
-    target package, visible evidence, or readback verification before accepting `done`.
-    """
-    elements = ctx.get("elements") or ()
-    raw_nodes = ctx.get("raw_nodes") or ()
-    if not elements and not raw_nodes:
-        return False, "empty_tree"
-    result_text = str(ctx.get("result", "")).strip()
-    if not result_text:
-        return False, "empty_result"
-    return True, "ok"
+
+def _collect_screen_text(elements: Sequence[IndexedElement], raw_nodes: Sequence[Node]) -> str:
+    parts: List[str] = []
+    for el in elements:
+        if el.label:
+            parts.append(el.label)
+        if el.primary_label and el.primary_label != el.label:
+            parts.append(el.primary_label)
+    for n in raw_nodes:
+        t = (n.attr.get("text") or "").strip()
+        d = (n.attr.get("content-desc") or "").strip()
+        if t:
+            parts.append(t)
+        if d:
+            parts.append(d)
+    return " ".join(parts).lower()
+
+
+def _has_verified_saved_state(elements: Sequence[IndexedElement], raw_nodes: Sequence[Node]) -> bool:
+    for el in elements:
+        lbl = f"{el.label} {el.primary_label}".lower()
+        if any(k in lbl for k in _SAVED_STATE_POSITIVE_TEXT):
+            return True
+        if any(k in lbl for k in _SAVE_CONTROL_KEYWORDS) and ("sel" in el.flags or "chkd" in el.flags):
+            return True
+    for n in raw_nodes:
+        lbl = f"{n.attr.get('text', '')} {n.attr.get('content-desc', '')}".lower()
+        if any(k in lbl for k in _SAVED_STATE_POSITIVE_TEXT):
+            return True
+        if any(k in lbl for k in _SAVE_CONTROL_KEYWORDS) and (n.flag("selected") or n.flag("checked")):
+            return True
+    return False
+
+
+def make_done_verifier(policy: Optional[DonePolicy] = None) -> DoneVerifier:
+    """Create a generic `done` verifier enforcing app, evidence, and saved-state boundaries."""
+    pol = policy or DonePolicy()
+
+    def _verify(ctx: Dict[str, Any]) -> Tuple[bool, str]:
+        elements = ctx.get("elements") or ()
+        raw_nodes = ctx.get("raw_nodes") or ()
+        pkg = str(ctx.get("pkg") or "").strip()
+        goal = str(ctx.get("goal") or "").strip()
+        result_text = str(ctx.get("result") or "").strip()
+
+        if not elements and not raw_nodes:
+            return False, "empty_tree"
+        if not result_text:
+            return False, "empty_result"
+        if result_text.lower() in _PLACEHOLDER_DONE_RESULTS:
+            return False, "missing_task_evidence:placeholder_result"
+
+        if pol.expected_packages and pkg not in pol.expected_packages:
+            return False, f"wrong_app:{pkg or 'unknown'}"
+        if pol.forbidden_packages and pkg in pol.forbidden_packages:
+            return False, f"wrong_app:{pkg}"
+
+        if pol.reject_unrequested_launcher_or_browser and pkg:
+            pkg_low = pkg.lower()
+            goal_low = goal.lower()
+            if any(m in pkg_low for m in _BROWSER_LAUNCHER_PKG_MARKERS) and not any(
+                k in goal_low for k in _BROWSER_LAUNCHER_GOAL_KEYWORDS
+            ):
+                return False, f"wrong_app:{pkg}"
+
+        need_saved = (
+            pol.require_saved
+            if pol.require_saved is not None
+            else any(k in goal.lower() for k in _SAVE_GOAL_KEYWORDS)
+        )
+        if need_saved and not _has_verified_saved_state(elements, raw_nodes):
+            return False, "save_not_verified"
+
+        screen_blob = _collect_screen_text(elements, raw_nodes)
+        if pol.require_evidence_terms:
+            if not any(term.lower() in screen_blob for term in pol.require_evidence_terms if term.strip()):
+                return False, "missing_task_evidence:required_term_absent"
+
+        if pol.require_screen_grounding:
+            if not screen_blob.strip():
+                return False, "missing_task_evidence:blank_screen"
+            res_tokens = _extract_grounding_tokens(result_text)
+            goal_tokens = _extract_grounding_tokens(goal)
+            check_tokens = res_tokens or goal_tokens
+            if check_tokens and not any(tok in screen_blob for tok in check_tokens):
+                return False, "missing_task_evidence:ungrounded_result"
+
+        return True, "ok"
+
+    return _verify
+
+
+default_done_verifier: DoneVerifier = make_done_verifier(DonePolicy())
 
 
 def execute_action(
@@ -729,8 +909,13 @@ def run_task_loop(
     timeout: float = 60.0,
     settle_s: float = 1.6,
     done_verifier: Optional[DoneVerifier] = default_done_verifier,
+    c09_adapter: Optional[C09ExecutionAdapter] = None,
 ) -> Dict[str, Any]:
-    """Run generic A11y numbered tree planner for up to `max_steps` steps."""
+    """Run generic A11y numbered tree planner for up to `max_steps` steps.
+
+    If `c09_adapter` (Cursor C09 native execution/verification interface) is supplied,
+    tree dumping, action execution, and `done` readback verification delegate to it.
+    """
     t_start = time.perf_counter()
     history: List[str] = []
     steps_log: List[Dict[str, Any]] = []
@@ -738,10 +923,15 @@ def run_task_loop(
     status = "max_steps_exceeded"
     final_result = ""
 
+    def _dump_xml(retries: int) -> Optional[str]:
+        if c09_adapter is not None:
+            return c09_adapter.dump_active_tree(retries=retries)
+        return a11y_bridge.dump_xml(retries=retries, windows="active", fresh=True)
+
     for step in range(1, max_steps + 1):
         raw_nodes: List[Node] = []
         for _attempt in range(3):
-            xml = a11y_bridge.dump_xml(retries=3, windows="active", fresh=True)
+            xml = _dump_xml(retries=3)
             raw_nodes = parse(xml or "")
             if raw_nodes:
                 break
@@ -810,6 +1000,8 @@ def run_task_loop(
                     verified_ok, verify_reason = done_verifier(done_ctx)
                 else:
                     verified_ok, verify_reason = True, "verifier_disabled"
+                if verified_ok and c09_adapter is not None and hasattr(c09_adapter, "verify_done"):
+                    verified_ok, verify_reason = c09_adapter.verify_done(done_ctx)
                 done_verified = bool(verified_ok)
                 if verified_ok:
                     exec_res = {"ok": True, "error": "", "detail": f"done({act.get('result', '')}):verified={verify_reason}"}
@@ -825,12 +1017,15 @@ def run_task_loop(
                     history.append(format_history_entry(step, act, "error", error=err_tag))
             else:
                 try:
-                    exec_res = execute_action(act, elements, pkg, width=width, height=height)
+                    if c09_adapter is not None:
+                        exec_res = c09_adapter.execute_action(act, elements, pkg, width, height)
+                    else:
+                        exec_res = execute_action(act, elements, pkg, width=width, height=height)
                 except Exception as exc:
                     exec_res = {"ok": False, "error": type(exc).__name__, "detail": f"exec_exception:{type(exc).__name__}:{exc}"}
 
                 time.sleep(settle_s)
-                after_nodes = parse(a11y_bridge.dump_xml(retries=2, windows="active", fresh=True) or "")
+                after_nodes = parse(_dump_xml(retries=2) or "")
                 after_pkg = foreground_package(after_nodes) or ""
                 after_elems = prune_ui_tree(after_nodes, width, height, max_nodes=max_nodes)
                 sig_after = tree_signature(after_elems, after_pkg)
@@ -902,6 +1097,7 @@ def run_task_loop(
         "max_prompt_tokens": max_prompt_tokens,
         "use_grammar": use_grammar,
         "cache_prompt": cache_prompt,
+        "execution_backend": "c09_adapter" if c09_adapter is not None else "a11y_bridge",
         "total_ms": total_ms,
         "steps": steps_log,
     }

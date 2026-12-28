@@ -381,3 +381,26 @@
   - **测试结果**：`cmd /c tools\start.cmd` 通过；6 个脚本/评测/测试文件 `py_compile` 通过；[tests/test_b04_planner.py](../tests/test_b04_planner.py) **`12/12`** 通过；全量 `python -X utf8 -m unittest discover -s tests` 共 **`247`** 项（`246` 通过，`1` 项缺本地 `ui.xml` 跳过）；`git diff --check origin/main HEAD` 通过；本地 `llama-server` 残留 `0`。
   - **阻塞项**：① 本机 Ollama 附带的 `llama-server.exe` 为纯 CPU 编译版（无法启用 RTX 3050 CUDA），因此 B04-v1 最后 50 条 clean、120 条 ID 扰动与实测 `llama-server` Prefill 延迟消融已按指令暂停（脚本已补 `--checkpoint-dir` 断点续跑），待配好 CUDA 版 `llama-server` 或统一安排 GPU/真机算力后补全；② B04-v2 真实脱敏控件树待 Cursor 交付后经 `--real-trees-jsonl` 接入再统一排期 Colab 训练。
   - **回滚方式**：按相反顺序 `git revert` 本日志提交与 `fd4929050d361a1e93b3864411fccca2d7c2e225`（主流程代码零改动）。
+
+### 2026-12-28 19:05 +08:00｜Antigravity｜B04-v2 训练前检查、Colab L4 训练/公平对照/Prefill 消融就绪与执行边界加固（严格零本机模型执行，等待 Colab L4）
+
+- **最高优先级执行约束落地（严禁本机模型实验）**：已在 [scripts/run_b04_planner.py](../scripts/run_b04_planner.py)、[eval/eval_b04_planner.py](../eval/eval_b04_planner.py) 与 [eval/bench_b04_prefill_ablation.py](../eval/bench_b04_prefill_ablation.py) 全部加入 Windows 本机模型执行硬拦截（非 `--dry-run` / `--offline-only` 下禁止本机运行或访问本机 `localhost/127.0.0.1` 推理服务），本轮全程零模型加载、零本机 `llama-server`、零自申请 Colab、零连接手机。保留 `d35a1a3`、旧 B04-v1 权重、原始轨迹及 250 条阶段性结果，未触碰 `android/`、`a11y_bridge.py`、Hybrid/社媒语音模块、`log.md` 或 `main`。
+- **1. 任务一：B04-v2 训练前检查与跨版本防泄漏审计**：
+  - 保留 `data/b04_planner_train.jsonl`（4,000 条）与 `data/b04_planner_val.jsonl`（300 条，SHA-256 `bcd006f2ad8f40521ce0414ba43a0a59a9ba8802009d39db9a36c210bc0f5686`）；`v2_train` vs `v2_val` 复核：`raw_episode_overlap=0`、`goal_exact_overlap=0`、`goal_near_dup_overlap=0`、`prompt_overlap=0`、`template_family_overlap=0`；Layout-Only 中文 Exact Match `19.05%`（Target Acc `0.0%`）。
+  - **新增 `v1_train`（3,860 条）vs `v2_val`（300 条）交叉审计（`--v1-train-jsonl`）**：`raw_episode_overlap=0`、`prompt_overlap=0`、`template_family_overlap=0`；仅检出 **`2` 条英文 AndroidControl 目标字符串精确相同**（`val#82` `ac_214`、`val#131` `ac_3117`）及 **`5` 条英文近重复**（中文 0 交叉）。评测器已自动补充 `model_excluding_v1_exact_goals` 剔除子集指标，不改动锁定 300 条验证集且确保新旧对照完全公平。
+  - **断点续跑防串用加固**：[eval/eval_b04_planner.py](../eval/eval_b04_planner.py) 逐条持久化 `sample_id`、`data_sha256`、`model_tag`、`model_sha256`、`inference_config` 及 `config_fingerprint`；续跑时若数据、模型或任意推理参数变化直接抛出 `ValueError` 拒绝复用旧预测。
+- **2. 任务二 & 任务三：Colab L4 训练与公平对照管线就绪**：
+  - [scripts/run_b04_planner.py](../scripts/run_b04_planner.py) 默认切换至 B04-v2 配置：干净 `Qwen/Qwen2.5-3B-Instruct` 基座、LoRA `r=16 / a=32`、BF16 + SDPA、`bs4×ga4`、`lr=1e-4`、**默认 2 Epochs**、`eval_steps=100`、`save_steps=100`、`save_total_limit=6`（保留全部中间 checkpoint）；导出独立命名 **`pocketgui-planner-v2-3b-q4_0.gguf`**；支持 `--export-checkpoint` 按独立动作指标覆写导出节点，并记录完整 `training_curve`、`train_wall_sec`、峰值显存、CU 前后差值（`--cu-before/--cu-after`）、SHA-256 与 `weight_provenance`。
+  - [eval/eval_b04_planner.py](../eval/eval_b04_planner.py) 新增严格 `--compare <v1.json> <v2.json> [--compare-out <md>]`：强校验双方 `eval_data_sha256`、`eval_n=300`、`perturb_n=120`、`use_grammar` 完全一致（禁止拼接旧 250 条结果），输出全量指标、中英文分组、ID 扰动前后、5 类失败切片与阶段门禁（`Action≥80% / Target≥75% / Exact≥70% / False Done≤3% / ID 下降≤10pp`）自动核验表。
+- **3. 任务四：Prefill 上下文消融升级与静态保留率实测**：
+  - [eval/bench_b04_prefill_ablation.py](../eval/bench_b04_prefill_ablation.py) 已将 `350` Token 档位切换为精简 `PLANNER_SYSTEM_PROMPT_COMPACT`（近 3 步历史），与 `500` 完整 Prompt、`250` 精简 Prompt（近 2 步历史）、`cache_prompt` 开关及 `stable` vs `unstable` 前缀构成完整 Colab 消融矩阵，并统计目标保留率、动作准确率、Prefill 耗时与缓存加速比（明示 Colab 速度仅用于相对对比，不替代真机验收）。
+  - **静态目标控件保留率实测（`--offline-only --prompt-mode v2`）**：
+    - `500` 完整 Prompt：Val P50 `472.0` tok / `6.92` 节点 / 目标保留率 **`100.0%`**；原始 AC 120 屏 `83.33%`；
+    - **`350` 精简 Prompt（核心甜点）**：Val P50 **`296.5` tok（-37.2%）** / `6.92` 节点 / 目标保留率 **`100.0%`**（EN `100%` / ZH `100%`）；原始 AC 120 屏 P50 `328.0` tok / `7.38` 节点 / 目标保留率 **`87.50%`**（反超 500 完整 Prompt）；
+    - `250` 精简 Prompt：Val P50 `232.0` tok / `4.30` 节点 / 目标保留率 `74.14%`（EN `66.12%` / ZH `92.45%`）；原始 AC 120 屏 `64.17%`。
+- **4. 任务五：执行边界 `done` 验证加固与 Cursor C09 接口预留**：
+  - [scripts/exp_a11y_tree_planner.py](../scripts/exp_a11y_tree_planner.py) 新增 `DonePolicy` 与 `make_done_verifier()` 并升级 `default_done_verifier`：拦截空树、空/占位结果、错误应用（含未请求时的浏览器/桌面包名）、未验证收藏态（目标含收藏但屏幕未见 `已收藏/取消收藏/sel/chkd`）及无屏幕证据支撑的 `done`；继续保持输入与提交分离（`submit_enter=False`）及过期控件禁止盲目坐标回退。
+  - 新增 `@runtime_checkable class C09ExecutionAdapter(Protocol)`（`dump_active_tree` / `execute_action` / `verify_done`），在 `run_task_loop(..., c09_adapter=...)` 预留 Cursor C09 执行与回读验证接入点。
+- **5. 离线回归测试与待触发 Colab L4 事项**：
+  - **测试结果（零模型加载）**：[tests/test_b04_planner.py](../tests/test_b04_planner.py) **`14/14`** 通过；全量 `python -X utf8 -m unittest discover -s tests` 共 **`249`** 项（`248` 通过，`1` 项缺本地 `ui.xml` 跳过）；`eval/bench_b04_prefill_ablation.py --offline-only`、`eval/eval_b04_planner.py --dry-run`、`scripts/run_b04_planner.py --model-size 3b --dry-run` 均通过。
+  - **等待用户提供并确认 Colab L4 后执行**：① 核实 GPU（NVIDIA L4）与环境；② 跑 `run_b04_planner.py --model-size 3b --epochs 2` 导出 `pocketgui-planner-v2-3b-q4_0.gguf`；③ 同环境重评 B04-v1 与 B04-v2（300 Val + 120 ID 扰动）并生成 `--compare` 报告；④ 跑 `bench_b04_prefill_ablation.py`（500/350/250 × cache_prompt × stable/unstable prefix）。

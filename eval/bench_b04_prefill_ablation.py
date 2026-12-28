@@ -43,6 +43,7 @@ from scripts.exp_a11y_tree_planner import (  # noqa: E402
     build_action_grammar,
     build_planner_messages,
     estimate_tokens,
+    parse_action,
     prune_ui_tree,
 )
 from eval.eval_b04_planner import parse_prompt_elements  # noqa: E402
@@ -118,9 +119,12 @@ def _rebuild_prompt_under_budget(
         )
 
     history = [] if hist_line == "无" else [h.strip() for h in hist_line.split(";") if h.strip()]
-    eff_sys = PLANNER_SYSTEM_PROMPT_COMPACT if budget <= 280 else system_prompt
+    # Compact system prompt for both 350 and 250 token budgets so controls are not crowded out.
+    eff_sys = PLANNER_SYSTEM_PROMPT_COMPACT if budget <= 360 else system_prompt
     if budget <= 280:
         history = history[-2:]
+    elif budget <= 360:
+        history = history[-3:]
     msgs, kept = build_planner_messages(
         goal, pkg, history, prioritized, max_prompt_tokens=budget, system_prompt=eff_sys
     )
@@ -178,6 +182,7 @@ def run_offline_budget_retention_study(
                     retained_en.append(retained)
         eval_results[str(b)] = {
             "budget": b,
+            "prompt_variant": "compact" if b <= 360 else "full",
             "n": len(eval_rows),
             "est_tokens_p50": _pct([float(x) for x in est_toks], 0.5),
             "est_tokens_p95": _pct([float(x) for x in est_toks], 0.95),
@@ -226,7 +231,7 @@ def run_offline_budget_retention_study(
 
         raw_ac_results = {}
         for b in budgets:
-            eff_sys = PLANNER_SYSTEM_PROMPT_COMPACT if b <= 280 else system_prompt
+            eff_sys = PLANNER_SYSTEM_PROMPT_COMPACT if b <= 360 else system_prompt
             toks_b: List[int] = []
             nodes_b: List[int] = []
             hits = 0
@@ -335,14 +340,19 @@ def run_live_prefill_ablation(
         prompt_n_list: List[int] = []
         cache_n_list: List[int] = []
         raw_outs: List[str] = []
+        act_hits = 0
+        retained_flags: List[bool] = []
 
         for sess in sessions:
             # Flush slot cache between sessions by running one dummy uncached boundary if needed
             for step_i, row in enumerate(sess):
-                msgs, kept, _ = _rebuild_prompt_under_budget(
+                msgs, kept, retained = _rebuild_prompt_under_budget(
                     row, budget, system_prompt=system_prompt, prefix_mode=prefix_mode
                 )
+                if retained is not None:
+                    retained_flags.append(retained)
                 grammar = build_action_grammar(kept)
+                gold_obj = json.loads(row["messages"][2]["content"])
                 t0 = time.perf_counter()
                 raw_out, timings, _ = chat(
                     messages=msgs,
@@ -356,6 +366,10 @@ def run_live_prefill_ablation(
                 wall_ms = round((time.perf_counter() - t0) * 1000.0, 1)
                 wall_list.append(wall_ms)
                 raw_outs.append(raw_out.strip())
+                parsed = parse_action(raw_out, kept)
+                if parsed["ok"] and isinstance(parsed["action"], dict):
+                    if parsed["action"].get("action") == gold_obj.get("action"):
+                        act_hits += 1
                 if isinstance(timings.get("prompt_ms"), (int, float)):
                     prompt_ms_list.append(float(timings["prompt_ms"]))
                 if isinstance(timings.get("predicted_ms"), (int, float)):
@@ -371,9 +385,12 @@ def run_live_prefill_ablation(
         prefill_share = round(total_p / max(0.01, total_p + total_d), 4) if prompt_ms_list else None
         results[name] = {
             "budget": budget,
+            "prompt_variant": "compact" if budget <= 360 else "full",
             "cache_prompt": cache_flag,
             "prefix_mode": prefix_mode,
             "calls": len(wall_list),
+            "target_retention_rate": round(sum(retained_flags) / len(retained_flags), 4) if retained_flags else None,
+            "action_accuracy": round(act_hits / max(1, len(wall_list)), 4),
             "prompt_n_mean": round(sum(prompt_n_list) / max(1, len(prompt_n_list)), 1) if prompt_n_list else None,
             "cache_n_mean": round(sum(cache_n_list) / max(1, len(cache_n_list)), 1) if cache_n_list else 0.0,
             "prompt_ms_p50": _pct(prompt_ms_list, 0.5),
@@ -384,16 +401,25 @@ def run_live_prefill_ablation(
             "prefill_share": prefill_share,
         }
 
-    # Check output agreement between cache_off and cache_on at identical budget
+    # Check output agreement and relative prefill speedup between cache_off and cache_on
     agreement: Dict[str, float] = {}
+    cache_speedup: Dict[str, Optional[float]] = {}
     for b in budgets:
         off_outs = outputs_by_cfg.get(f"budget_{b}_cache_off_stable", [])
         on_outs = outputs_by_cfg.get(f"budget_{b}_cache_on_stable", [])
         if off_outs and len(off_outs) == len(on_outs):
             same = sum(1 for a, c in zip(off_outs, on_outs) if a == c)
             agreement[f"budget_{b}_cache_on_vs_off_agreement"] = round(same / len(off_outs), 4)
+        p_off = results.get(f"budget_{b}_cache_off_stable", {}).get("prompt_ms_p50")
+        p_on = results.get(f"budget_{b}_cache_on_stable", {}).get("prompt_ms_p50")
+        cache_speedup[f"budget_{b}_prefill_speedup_x"] = round(p_off / p_on, 2) if (p_off and p_on and p_on > 0) else None
 
-    return {"configs": results, "cache_output_agreement": agreement}
+    return {
+        "relative_speed_note": "Colab GPU latency is for relative ablation comparison only; never replaces on-device Xiaomi 13 latency acceptance.",
+        "configs": results,
+        "cache_output_agreement": agreement,
+        "cache_prefill_speedup": cache_speedup,
+    }
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -427,6 +453,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     }
 
     if not args.offline_only:
+        if sys.platform == "win32" and ("127.0.0.1" in args.base_url or "localhost" in args.base_url):
+            raise SystemExit(
+                "Local Windows live Prefill ablation is strictly forbidden. "
+                "Run live ablation on Colab L4 only, or pass --offline-only."
+            )
         ok, msg = health(args.base_url)
         if not ok:
             raise SystemExit(f"llama-server unavailable at {args.base_url}: {msg}")
