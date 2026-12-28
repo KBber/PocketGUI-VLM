@@ -9,7 +9,7 @@
 - 套接字对端仍只接受 shell / root UID。
 - 服务不声明 `canPerformGestures`，不接受裸坐标。
 - 点击走节点 `ACTION_CLICK`，滚动走 `ACTION_SCROLL_FORWARD/BACKWARD`，返回走 `GLOBAL_ACTION_BACK`。
-- 聚焦走 `ACTION_FOCUS`，必要时对可点击输入框补一次 `ACTION_CLICK`，不发送回车。
+- 聚焦走 `ACTION_FOCUS`，仅可编辑输入框在聚焦失败时可补一次 `ACTION_CLICK`。普通按钮不能作为 focus 目标，也不发送回车。
 - 写入文本走 `ACTION_SET_TEXT`，不触发 IME Enter，也不自动点击提交按钮。
 - 密码框拒绝点击。
 - 控件必须 `enabled`；点击还要求 `clickable`。

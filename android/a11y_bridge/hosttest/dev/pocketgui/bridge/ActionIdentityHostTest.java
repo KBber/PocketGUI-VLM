@@ -67,6 +67,13 @@ public final class ActionIdentityHostTest {
         failed += check("focus unique field", ActionIdentity.uniqueFocusable(nodes(
                 editable("pkg", "搜索", "", "[100,100][800,200]")),
                 "pkg", "搜索", "[100,100][800,200]").ok);
+        failed += check("focus rejects ordinary button", "not_focusable".equals(
+                ActionIdentity.uniqueFocusable(nodes(
+                n("pkg", "搜索", "", "[100,100][800,200]", true, true, false, false)),
+                "pkg", "搜索", "[100,100][800,200]").error));
+        failed += check("focus hint-only editable", ActionIdentity.uniqueFocusable(nodes(
+                hintEditable("pkg", "搜索系统设置项", "[80,120][1000,220]")),
+                "pkg", "搜索系统设置项", "[80,120][1000,220]").ok);
         failed += check("action id", ActionIdentity.validActionId("abcd1234")
                 && !ActionIdentity.validActionId("short")
                 && !ActionIdentity.validActionId("bad id!!"));
@@ -124,6 +131,11 @@ public final class ActionIdentityHostTest {
             String bounds) {
         return new ActionIdentity.Node(pkg, text, desc, java.util.Collections.<String>emptyList(),
                 bounds, false, true, false, false, true, true);
+    }
+
+    private static ActionIdentity.Node hintEditable(String pkg, String hint, String bounds) {
+        return new ActionIdentity.Node(pkg, "", "", java.util.Collections.singletonList(hint),
+                bounds, true, true, false, false, true, true);
     }
 
     private static int check(String name, boolean ok) {

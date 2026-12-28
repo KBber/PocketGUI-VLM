@@ -1,5 +1,16 @@
 # Cursor 工作日志
 
+## 2026-12-28 · Cursor · C09.1 审计反例修复
+
+- 目录 `feat/cursor-a11y`，基线 `e0529bf`。工作树开工时干净。未改 `main`、`log.md`、Hybrid、`social_agent.py`、`voice_control.py` 与 B04 训练脚本。只读参考 `d35a1a3` 的 `load_real_desensitized_trees`。未连接手机、未装 APK、未跑模型。
+- P0-1：同 `resource-id` 下「未收藏」变「关注」时，修复前会第二次点击「关注」；修复后 `semantic_conflict`，错误目标点击 0 次。旧「搜索」节点传入新树时，修复前按中心点绑到「关注」；修复后 `stale_control`，点击 0 次。
+- P0-2：已收藏再点、已收藏→未收藏判成功、无收藏控件后出现已收藏均已拦住。收藏前核验明确状态，已收藏跳过，未知拒绝。成功只认同一目标未收藏→已收藏。丢回执保持 `performed=None`，只回读。
+- P0-3：`password="false"` 的 TreeDumper XML 可处理。JSON 密码、`password=true` 节点文本、私信字段会脱敏；仅有 `sanitized=true` 不能通过检查。
+- P1-1：`WLAN` 不再匹配 `WLAN123`；错误 App 不验证成功；输入超时 `performed=None` 且保留 receipt；hint-only 输入框可绑定。focus 不再因 clickable 选中普通按钮，也不对普通按钮 `ACTION_CLICK`。
+- P1-2：收藏计数 25→26 记为 `noise_only`，不再让 scroll 验证成功。`content_count` 只统计内容项，不含全部可点击控件。
+- P1-3：Mock JSONL 补齐顶层 `target_label` / `target_bounds`。用 `d35a1a3` 读取器实测 11/11 导入，click/type 目标正确。未删除失败样例。
+- `tools\start.cmd` 通过。本地构建 APK，未安装。`test_a11y_c091.py` 18 项、`test_a11y_c09.py` 19 项、`test_a11y_b04_contract.py` 1 项通过。全量 280 项，279 通过，缺本地 `ui.xml` 跳过 1 项。等待二次审核。真机项仍未覆盖。
+
 ## 2026-12-28 · Cursor · C09 执行可靠性、状态验证与脱敏树工具
 
 - 目录 `feat/cursor-a11y`。开工后 `git fetch origin --prune`，工作树在同步前干净。当时 HEAD 已含此前合入记录，`origin/main` 为 `2607659`，`git merge --ff-only origin/main` 快进到 `26076595a62fadcc6952e73841baf04c9e24d0c3`。未 rebase、未强推、未合入其他 Agent 分支。只读 `logs/antigravity.md`，以及 `d35a1a3` 的 `docs/b04_v2_plan.md` 与 `scripts/build_b04_planner_data.py` 中的 `b04_real_tree_v1` 协议。未改 `hybrid_agent.py`、`hybrid_intent.py`、`social_agent.py`、`voice_control.py`、B04 训练/Planner 脚本、`main`、`log.md` 及其他 Agent 日志。未连接手机、未安装 APK、未启动模型。

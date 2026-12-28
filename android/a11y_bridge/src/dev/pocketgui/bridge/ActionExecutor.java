@@ -117,9 +117,13 @@ final class ActionExecutor {
                 return remember(actionId, out);
             }
             final AccessibilityNodeInfo target = snap.refs.get(decision.index);
+            if (!target.isEditable() && !target.isFocusable()) {
+                meta.put("error", "not_focusable");
+                return remember(actionId, out);
+            }
             boolean focused = target.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
-            if (!focused && target.isClickable()) {
-                // Focusing an EditText by click does not submit or send Enter.
+            if (!focused && target.isEditable()) {
+                // Clicking an EditText may focus it. Ordinary buttons are never clicked here.
                 focused = target.performAction(AccessibilityNodeInfo.ACTION_CLICK);
             }
             performed = focused;

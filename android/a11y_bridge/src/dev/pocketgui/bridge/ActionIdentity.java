@@ -187,7 +187,7 @@ final class ActionIdentity {
             labelled.add(i);
             if (requireEditable && node.editable) {
                 preferred.add(i);
-            } else if (requireFocusable && (node.focusable || node.editable || node.clickable)) {
+            } else if (requireFocusable && (node.focusable || node.editable)) {
                 preferred.add(i);
             }
         }
@@ -211,7 +211,7 @@ final class ActionIdentity {
         if (requireEditable && !node.editable) {
             return Decision.fail("not_editable");
         }
-        if (requireFocusable && !node.focusable && !node.editable && !node.clickable) {
+        if (requireFocusable && !node.focusable && !node.editable) {
             return Decision.fail("not_focusable");
         }
         return Decision.hit(hits.get(0));

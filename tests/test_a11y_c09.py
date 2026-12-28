@@ -303,7 +303,7 @@ class TestSanitizeAndMockTrees(unittest.TestCase):
             self.assertEqual(row["schema_version"], SCHEMA_VERSION)
             self.assertTrue(row["sanitized"])
             for key in ("episode_id", "template_family", "split_hint", "goal", "pkg",
-                        "history", "screen_size", "target_action"):
+                        "history", "screen_size", "target_action", "target_label", "target_bounds"):
                 self.assertIn(key, row)
 
 

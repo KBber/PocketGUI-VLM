@@ -14,16 +14,36 @@ from ui_tree import Node, foreground_package, parse
 _NOISE_TEXT = re.compile(
     r"(点赞|喜欢|评论|弹幕|播放|进度|倒计时|福袋|\d{1,2}:\d{2}|^\d+[\d.万亿wWkK+]*$)"
 )
+_COUNT_TOKEN = re.compile(r"[\d.]+[万亿wWkK+]?")
 _LOADING = ("加载中", "正在加载", "请稍候", "loading")
+_CHROME = frozenset({
+    "首页", "搜索", "我", "消息", "关注", "朋友", "返回", "关闭", "我知道了",
+    "设置", "取消", "确定", "允许", "拒绝",
+})
+_ACTIONISH = re.compile(r"(收藏|点赞|评论|分享|关注|按钮)")
+
+
+def _raw_label(node: Node) -> str:
+    text = (node.attr.get("text") or "").strip()
+    desc = (node.attr.get("content-desc") or "").strip()
+    hint = (node.attr.get("hint") or "").strip()
+    return text or desc or hint
+
+
+def _normalize_label(label: str) -> str:
+    if not label:
+        return ""
+    cleaned = _COUNT_TOKEN.sub("", label)
+    cleaned = re.sub(r"\s+", "", cleaned)
+    cleaned = cleaned.replace(",,", ",").replace("，，", "，").strip(" ,，")
+    return cleaned
 
 
 def _stable_label(node: Node) -> str:
-    text = (node.attr.get("text") or "").strip()
-    desc = (node.attr.get("content-desc") or "").strip()
-    label = text or desc
+    label = _raw_label(node)
     if not label or _NOISE_TEXT.search(label):
         return ""
-    return label
+    return _normalize_label(label) or label
 
 
 def page_signature(nodes: Sequence[Node], ignore_pkgs: Tuple[str, ...] = ("com.android.systemui",)) -> str:
@@ -61,20 +81,28 @@ def classify_tree(nodes: Sequence[Node], expected_pkg: str = "") -> str:
     return "ready"
 
 
+def _is_editable(node: Node) -> bool:
+    return node.flag("editable") or "EditText" in node.attr.get("class", "")
+
+
+def _edit_fields(nodes: Sequence[Node]) -> List[Node]:
+    return [n for n in nodes if _is_editable(n) and n.area > 0]
+
+
 def _edit_text(nodes: Sequence[Node]) -> str:
-    focused = [
-        n.attr.get("text", "")
-        for n in nodes
-        if n.flag("focused") and ("EditText" in n.attr.get("class", "") or n.flag("editable"))
-    ]
-    if focused:
+    focused = [n.attr.get("text", "") for n in _edit_fields(nodes) if n.flag("focused")]
+    if len(focused) == 1:
         return focused[0]
-    edits = [
-        n.attr.get("text", "")
-        for n in nodes
-        if "EditText" in n.attr.get("class", "") or n.flag("editable")
-    ]
+    edits = [n.attr.get("text", "") for n in _edit_fields(nodes)]
     return edits[0] if len(edits) == 1 else ""
+
+
+def favorite_identity_key(node: Node) -> str:
+    rid = node.attr.get("resource-id", "").strip()
+    if rid:
+        return "rid:" + rid
+    # Bounds stay stable across 未收藏/已收藏 flips; labels do not.
+    return "bnd:" + ",".join(str(v) for v in node.bounds)
 
 
 def _favorite_snapshot(nodes: Sequence[Node]) -> Dict[str, str]:
@@ -82,9 +110,33 @@ def _favorite_snapshot(nodes: Sequence[Node]) -> Dict[str, str]:
     for node in nodes:
         state = favorite_state(node)
         if state != "unknown":
-            key = node.attr.get("resource-id") or node.attr.get("content-desc") or node.attr.get("text")
-            states[str(key)] = state
+            states[favorite_identity_key(node)] = state
     return states
+
+
+def _content_labels(nodes: Sequence[Node]) -> Tuple[str, ...]:
+    labels = []
+    for node in nodes:
+        if not node.flag("clickable") or node.area <= 0:
+            continue
+        label = _stable_label(node)
+        if not label or label in _CHROME or _ACTIONISH.search(label):
+            continue
+        labels.append(label)
+    return tuple(labels)
+
+
+def _chrome_labels(nodes: Sequence[Node]) -> Tuple[str, ...]:
+    labels = []
+    for node in nodes:
+        label = _stable_label(node)
+        if label and (label in _CHROME or not node.flag("clickable")):
+            labels.append(label)
+    return tuple(labels)
+
+
+def content_count(nodes: Sequence[Node]) -> int:
+    return len(_content_labels(nodes))
 
 
 def state_diff(before: Sequence[Node], after: Sequence[Node], expected_pkg: str = "") -> Dict:
@@ -98,21 +150,37 @@ def state_diff(before: Sequence[Node], after: Sequence[Node], expected_pkg: str 
     text_after = _edit_text(after)
     fav_before = _favorite_snapshot(before)
     fav_after = _favorite_snapshot(after)
+    content_before = _content_labels(before)
+    content_after = _content_labels(after)
+    chrome_before = _chrome_labels(before)
+    chrome_after = _chrome_labels(after)
     kinds: List[str] = []
     if after_kind in ("empty_tree", "loading", "wrong_app"):
         kinds.append(after_kind)
     if before_pkg and after_pkg and before_pkg != after_pkg:
         kinds.append("page_changed")
-    elif before_sig != after_sig and after_kind == "ready":
+    elif after_kind == "ready" and chrome_before != chrome_after:
         kinds.append("page_changed")
+    elif before_sig != after_sig and after_kind == "ready" and content_before == content_after:
+        kinds.append("page_changed")
+    if content_before != content_after and after_kind == "ready":
+        kinds.append("content_changed")
     if text_before != text_after:
         kinds.append("text_changed")
-    if fav_before != fav_after and fav_after:
+    flipped = False
+    for key, state in fav_after.items():
+        prev = fav_before.get(key)
+        if prev in ("saved", "unsaved") and state in ("saved", "unsaved") and prev != state:
+            flipped = True
+    if flipped:
         kinds.append("favorite_flipped")
     selected_before = tuple(n.bounds for n in before if n.flag("selected"))
     selected_after = tuple(n.bounds for n in after if n.flag("selected"))
     if selected_before != selected_after:
         kinds.append("selection_flipped")
+        kinds.append("control_state_changed")
+    if fav_before != fav_after and not flipped:
+        kinds.append("control_state_changed")
     if not kinds and before_sig == after_sig:
         kinds.append("noise_only" if before and after else "unknown")
     if not kinds:
@@ -129,8 +197,37 @@ def state_diff(before: Sequence[Node], after: Sequence[Node], expected_pkg: str 
         "text_after": text_after,
         "favorite_before": fav_before,
         "favorite_after": fav_after,
+        "content_before": list(content_before),
+        "content_after": list(content_after),
+        "content_count_before": len(content_before),
+        "content_count_after": len(content_after),
         "signature_changed": before_sig != after_sig,
     }
+
+
+def favorite_transition(
+    before: Sequence[Node],
+    after: Sequence[Node],
+    target: Node,
+    *,
+    direction: str,
+) -> bool:
+    """True only when the same favorite control flipped in the requested direction."""
+    key = favorite_identity_key(target)
+    before_state = _favorite_snapshot(before).get(key) or favorite_state(target)
+    after_map = _favorite_snapshot(after)
+    after_state = after_map.get(key)
+    if after_state is None:
+        # Same control may keep identity via relocated node with same rid/label.
+        for node in after:
+            if favorite_state(node) != "unknown" and favorite_identity_key(node) == key:
+                after_state = favorite_state(node)
+                break
+    if direction == "favorite":
+        return before_state == "unsaved" and after_state == "saved"
+    if direction == "unfavorite":
+        return before_state == "saved" and after_state == "unsaved"
+    return False
 
 
 def readback_evidence(
@@ -158,7 +255,7 @@ def readback_evidence(
         "tree_kind": kind,
         "search_text": _edit_text(nodes),
         "candidates": candidates[:24],
-        "content_count": len(candidates),
+        "content_count": content_count(nodes),
         "detail_id": next(
             (_stable_label(n) for n in nodes if _stable_label(n) and not n.flag("clickable")),
             "",
@@ -184,12 +281,14 @@ def action_verified(diff: Dict, *, expect: str) -> bool:
     kinds = set(diff.get("kinds") or [])
     if "noise_only" in kinds or kinds == {"unknown"}:
         return False
-    mapping = {
-        "page": "page_changed",
-        "text": "text_changed",
-        "favorite": "favorite_flipped",
-        "selection": "selection_flipped",
-        "scroll": "page_changed",
-    }
-    needed = mapping.get(expect)
-    return bool(needed and needed in kinds)
+    if expect == "page":
+        return "page_changed" in kinds
+    if expect == "scroll":
+        return "content_changed" in kinds or "page_changed" in kinds
+    if expect == "text":
+        return "text_changed" in kinds
+    if expect == "favorite":
+        return "favorite_flipped" in kinds
+    if expect == "selection":
+        return "selection_flipped" in kinds
+    return False

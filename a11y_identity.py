@@ -1,7 +1,8 @@
 """Generic control relocation for the accessibility bridge.
 
 Matching uses package, resource-id, class, text, content-desc, bounds, parent and
-nearby context. Stale coordinates alone never authorize a click.
+nearby context. A shared resource-id never overrides a semantic conflict, and
+stale coordinates alone never authorize a click.
 """
 
 from dataclasses import dataclass
@@ -24,6 +25,7 @@ class ControlIdentity:
     class_name: str
     text: str
     content_desc: str
+    hint: str
     bounds: Tuple[int, int, int, int]
     parent_resource_id: str
     parent_label: str
@@ -39,13 +41,39 @@ class ControlIdentity:
             keys.append("text:" + self.text)
         if self.content_desc:
             keys.append("desc:" + self.content_desc)
+        if self.hint:
+            keys.append("hint:" + self.hint)
         return tuple(keys)
+
+    def action_labels(self) -> Tuple[str, ...]:
+        labels = []
+        if self.text:
+            labels.append(self.text)
+        if self.content_desc:
+            labels.append(self.content_desc)
+        if self.hint:
+            labels.append(self.hint)
+        return tuple(labels)
 
 
 def _label(node: Optional[Node]) -> str:
     if node is None:
         return ""
     return (node.attr.get("text") or node.attr.get("content-desc") or "").strip()
+
+
+def _node_action_labels(node: Node) -> Tuple[str, ...]:
+    labels = []
+    text = node.attr.get("text", "").strip()
+    desc = node.attr.get("content-desc", "").strip()
+    hint = node.attr.get("hint", "").strip()
+    if text:
+        labels.append(text)
+    if desc:
+        labels.append(desc)
+    if hint and hint not in labels:
+        labels.append(hint)
+    return tuple(labels)
 
 
 def snapshot_identity(node: Node) -> ControlIdentity:
@@ -56,6 +84,7 @@ def snapshot_identity(node: Node) -> ControlIdentity:
         class_name=node.attr.get("class", ""),
         text=node.attr.get("text", "").strip(),
         content_desc=node.attr.get("content-desc", "").strip(),
+        hint=node.attr.get("hint", "").strip(),
         bounds=node.bounds,
         parent_resource_id=(parent.attr.get("resource-id", "") if parent is not None else ""),
         parent_label=_label(parent),
@@ -65,16 +94,24 @@ def snapshot_identity(node: Node) -> ControlIdentity:
     )
 
 
+def _labels_compatible(identity: ControlIdentity, node: Node) -> bool:
+    wanted = identity.action_labels()
+    live = _node_action_labels(node)
+    if not wanted:
+        return True
+    return any(label in live for label in wanted)
+
+
 def _same_semantics(identity: ControlIdentity, node: Node) -> bool:
-    if identity.resource_id and node.attr.get("resource-id", "") == identity.resource_id:
+    """Require action labels to agree. resource-id alone cannot override a conflict."""
+    rid_equal = bool(identity.resource_id) and node.attr.get("resource-id", "") == identity.resource_id
+    if identity.resource_id and node.attr.get("resource-id", "") and not rid_equal:
+        return False
+    if identity.action_labels():
+        if not _labels_compatible(identity, node):
+            return False
         return True
-    text = node.attr.get("text", "").strip()
-    desc = node.attr.get("content-desc", "").strip()
-    if identity.text and text == identity.text:
-        return True
-    if identity.content_desc and desc == identity.content_desc:
-        return True
-    return False
+    return rid_equal
 
 
 def relocate(
@@ -98,6 +135,10 @@ def relocate(
         live_pkg = foreground_package(nodes)
         if live_pkg and live_pkg != expected_pkg:
             raise RelocateError("package_mismatch")
+    if identity.resource_id and identity.action_labels():
+        rid_hits = [n for n in pool if n.attr.get("resource-id", "") == identity.resource_id]
+        if rid_hits and not any(_labels_compatible(identity, n) for n in rid_hits):
+            raise RelocateError("semantic_conflict", candidates=len(rid_hits))
     hits = [n for n in pool if _same_semantics(identity, n)]
     if identity.class_name:
         class_hits = [n for n in hits if n.attr.get("class", "") == identity.class_name]
@@ -127,6 +168,8 @@ def relocate(
     chosen = hits[0]
     if chosen.flag("password"):
         raise RelocateError("password_blocked")
+    if identity.action_labels() and not _labels_compatible(identity, chosen):
+        raise RelocateError("semantic_conflict")
     return chosen
 
 
@@ -201,6 +244,7 @@ def identity_dict(identity: ControlIdentity) -> Dict:
         "class": identity.class_name,
         "text": identity.text,
         "content_desc": identity.content_desc,
+        "hint": identity.hint,
         "bounds": list(identity.bounds),
         "parent_resource_id": identity.parent_resource_id,
         "parent_label": identity.parent_label,

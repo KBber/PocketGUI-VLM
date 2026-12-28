@@ -12,10 +12,17 @@ from a11y_executor import (
     dispatch_a11y_result,
     favorite_state,
     resolve_click_for_node,
+    resolve_editable_for_node,
 )
 from a11y_identity import RelocateError, relocate, resolve_main_scroll, snapshot_identity
-from a11y_verify import action_verified, classify_tree, readback_evidence, state_diff
-from ui_tree import Node, parse
+from a11y_verify import (
+    action_verified,
+    classify_tree,
+    favorite_transition,
+    readback_evidence,
+    state_diff,
+)
+from ui_tree import Node, foreground_package, parse
 
 NON_IDEMPOTENT = frozenset({"favorite", "unfavorite", "submit", "set_text"})
 MAX_DUMPS = 3
@@ -70,6 +77,17 @@ def _nodes_from_dump(dump_fn: DumpFn, retries: int = MAX_DUMPS) -> List[Node]:
     return last
 
 
+def _favorite_node(target: Node) -> Node:
+    if favorite_state(target) != "unknown":
+        return target
+    cur = target.parent
+    while cur is not None:
+        if favorite_state(cur) != "unknown":
+            return cur
+        cur = cur.parent
+    return target
+
+
 def execute_click(
     target: Node,
     nodes: Sequence[Node],
@@ -92,6 +110,24 @@ def execute_click(
             evidence=readback_evidence(before, expected_pkg),
             recovery="need_fresh_tree" if tree_kind in ("empty_tree", "loading") else "wrong_app",
         )
+    fav_target = _favorite_node(target) if kind in ("favorite", "unfavorite") else target
+    if kind in ("favorite", "unfavorite"):
+        state = favorite_state(fav_target)
+        if state == "unknown":
+            return empty_result(
+                error="favorite_unknown", elapsed_ms=_ms(t0), retryable=False,
+                evidence=readback_evidence(before, expected_pkg),
+            )
+        wanted = "saved" if kind == "favorite" else "unsaved"
+        if state == wanted:
+            return empty_result(
+                performed=False, verified=True, error=None, retryable=False,
+                elapsed_ms=_ms(t0), recovery="already_in_state",
+                evidence=readback_evidence(before, expected_pkg),
+                target={"package": expected_pkg, "favorite": state},
+            )
+        target = fav_target
+        expect = "favorite"
     try:
         pkg, label, bounds = resolve_click_for_node(
             target, before, width, height, expected_pkg=expected_pkg,
@@ -109,6 +145,11 @@ def execute_click(
             live = relocate(
                 identity, fresh, expected_pkg=pkg or expected_pkg, require_clickable=True,
             )
+            if kind in ("favorite", "unfavorite"):
+                live_state = favorite_state(live)
+                wanted = "unsaved" if kind == "favorite" else "saved"
+                if live_state != wanted:
+                    raise RelocateError("semantic_conflict")
             pkg, label, bounds = resolve_click_for_node(
                 live, fresh, width, height, expected_pkg=pkg or expected_pkg,
             )
@@ -120,13 +161,11 @@ def execute_click(
                 evidence=readback_evidence(fresh, expected_pkg, before_nodes=before),
                 recovery="relocate_failed",
             )
-        if kind in NON_IDEMPOTENT:
-            # First dispatch never performed; a unique relocate may click once.
-            pass
         receipt = a11y_bridge.click(pkg, label, bounds, readback=False)
         classified = classify_receipt(receipt)
         relocated = True
         before = fresh
+        target = live
 
     try:
         dispatch_a11y_result(receipt)
@@ -138,8 +177,11 @@ def execute_click(
     except A11yReceiptUncertain as exc:
         after = _nodes_from_dump(dump_fn)
         diff = state_diff(before, after, expected_pkg)
+        verified = False
+        if kind in ("favorite", "unfavorite"):
+            verified = favorite_transition(before, after, target, direction=kind)
         return empty_result(
-            performed=None, verified=False, error=exc.reason, retryable=False,
+            performed=None, verified=verified, error=exc.reason, retryable=False,
             before=readback_evidence(before, expected_pkg),
             after=readback_evidence(after, expected_pkg, before_nodes=before),
             state_diff=diff, elapsed_ms=_ms(t0), receipt=classified,
@@ -149,7 +191,10 @@ def execute_click(
 
     after = _nodes_from_dump(dump_fn)
     diff = state_diff(before, after, expected_pkg)
-    verified = action_verified(diff, expect=expect)
+    if kind in ("favorite", "unfavorite"):
+        verified = favorite_transition(before, after, target, direction=kind)
+    else:
+        verified = action_verified(diff, expect=expect)
     recovery = None
     if not verified:
         recovery = "no_progress" if "noise_only" in (diff.get("kinds") or []) else "unverified"
@@ -239,12 +284,6 @@ def execute_back(
     t0 = time.perf_counter()
     dump_fn = dump_fn or (lambda: a11y_bridge.dump_xml(retries=1))
     before = list(nodes)
-    kind = classify_tree(before, expected_pkg)
-    if kind == "empty_tree":
-        # Cold start may have an empty tree; back is still allowed, but success is never assumed.
-        pass
-    elif kind == "wrong_app":
-        pass
     receipt = a11y_bridge.back(package=expected_pkg, readback=False)
     classified = classify_receipt(receipt)
     try:
@@ -280,6 +319,11 @@ def execute_back(
     )
 
 
+def _receipt_lost(receipt: Dict) -> bool:
+    classified = classify_receipt(receipt)
+    return classified.get("kind") == "lost"
+
+
 def execute_input(
     field: Node,
     nodes: Sequence[Node],
@@ -295,40 +339,72 @@ def execute_input(
     t0 = time.perf_counter()
     dump_fn = dump_fn or (lambda: a11y_bridge.dump_xml(retries=1))
     before = list(nodes)
+    tree_kind = classify_tree(before, expected_pkg)
+    if tree_kind != "ready":
+        return empty_result(
+            error=tree_kind, elapsed_ms=_ms(t0),
+            evidence=readback_evidence(before, expected_pkg),
+            recovery="need_fresh_tree" if tree_kind in ("empty_tree", "loading") else "wrong_app",
+        )
     try:
-        pkg, label, bounds = resolve_click_for_node(
+        pkg, label, bounds = resolve_editable_for_node(
             field, before, width, height, expected_pkg=expected_pkg,
         )
+        identity = snapshot_identity(field)
     except A11yActionRejected as exc:
-        return empty_result(error=exc.reason, elapsed_ms=_ms(t0))
+        return empty_result(error=exc.reason, elapsed_ms=_ms(t0), receipt=None)
     focus_receipt = a11y_bridge.focus(pkg, label, bounds, readback=False)
     if not focus_receipt.get("ok"):
+        classified = classify_receipt(focus_receipt)
+        lost = classified.get("kind") == "lost"
         return empty_result(
             error=focus_receipt.get("error") or "focus_failed",
-            receipt=classify_receipt(focus_receipt), elapsed_ms=_ms(t0),
+            performed=None if lost else bool(focus_receipt.get("performed")),
+            receipt=classified, elapsed_ms=_ms(t0),
+            recovery="readback_only" if lost else None,
+            retryable=False,
         )
     set_receipt = a11y_bridge.set_text(pkg, label, bounds, text, readback=False)
+    classified = classify_receipt(set_receipt)
     if not set_receipt.get("ok"):
+        lost = classified.get("kind") == "lost"
+        after = _nodes_from_dump(dump_fn) if lost else before
         return empty_result(
             error=set_receipt.get("error") or "set_text_failed",
-            performed=bool(set_receipt.get("performed")),
-            receipt=classify_receipt(set_receipt), elapsed_ms=_ms(t0),
+            performed=None if lost else bool(set_receipt.get("performed")),
+            receipt=classified, elapsed_ms=_ms(t0),
             retryable=False,
+            recovery="readback_only" if lost else None,
+            after=readback_evidence(after, expected_pkg, before_nodes=before) if lost else None,
+            evidence=readback_evidence(after, expected_pkg, before_nodes=before) if lost else None,
         )
     after = _nodes_from_dump(dump_fn)
     diff = state_diff(before, after, expected_pkg)
-    typed = (diff.get("text_after") or "") == text or text in (diff.get("text_after") or "")
+    after_pkg = foreground_package(after) if after else ""
+    verified = False
+    live = None
+    try:
+        live = relocate(identity, after, expected_pkg=pkg or expected_pkg, require_editable=True)
+    except RelocateError:
+        live = None
+    if (
+        classify_tree(after, expected_pkg) == "ready"
+        and after_pkg == (expected_pkg or pkg)
+        and live is not None
+        and (live.attr.get("text") or "") == text
+    ):
+        verified = True
     result = empty_result(
         performed=True,
-        verified=typed,
+        verified=verified,
         target={"package": pkg, "label": label, "bounds": list(bounds), "text": text},
         before=readback_evidence(before, expected_pkg),
         after=readback_evidence(after, expected_pkg, before_nodes=before),
         state_diff=diff,
         elapsed_ms=_ms(t0),
         evidence=readback_evidence(after, expected_pkg, before_nodes=before),
-        receipt=classify_receipt(set_receipt),
-        recovery=None if typed else "unverified",
+        receipt=classified,
+        recovery=None if verified else "unverified",
     )
     if submit_node is not None:
         result["error"] = "submit_not_implied"

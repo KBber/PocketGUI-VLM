@@ -79,6 +79,32 @@ def mock_record(scenario: str, split_hint: str = "train") -> dict:
         "wrong_app": {"action": "back"},
         "recovery_back": {"action": "back"},
     }[scenario]
+    target_label = {
+        "nav_settings": "设置",
+        "system_search": "搜索系统设置项",
+        "douyin_feed": "视频",
+        "xhs_detail": "收藏 93",
+        "bili_grid": "视频 端侧部署",
+        "popup": "我知道了",
+        "live": "点击进入直播间",
+        "search_fail": "",
+        "empty_tree": "",
+        "wrong_app": "",
+        "recovery_back": "",
+    }[scenario]
+    target_bounds = {
+        "nav_settings": [40, 200, 240, 400],
+        "system_search": [80, 120, 1000, 220],
+        "douyin_feed": [0, 0, 1080, 2400],
+        "xhs_detail": [700, 2200, 900, 2360],
+        "bili_grid": [20, 300, 520, 900],
+        "popup": [300, 1280, 780, 1400],
+        "live": [40, 400, 400, 500],
+        "search_fail": None,
+        "empty_tree": None,
+        "wrong_app": None,
+        "recovery_back": None,
+    }[scenario]
     row = {
         "schema_version": SCHEMA_VERSION,
         "sanitized": True,
@@ -91,6 +117,8 @@ def mock_record(scenario: str, split_hint: str = "train") -> dict:
         "screen_size": [1080, 2400],
         "raw_xml": xml,
         "target_action": action,
+        "target_label": target_label,
+        "target_bounds": target_bounds,
         "scenario": scenario,
         "allow_empty_tree": scenario == "empty_tree",
         "no_premature_done": scenario in ("empty_tree", "wrong_app", "search_fail"),
@@ -131,10 +159,14 @@ def main() -> int:
     ap.add_argument("--sanitize", default="", help="sanitize an existing JSONL in place to --out")
     ap.add_argument("--out", default="", help="output path for --sanitize")
     ap.add_argument("--replay", default="", help="replay a sanitized JSONL")
-    ap.add_argument("--live", action="store_true", help="refused in this round; phone capture waits for authorization")
+    ap.add_argument("--live", action="store_true", help="controlled live-capture entry; still refused until a later authorized phone session")
+    ap.add_argument("--operator-ack", default="", help="must equal authorized-session before any future live capture")
     args = ap.parse_args()
     if args.live:
-        print("live capture is disabled until the operator authorizes a phone session", file=sys.stderr)
+        if args.operator_ack != "authorized-session":
+            print("live capture requires --operator-ack authorized-session", file=sys.stderr)
+            return 2
+        print("live capture remains disabled in this round; no device will be contacted", file=sys.stderr)
         return 2
     if args.mock_out:
         n = write_mock_jsonl(Path(args.mock_out))
