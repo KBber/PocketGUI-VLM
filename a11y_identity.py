@@ -32,6 +32,7 @@ class ControlIdentity:
     clickable: bool
     editable: bool
     scrollable: bool
+    descendant_labels: Tuple[str, ...] = ()
 
     def semantic_keys(self) -> Tuple[str, ...]:
         keys = []
@@ -43,16 +44,16 @@ class ControlIdentity:
             keys.append("desc:" + self.content_desc)
         if self.hint:
             keys.append("hint:" + self.hint)
+        for lbl in self.descendant_labels:
+            if lbl:
+                keys.append("child:" + lbl)
         return tuple(keys)
 
     def action_labels(self) -> Tuple[str, ...]:
         labels = []
-        if self.text:
-            labels.append(self.text)
-        if self.content_desc:
-            labels.append(self.content_desc)
-        if self.hint:
-            labels.append(self.hint)
+        for val in (self.text, self.content_desc, self.hint, *self.descendant_labels):
+            if val and val not in labels:
+                labels.append(val)
         return tuple(labels)
 
 
@@ -62,17 +63,25 @@ def _label(node: Optional[Node]) -> str:
     return (node.attr.get("text") or node.attr.get("content-desc") or "").strip()
 
 
+def _node_descendant_labels(node: Node) -> Tuple[str, ...]:
+    own = {
+        node.attr.get("text", "").strip(),
+        node.attr.get("content-desc", "").strip(),
+        node.attr.get("hint", "").strip(),
+    }
+    return tuple(lbl for lbl in node.labels() if lbl and lbl not in own)
+
+
 def _node_action_labels(node: Node) -> Tuple[str, ...]:
     labels = []
-    text = node.attr.get("text", "").strip()
-    desc = node.attr.get("content-desc", "").strip()
-    hint = node.attr.get("hint", "").strip()
-    if text:
-        labels.append(text)
-    if desc:
-        labels.append(desc)
-    if hint and hint not in labels:
-        labels.append(hint)
+    for val in (
+        node.attr.get("text", "").strip(),
+        node.attr.get("content-desc", "").strip(),
+        node.attr.get("hint", "").strip(),
+        *_node_descendant_labels(node),
+    ):
+        if val and val not in labels:
+            labels.append(val)
     return tuple(labels)
 
 
@@ -91,6 +100,7 @@ def snapshot_identity(node: Node) -> ControlIdentity:
         clickable=node.flag("clickable"),
         editable=node.flag("editable") or "EditText" in node.attr.get("class", ""),
         scrollable=node.flag("scrollable"),
+        descendant_labels=_node_descendant_labels(node),
     )
 
 
@@ -99,7 +109,7 @@ def _field_conflict(old: str, new: str) -> bool:
 
 
 def _labels_compatible(identity: ControlIdentity, node: Node) -> bool:
-    """All overlapping action fields must agree. One shared desc cannot hide a text conflict."""
+    """All overlapping action fields and captured descendant labels must agree."""
     live_text = node.attr.get("text", "").strip()
     live_desc = node.attr.get("content-desc", "").strip()
     live_hint = node.attr.get("hint", "").strip()
@@ -111,6 +121,8 @@ def _labels_compatible(identity: ControlIdentity, node: Node) -> bool:
         return False
     wanted = identity.action_labels()
     live = _node_action_labels(node)
+    if identity.descendant_labels and not all(lbl in live for lbl in identity.descendant_labels):
+        return False
     if not wanted:
         return True
     return any(label in live for label in wanted)
@@ -132,6 +144,10 @@ _CHROME_CONTENT = frozenset({
     "首页", "搜索", "我", "消息", "关注", "朋友", "返回", "关闭", "我知道了",
     "设置", "取消", "确定", "允许", "拒绝",
 })
+_GENERIC_CONTAINER_LABELS = frozenset({
+    "视频", "直播", "推荐", "发现", "同城", "商城", "列表", "页面", "内容",
+    "[redacted]", "[phone]", "[email]", "[id]", "[input]",
+})
 _ACTION_CONTENT = ("收藏", "点赞", "评论", "分享", "关注", "按钮", "未选中", "已选中")
 
 
@@ -152,19 +168,20 @@ class ContentIdentity:
             return False
         if self.package and other.package and self.package != other.package:
             return False
-        for left, right in (
-            (self.title, other.title),
-            (self.author, other.author),
-            (self.body, other.body),
-            (self.container_id, other.container_id),
-        ):
-            if left and right and left != right:
-                return False
+        if self.container_id and other.container_id and self.container_id != other.container_id:
+            return False
+        # Core content fields must match without cross-field mismatches; container_id
+        # can veto a mismatch but never positively prove same content.
+        if (self.title or other.title) and self.title != other.title:
+            return False
+        if (self.author or other.author) and self.author != other.author:
+            return False
+        if (self.body or other.body) and self.body != other.body:
+            return False
         return bool(
             (self.title and self.title == other.title)
             or (self.author and self.author == other.author)
             or (self.body and self.body == other.body)
-            or (self.container_id and self.container_id == other.container_id)
         )
 
 
@@ -173,13 +190,13 @@ def _content_label(node: Node) -> str:
 
 
 def _is_action_or_chrome(label: str) -> bool:
-    if not label or label in _CHROME_CONTENT:
+    if not label or label in _CHROME_CONTENT or label in _GENERIC_CONTAINER_LABELS:
         return True
     return any(token in label for token in _ACTION_CONTENT)
 
 
 def snapshot_content(nodes: Sequence[Node], expected_pkg: str = "") -> ContentIdentity:
-    """Bind the visible content item. resource-id/bounds of a favorite button are not enough."""
+    """Bind the visible content item. resource-id/bounds/scroll chrome are not enough."""
     pkg = expected_pkg or foreground_package(nodes) or ""
     title = ""
     author = ""
@@ -201,6 +218,8 @@ def snapshot_content(nodes: Sequence[Node], expected_pkg: str = "") -> ContentId
             or rid.endswith("/note") or "content" in rid.lower()
         ):
             container_id = rid
+        if list_container or node.flag("editable") or "EditText" in cls:
+            continue
         if not label or _is_action_or_chrome(label):
             continue
         if not author and (label.startswith("@") or label.startswith("作者")):
@@ -383,6 +402,7 @@ def identity_dict(identity: ControlIdentity) -> Dict:
         "clickable": identity.clickable,
         "editable": identity.editable,
         "scrollable": identity.scrollable,
+        "descendant_labels": list(identity.descendant_labels),
     }
 
 

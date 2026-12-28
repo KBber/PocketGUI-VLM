@@ -24,15 +24,20 @@ _SENSITIVE_KEYS = frozenset({
     "credential", "credentials", "account", "username", "user_name", "nickname",
     "phone", "mobile", "tel", "private_message", "private_messages", "dm",
     "dm_content", "chat", "chat_content", "message_content", "input_content",
-    "typed_text",
+    "typed_text", "search_text", "text_before", "text_after",
 })
 _XML_SECRET_ATTRS = ("text", "content-desc", "hint")
 _NODE_MARKERS = (
-    "password", "editable", "class", "bounds", "resource-id", "resource_id",
-    "content-desc", "content_desc", "clickable", "focused", "hint", "package",
+    "password", "editable", "class", "class_name", "clickable", "focused",
+    "scrollable", "hint", "content-desc", "content_desc", "resource-id", "resource_id",
 )
-_NODE_TEXT_KEYS = ("text", "content-desc", "content_desc", "hint")
-_NODE_INPUT_KEYS = ("text",)
+_METADATA_MARKERS = (
+    "tree_kind", "expected_package", "candidates", "search_text", "content_identity",
+    "state_diff", "verified_success", "before_kind", "after_kind", "kinds", "known",
+    "before_signature", "after_signature", "node_count", "content_count",
+)
+_NODE_TEXT_KEYS = ("text", "content-desc", "content_desc", "hint", "label")
+_NODE_INPUT_KEYS = ("text", "value")
 
 
 def pii_hits(text: str) -> List[str]:
@@ -79,10 +84,20 @@ _RECORD_MARKERS = (
 )
 
 
+def _is_bool_flag(value: Any) -> bool:
+    if isinstance(value, bool):
+        return True
+    if isinstance(value, str) and value.strip().lower() in ("true", "false", ""):
+        return True
+    return False
+
+
 def _looks_like_node(value: Any) -> bool:
     if not isinstance(value, dict):
         return False
     if any(key in value for key in _RECORD_MARKERS):
+        return False
+    if any(key in value for key in _METADATA_MARKERS):
         return False
     return any(key in value for key in _NODE_MARKERS)
 
@@ -113,6 +128,8 @@ def _sanitize_node_dict(node: Dict) -> Dict:
     for key, value in node.items():
         if key in _NODE_TEXT_KEYS:
             cleaned[key] = _sanitize_node_value(node, key, value)
+        elif key == "password" and _is_bool_flag(value):
+            cleaned[key] = value
         elif key in ("children", "nodes") and isinstance(value, list):
             cleaned[key] = [
                 _sanitize_node_dict(item) if _looks_like_node(item) else _walk(item, key)
@@ -135,14 +152,16 @@ def sanitize_xml(xml: str) -> str:
     def walk(el: ET.Element) -> None:
         password = (el.get("password") or "").lower() == "true"
         editable = (el.get("editable") or "").lower() == "true" or "EditText" in (el.get("class") or "")
-        for attr in _XML_SECRET_ATTRS:
-            raw = el.get(attr)
-            if raw is None:
+        for attr, raw in list(el.attrib.items()):
+            if attr == "password":
                 continue
-            if password and raw:
-                el.set(attr, REDACTED)
-            elif editable and attr == "text" and raw:
-                el.set(attr, REDACTED)
+            if attr in _XML_SECRET_ATTRS:
+                if password and raw:
+                    el.set(attr, REDACTED)
+                elif editable and attr == "text" and raw:
+                    el.set(attr, REDACTED)
+                else:
+                    el.set(attr, redact_text(raw))
             else:
                 el.set(attr, redact_text(raw))
         for child in list(el):
@@ -229,23 +248,25 @@ def review_sanitized(row: Dict) -> List[str]:
     def walk_node(node: Dict) -> None:
         password = _node_is_password(node)
         editable = _node_is_input(node)
-        for key in _NODE_TEXT_KEYS:
-            raw = node.get(key)
-            if not isinstance(raw, str):
+        for key, value in node.items():
+            if key in _NODE_TEXT_KEYS and isinstance(value, str):
+                if password and value not in SAFE_INPUT_VALUES:
+                    issues.append("unsanitized_password_node")
+                if editable and key in _NODE_INPUT_KEYS and value not in SAFE_INPUT_VALUES:
+                    issues.append("unsanitized_input_text")
+                hits = pii_hits(value)
+                if hits:
+                    issues.append("unsanitized_node:" + ",".join(hits))
+            elif key == "password" and _is_bool_flag(value):
                 continue
-            if password and raw not in SAFE_INPUT_VALUES:
-                issues.append("unsanitized_password_node")
-            if editable and key in _NODE_INPUT_KEYS and raw not in SAFE_INPUT_VALUES:
-                issues.append("unsanitized_input_text")
-            hits = pii_hits(raw)
-            if hits:
-                issues.append("unsanitized_node:" + ",".join(hits))
-        for child_key in ("children", "nodes"):
-            children = node.get(child_key)
-            if isinstance(children, list):
-                for item in children:
+            elif key in ("children", "nodes") and isinstance(value, list):
+                for item in value:
                     if _looks_like_node(item):
                         walk_node(item)
+                    else:
+                        walk_value(item, key)
+            else:
+                walk_value(value, key)
 
     def walk_value(value: Any, key: str = "") -> None:
         if _sensitive_key(key):

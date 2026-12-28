@@ -1,5 +1,6 @@
 """Reliable action runtime: relocate, verify, recover. Never blind-taps old coordinates."""
 
+from dataclasses import replace
 import time
 from typing import Callable, Dict, List, Optional, Sequence
 
@@ -11,6 +12,7 @@ from a11y_executor import (
     classify_receipt,
     dispatch_a11y_result,
     favorite_state,
+    node_in_tree,
     resolve_click_for_node,
     resolve_editable_for_node,
 )
@@ -118,6 +120,12 @@ def execute_click(
             evidence=readback_evidence(before, expected_pkg),
             recovery="need_fresh_tree" if tree_kind in ("empty_tree", "loading") else "wrong_app",
         )
+    try:
+        check_single_window(before, expected_pkg)
+        if not node_in_tree(target, before):
+            raise A11yActionRejected("stale_control")
+    except A11yActionRejected as exc:
+        return empty_result(error=exc.reason, elapsed_ms=_ms(t0), retryable=False)
     fav_target = _favorite_node(target) if kind in ("favorite", "unfavorite") else target
     if kind in ("favorite", "unfavorite"):
         state = favorite_state(fav_target)
@@ -406,8 +414,9 @@ def execute_input(
     after_pkg = foreground_package(after) if after else ""
     verified = False
     live = None
+    post_identity = replace(identity, text=text)
     try:
-        live = relocate(identity, after, expected_pkg=pkg or expected_pkg, require_editable=True)
+        live = relocate(post_identity, after, expected_pkg=pkg or expected_pkg, require_editable=True)
     except RelocateError:
         live = None
     if (

@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from a11y_sanitize import SCHEMA_VERSION, assert_record_clean, load_jsonl, sanitize_record
+from a11y_sanitize import SCHEMA_VERSION, assert_record_clean, load_jsonl, sanitize_record, sanitize_xml
 from a11y_verify import readback_evidence
 from ui_tree import parse
 
@@ -105,6 +105,7 @@ def mock_record(scenario: str, split_hint: str = "train") -> dict:
         "wrong_app": None,
         "recovery_back": None,
     }[scenario]
+    clean_xml = sanitize_xml(xml)
     row = {
         "schema_version": SCHEMA_VERSION,
         "sanitized": True,
@@ -115,7 +116,7 @@ def mock_record(scenario: str, split_hint: str = "train") -> dict:
         "pkg": pkg,
         "history": [],
         "screen_size": [1080, 2400],
-        "raw_xml": xml,
+        "raw_xml": clean_xml,
         "target_action": action,
         "target_label": target_label,
         "target_bounds": target_bounds,
@@ -127,7 +128,7 @@ def mock_record(scenario: str, split_hint: str = "train") -> dict:
         "after": None,
         "result": None,
         "failure_reason": "empty_tree" if scenario == "empty_tree" else None,
-        "evidence": readback_evidence(parse(xml), pkg),
+        "evidence": readback_evidence(parse(clean_xml), pkg),
     }
     return sanitize_record(row)
 

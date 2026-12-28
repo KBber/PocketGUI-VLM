@@ -157,6 +157,7 @@ final class TreeDumper {
         out.attr("long-clickable", n.isLongClickable());
         out.attr("password", n.isPassword());
         out.attr("selected", n.isSelected());
+        out.attr("editable", n.isEditable());
         bounds(n);
         out.attr("drawing-order", n.getDrawingOrder());
         out.attr("hint", n.getHintText());

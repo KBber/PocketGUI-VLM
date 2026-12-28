@@ -8,7 +8,7 @@ import hashlib
 import re
 from typing import Dict, List, Optional, Sequence, Tuple
 
-from a11y_executor import favorite_state
+from a11y_executor import favorite_state, node_in_tree
 from a11y_identity import RelocateError, content_dict, require_same_content, snapshot_content
 from ui_tree import Node, foreground_package, parse
 
@@ -169,11 +169,6 @@ def state_diff(before: Sequence[Node], after: Sequence[Node], expected_pkg: str 
     kinds: List[str] = []
     if after_kind in ("empty_tree", "loading", "wrong_app"):
         kinds.append(after_kind)
-    flipped = False
-    for key, state in fav_after.items():
-        prev = fav_before.get(key)
-        if prev in ("saved", "unsaved") and state in ("saved", "unsaved") and prev != state:
-            flipped = True
     selected_before = tuple(n.bounds for n in before if n.flag("selected"))
     selected_after = tuple(n.bounds for n in after if n.flag("selected"))
     selection_flipped = selected_before != selected_after
@@ -182,6 +177,16 @@ def state_diff(before: Sequence[Node], after: Sequence[Node], expected_pkg: str 
         ident_before.known() and ident_after.known() and not ident_before.same_as(ident_after)
     )
     feed_changed = content_before != content_after and after_kind == "ready"
+    same_content = not content_replaced and not feed_changed
+    flipped = False
+    if same_content:
+        for key, state in fav_after.items():
+            prev = fav_before.get(key)
+            if prev in ("saved", "unsaved") and state in ("saved", "unsaved") and prev != state:
+                flipped = True
+    has_scrollable = any(n.flag("scrollable") for n in before) or any(
+        n.flag("scrollable") for n in after
+    )
     nav_changed = bool(before_pkg and after_pkg and before_pkg != after_pkg) or (
         after_kind == "ready" and chrome_before != chrome_after
     )
@@ -193,13 +198,18 @@ def state_diff(before: Sequence[Node], after: Sequence[Node], expected_pkg: str 
         and not flipped
         and not selection_flipped
         and not text_changed
-        and not feed_changed
-        and not content_replaced
+        and (not has_scrollable or (not feed_changed and not content_replaced))
     ):
         kinds.append("page_changed")
     if (feed_changed or content_replaced) and after_kind == "ready":
         kinds.append("content_changed")
-    if feed_changed and after_kind == "ready" and not nav_changed and before_pkg == after_pkg:
+    if (
+        has_scrollable
+        and feed_changed
+        and after_kind == "ready"
+        and not nav_changed
+        and before_pkg == after_pkg
+    ):
         kinds.append("scroll_changed")
     if text_changed:
         kinds.append("text_changed")
@@ -209,7 +219,7 @@ def state_diff(before: Sequence[Node], after: Sequence[Node], expected_pkg: str 
     if selection_flipped:
         kinds.append("selection_flipped")
         kinds.append("control_state_changed")
-    if fav_before != fav_after and not flipped:
+    if same_content and fav_before != fav_after and not flipped:
         kinds.append("control_state_changed")
     if not kinds and before_sig == after_sig:
         kinds.append("noise_only" if before and after else "unknown")
@@ -256,7 +266,9 @@ def favorite_transition(
         if before_pkg != expected_pkg or after_pkg != expected_pkg:
             return False
     key = favorite_identity_key(target)
-    before_state = _favorite_snapshot(before).get(key) or favorite_state(target)
+    before_state = _favorite_snapshot(before).get(key)
+    if before_state is None and node_in_tree(target, before):
+        before_state = favorite_state(target)
     after_map = _favorite_snapshot(after)
     after_state = after_map.get(key)
     if after_state is None:
@@ -327,13 +339,17 @@ def action_verified(diff: Dict, *, expect: str) -> bool:
     if expect == "page":
         return "page_changed" in kinds
     if expect == "scroll":
-        if "favorite_flipped" in kinds or "control_state_changed" in kinds:
-            return False
-        return "scroll_changed" in kinds or "content_changed" in kinds
+        if "scroll_changed" in kinds or "content_changed" in kinds:
+            return True
+        return False
     if expect == "text":
         return "text_changed" in kinds
     if expect == "favorite":
-        return "favorite_flipped" in kinds and "page_changed" not in kinds
+        return (
+            "favorite_flipped" in kinds
+            and "page_changed" not in kinds
+            and "content_changed" not in kinds
+        )
     if expect == "selection":
         return "selection_flipped" in kinds
     return False
