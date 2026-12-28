@@ -322,6 +322,34 @@ def back(*, package: str = "", action_id: Optional[str] = None, timeout: float =
     )
 
 
+def focus(package: str, label: str, bounds: Union[str, Sequence[int]], *,
+          action_id: Optional[str] = None, timeout: float = 2.0, readback: bool = True,
+          retries: int = 2) -> Dict:
+    """Focus the unique editable/focusable node. Does not submit or send Enter.
+
+    Requires bridge v0.3.0. A v0.2.1 service returns ``unknown_command``; callers must
+    not fall back to coordinate taps or ``adb shell input``.
+    """
+    return _action(
+        "focus", timeout=timeout + (4.0 if readback else 1.0), retries=retries,
+        pkg=package, label=label, bounds=_bounds_text(bounds),
+        action_id=action_id or new_action_id(), timeout_ms=int(timeout * 1000),
+        readback=int(readback),
+    )
+
+
+def set_text(package: str, label: str, bounds: Union[str, Sequence[int]], text: str, *,
+             action_id: Optional[str] = None, timeout: float = 2.0, readback: bool = True,
+             retries: int = 2) -> Dict:
+    """ACTION_SET_TEXT on the unique editable node. Never appends Enter or clicks submit."""
+    return _action(
+        "set_text", timeout=timeout + (4.0 if readback else 1.0), retries=retries,
+        pkg=package, label=label, bounds=_bounds_text(bounds), text=text,
+        action_id=action_id or new_action_id(), timeout_ms=int(timeout * 1000),
+        readback=int(readback),
+    )
+
+
 def dump_xml(retries: int = 3, windows: str = "active", fresh: bool = True, timeout: float = 6.0) -> Optional[str]:
     """Current UI tree as uiautomator-compatible XML, or None.
 

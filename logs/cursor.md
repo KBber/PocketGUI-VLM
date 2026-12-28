@@ -1,6 +1,13 @@
 # Cursor 工作日志
 
-## 2026-12-26 · Cursor · 离线桥契约：身份、回执与收藏证据
+## 2026-12-28 · Cursor · C09 执行可靠性、状态验证与脱敏树工具
+
+- 目录 `feat/cursor-a11y`。开工后 `git fetch origin --prune`，工作树在同步前干净。当时 HEAD 已含此前合入记录，`origin/main` 为 `2607659`，`git merge --ff-only origin/main` 快进到 `26076595a62fadcc6952e73841baf04c9e24d0c3`。未 rebase、未强推、未合入其他 Agent 分支。只读 `logs/antigravity.md`，以及 `d35a1a3` 的 `docs/b04_v2_plan.md` 与 `scripts/build_b04_planner_data.py` 中的 `b04_real_tree_v1` 协议。未改 `hybrid_agent.py`、`hybrid_intent.py`、`social_agent.py`、`voice_control.py`、B04 训练/Planner 脚本、`main`、`log.md` 及其他 Agent 日志。未连接手机、未安装 APK、未启动模型。
+- P0：新增 `a11y_identity.py` 按包名、resource-id、class、text、content-desc、父节点重定位；失效坐标不能单独授权点击。`stale_control` 后重取树，仅当目标唯一且语义一致才再执行一次。`ambiguous_target` 时由 `resolve_main_scroll` 识别唯一主滚动容器，否则返回结构化错误。收藏等非幂等动作在结果未知时只回读。输入拆成 `focus` / `set_text`，桥 v0.3.0 不发送回车。
+- 独立验证：`a11y_verify.py` 提供稳定页面签名、`state_diff` 和 `readback_evidence`。点赞数、播放时间、弹幕等噪声不记为任务完成。空树、加载中、错误 App 的 `verified_success` 恒为假。`a11y_runtime.py` 统一返回 `performed` / `verified` / `target` / `before` / `after` / `state_diff` / `error` / `retryable` / `elapsed_ms` / `evidence`。连续无进展由 `ProgressGuard` 给出 `recovery=no_progress`。
+- P1：`a11y_sanitize.py` 与 `tools/a11y_tree_kit.py` 对齐 `b04_real_tree_v1`。不能只信 `sanitized=true`。Mock 样例在 `tests/fixtures/c09_mock_trees.jsonl`，覆盖导航、系统搜索、抖音、小红书、B站、弹窗、直播、搜索失败、空树、错误页和恢复。`--live` 本轮拒绝。接口说明见 `docs/a11y_c09.md`。旧 `click` / `scroll` / `back` 保持 v0.2.1 兼容。
+- `tools\start.cmd` 通过。`python android/a11y_bridge/build_apk.py` 产出本地 APK，未 `--install`。`python -X utf8 -m unittest discover -s tests -p test_a11y_c09.py` 19 项通过。全量 `python -X utf8 -m unittest discover -s tests` 共 261 项，260 通过，缺本地 `ui.xml` 跳过 1 项。
+- 未覆盖真机：冷启动空树、推理期间 stale 重定位、抖音连续滑动歧义、桌面连续 back、输入不回车、错误 App 回读、真实脱敏采集。清单见交接。回退可 revert 本轮提交。
 
 - 目录 `feat/cursor-a11y`。开工 HEAD `9fd3c0c`，工作树干净，hooks 为 `.githooks`。`git fetch origin --prune` 后 `origin/main` 为 `bcc8586`，`git merge --ff-only origin/main` 快进成功。未合入 `feat/codex-core`；只读 `897d8a1:logs/codex.md` 最近两轮，以及主线 `logs/antigravity.md`。主线已转向自然语音 → Hybrid → 抖音/小红书，未继续时钟设置补丁。
 - 范围：Python 桥执行层 `a11y_executor.py`、独立测试 `tests/test_a11y_contract.py`、`docs/a11y_actions.md`。未改 `android/`、Hybrid、`social_agent.py`、模型脚本、`log.md`。未连接手机、麦克风或账户。`--use-llm` 保持关闭。

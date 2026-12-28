@@ -173,6 +173,23 @@ public final class TreeService extends AccessibilityService {
         }
     }
 
+    ActionExecutor.Outcome focus(String pkg, String label, String bounds, String actionId,
+            long timeoutMs, boolean readback) throws org.json.JSONException, InterruptedException {
+        synchronized (dumpLock) {
+            return new ActionExecutor(this, actionLedger)
+                    .focus(pkg, label, bounds, actionId, timeoutMs, readback);
+        }
+    }
+
+    ActionExecutor.Outcome setText(String pkg, String label, String bounds, String text,
+            String actionId, long timeoutMs, boolean readback)
+            throws org.json.JSONException, InterruptedException {
+        synchronized (dumpLock) {
+            return new ActionExecutor(this, actionLedger)
+                    .setText(pkg, label, bounds, text, actionId, timeoutMs, readback);
+        }
+    }
+
     long connectedAtUptime() {
         return connectedAtUptime;
     }

@@ -21,15 +21,24 @@ final class ActionIdentity {
         final boolean enabled;
         final boolean scrollable;
         final boolean password;
+        final boolean editable;
+        final boolean focusable;
 
         Node(String pkg, String text, String desc, String bounds, boolean clickable,
                 boolean enabled, boolean scrollable, boolean password) {
             this(pkg, text, desc, Collections.<String>emptyList(), bounds, clickable, enabled,
-                    scrollable, password);
+                    scrollable, password, false, false);
         }
 
         Node(String pkg, String text, String desc, List<String> childLabels, String bounds,
                 boolean clickable, boolean enabled, boolean scrollable, boolean password) {
+            this(pkg, text, desc, childLabels, bounds, clickable, enabled, scrollable, password,
+                    false, false);
+        }
+
+        Node(String pkg, String text, String desc, List<String> childLabels, String bounds,
+                boolean clickable, boolean enabled, boolean scrollable, boolean password,
+                boolean editable, boolean focusable) {
             this.pkg = pkg == null ? "" : pkg;
             this.text = text == null ? "" : text;
             this.desc = desc == null ? "" : desc;
@@ -41,6 +50,8 @@ final class ActionIdentity {
             this.enabled = enabled;
             this.scrollable = scrollable;
             this.password = password;
+            this.editable = editable;
+            this.focusable = focusable;
         }
 
         boolean labelled(String label) {
@@ -143,6 +154,65 @@ final class ActionIdentity {
         }
         if (!node.clickable) {
             return Decision.fail("not_clickable");
+        }
+        return Decision.hit(hits.get(0));
+    }
+
+    static Decision uniqueEditable(List<Node> nodes, String pkg, String label, String bounds) {
+        return uniqueCapable(nodes, pkg, label, bounds, true, false);
+    }
+
+    static Decision uniqueFocusable(List<Node> nodes, String pkg, String label, String bounds) {
+        return uniqueCapable(nodes, pkg, label, bounds, false, true);
+    }
+
+    /** Unique labelled node that can receive set_text or focus. Clickable is not required. */
+    private static Decision uniqueCapable(List<Node> nodes, String pkg, String label, String bounds,
+            boolean requireEditable, boolean requireFocusable) {
+        if (pkg == null || pkg.isEmpty() || label == null || label.isEmpty()
+                || bounds == null || bounds.isEmpty()) {
+            return Decision.fail("missing_identity");
+        }
+        final String mixed = mixedWindow(nodes, pkg);
+        if (mixed != null) {
+            return Decision.fail(mixed);
+        }
+        final List<Integer> preferred = new ArrayList<>();
+        final List<Integer> labelled = new ArrayList<>();
+        for (int i = 0; i < nodes.size(); i++) {
+            final Node node = nodes.get(i);
+            if (!pkg.equals(node.pkg) || !node.labelled(label)) {
+                continue;
+            }
+            labelled.add(i);
+            if (requireEditable && node.editable) {
+                preferred.add(i);
+            } else if (requireFocusable && (node.focusable || node.editable || node.clickable)) {
+                preferred.add(i);
+            }
+        }
+        final List<Integer> hits = !preferred.isEmpty() ? preferred : labelled;
+        if (hits.isEmpty()) {
+            return Decision.fail("target_missing");
+        }
+        if (hits.size() != 1) {
+            return Decision.fail("ambiguous_target");
+        }
+        final Node node = nodes.get(hits.get(0));
+        if (!bounds.equals(node.bounds)) {
+            return Decision.fail("stale_control");
+        }
+        if (node.password) {
+            return Decision.fail("password_blocked");
+        }
+        if (!node.enabled) {
+            return Decision.fail("not_enabled");
+        }
+        if (requireEditable && !node.editable) {
+            return Decision.fail("not_editable");
+        }
+        if (requireFocusable && !node.focusable && !node.editable && !node.clickable) {
+            return Decision.fail("not_focusable");
         }
         return Decision.hit(hits.get(0));
     }

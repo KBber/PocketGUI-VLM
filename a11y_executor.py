@@ -34,6 +34,9 @@ REJECTED_ERRORS = frozenset({
     "bad_direction",
     "no_root",
     "unbound_target",
+    "not_editable",
+    "not_focusable",
+    "unknown_command",
 })
 
 # Whole-label favorite-control patterns. Substrings such as 未选中 / 未收藏 are not enough:

@@ -50,6 +50,23 @@ public final class ActionIdentityHostTest {
                 n("pkg", "", "", "[0,0][100,100]", false, true, true, false),
                 n("pkg", "", "", "[0,100][100,200]", false, true, true, false)),
                 "pkg", "", "").error));
+        failed += check("editable field", ActionIdentity.uniqueEditable(nodes(
+                editable("pkg", "搜索", "", "[100,100][800,200]")),
+                "pkg", "搜索", "[100,100][800,200]").ok);
+        failed += check("set_text rejects non-editable", "not_editable".equals(
+                ActionIdentity.uniqueEditable(nodes(
+                n("pkg", "搜索", "", "[100,100][800,200]", true, true, false, false)),
+                "pkg", "搜索", "[100,100][800,200]").error));
+        failed += check("set_text rejects password", "password_blocked".equals(
+                ActionIdentity.uniqueEditable(nodes(
+                editablePassword("pkg", "密码", "", "[100,100][800,200]")),
+                "pkg", "密码", "[100,100][800,200]").error));
+        failed += check("non-clickable editable field", ActionIdentity.uniqueEditable(nodes(
+                nonClickableEditable("pkg", "搜索", "", "[100,100][800,200]")),
+                "pkg", "搜索", "[100,100][800,200]").ok);
+        failed += check("focus unique field", ActionIdentity.uniqueFocusable(nodes(
+                editable("pkg", "搜索", "", "[100,100][800,200]")),
+                "pkg", "搜索", "[100,100][800,200]").ok);
         failed += check("action id", ActionIdentity.validActionId("abcd1234")
                 && !ActionIdentity.validActionId("short")
                 && !ActionIdentity.validActionId("bad id!!"));
@@ -90,6 +107,23 @@ public final class ActionIdentityHostTest {
             boolean scrollable, boolean password) {
         return new ActionIdentity.Node(pkg, text, desc, childLabels, bounds, clickable, enabled,
                 scrollable, password);
+    }
+
+    private static ActionIdentity.Node editable(String pkg, String text, String desc, String bounds) {
+        return new ActionIdentity.Node(pkg, text, desc, java.util.Collections.<String>emptyList(),
+                bounds, true, true, false, false, true, true);
+    }
+
+    private static ActionIdentity.Node editablePassword(String pkg, String text, String desc,
+            String bounds) {
+        return new ActionIdentity.Node(pkg, text, desc, java.util.Collections.<String>emptyList(),
+                bounds, true, true, false, true, true, true);
+    }
+
+    private static ActionIdentity.Node nonClickableEditable(String pkg, String text, String desc,
+            String bounds) {
+        return new ActionIdentity.Node(pkg, text, desc, java.util.Collections.<String>emptyList(),
+                bounds, false, true, false, false, true, true);
     }
 
     private static int check(String name, boolean ok) {
