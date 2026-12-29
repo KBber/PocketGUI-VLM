@@ -290,6 +290,38 @@ class TestInputOverwriteAndFeedScroll(unittest.TestCase):
         self.assertIn("scroll_changed", res["state_diff"]["kinds"])
         self.assertNotIn("favorite_flipped", res["state_diff"]["kinds"])
 
+    def test_json_secret_redaction_and_review(self):
+        from a11y_sanitize import pii_hits, redact_text
+
+        dirty_samples = [
+            '{"password":"hunter2","ok":1}',
+            '{"token": "Bearer secret val", "x": 1}',
+            '{"昵称": "zhangsan", "账号": "alice_99"}',
+            '{"私信": "你好明天见"}',
+        ]
+        for raw in dirty_samples:
+            with self.subTest(raw=raw):
+                self.assertTrue(pii_hits(raw))
+                self.assertTrue(review_sanitized({"note": raw}))
+                cleaned = redact_text(raw)
+                self.assertNotIn("hunter2", cleaned)
+                self.assertNotIn("secret val", cleaned)
+                self.assertNotIn("zhangsan", cleaned)
+                self.assertNotIn("alice_99", cleaned)
+                self.assertNotIn("你好明天见", cleaned)
+                self.assertEqual(pii_hits(cleaned), [])
+                self.assertEqual(review_sanitized({"note": cleaned}), [])
+
+        # Safe boolean/null/empty/already-redacted values must not false-positive
+        for safe in (
+            '{"password": false, "token": "", "cookie": null, "secret": "[redacted]"}',
+            'password="false" token=[redacted]',
+            '{"action":"click","id":1}',
+        ):
+            with self.subTest(safe=safe):
+                self.assertEqual(pii_hits(safe), [])
+                self.assertEqual(review_sanitized({"note": safe}), [])
+
 
 if __name__ == "__main__":
     unittest.main()

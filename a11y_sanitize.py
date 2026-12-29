@@ -13,11 +13,23 @@ SAFE_INPUT_VALUES = frozenset({"", REDACTED, "[phone]", "[email]", "[id]", "[inp
 _PHONE = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
 _EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _IDCARD = re.compile(r"(?<!\d)\d{17}[\dXx](?!\d)")
-_TOKENISH = re.compile(
-    r"(?i)(?<![\w-])(password|passwd|token|secret|cookie|authorization)\s*[:=]\s*(?!\"?(?:true|false)\b)\S+"
+_SAFE_VAL = (
+    r"""(?:\\?["']?(?:true|false|null|\[redacted\]|\[phone\]|\[email\]|\[id\]|\[input\])\\?["']?"""
+    r"""|\\?["']\\?["'])(?=$|[\s,}\]>])"""
 )
-_ACCOUNT = re.compile(r"(账号|帐号|用户名|昵称)[:：]\s*\S+")
-_PRIVATE = re.compile(r"(私信|私人消息|聊天内容)[:：]?\s*\S+")
+_VAL_ATOM = r"""(?:\\?"(?:[^"\\]|\\.)*\\?"|\\?'(?:[^'\\]|\\.)*\\?'|[^\s,}\]>]+)"""
+_TOKEN_KEYS = r"password|passwd|pwd|token|secret|cookie|authorization"
+_ACCOUNT_KEYS = r"账号|帐号|用户名|昵称"
+_PRIVATE_KEYS = r"私信|私人消息|聊天内容"
+_TOKENISH = re.compile(
+    rf"""(?i)((?:\\?"(?:{_TOKEN_KEYS})\\?"\s*[:=]\s*|\\?'(?:{_TOKEN_KEYS})\\?'\s*[:=]\s*|(?<![\w"'-])(?:{_TOKEN_KEYS})\s*[:=]\s*))(?!{_SAFE_VAL}){_VAL_ATOM}"""
+)
+_ACCOUNT = re.compile(
+    rf"""((?:\\?"(?:{_ACCOUNT_KEYS})\\?"\s*[:：]\s*|\\?'(?:{_ACCOUNT_KEYS})\\?'\s*[:：]\s*|(?<!["'])(?:{_ACCOUNT_KEYS})\s*[:：]\s*))(?!{_SAFE_VAL}){_VAL_ATOM}"""
+)
+_PRIVATE = re.compile(
+    rf"""((?:\\?"(?:{_PRIVATE_KEYS})\\?"\s*[:：]\s*|\\?'(?:{_PRIVATE_KEYS})\\?'\s*[:：]\s*|(?<!["'])(?:{_PRIVATE_KEYS})(?:[:：]\s*|\s+)))(?!{_SAFE_VAL}){_VAL_ATOM}"""
+)
 
 _SENSITIVE_KEYS = frozenset({
     "password", "passwd", "pwd", "token", "secret", "cookie", "authorization",
@@ -56,14 +68,26 @@ def pii_hits(text: str) -> List[str]:
     return hits
 
 
+def _replace_secret_value(match: re.Match) -> str:
+    prefix = match.group(1)
+    val = match.group(0)[len(prefix):]
+    if val.startswith('\\"') and val.endswith('\\"'):
+        return f'{prefix}\\"{REDACTED}\\"'
+    if val.startswith('"') and val.endswith('"'):
+        return f'{prefix}"{REDACTED}"'
+    if val.startswith("'") and val.endswith("'"):
+        return f"{prefix}'{REDACTED}'"
+    return f"{prefix}{REDACTED}"
+
+
 def redact_text(text: str) -> str:
     out = text or ""
     out = _PHONE.sub("[phone]", out)
     out = _EMAIL.sub("[email]", out)
     out = _IDCARD.sub("[id]", out)
-    out = _TOKENISH.sub(r"\1=[redacted]", out)
-    out = _ACCOUNT.sub(r"\1:[redacted]", out)
-    out = _PRIVATE.sub(r"\1:[redacted]", out)
+    out = _TOKENISH.sub(_replace_secret_value, out)
+    out = _ACCOUNT.sub(_replace_secret_value, out)
+    out = _PRIVATE.sub(_replace_secret_value, out)
     return out
 
 
