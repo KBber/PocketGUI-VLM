@@ -1,5 +1,20 @@
 # anti · 无障碍桥工作日志
 
+## 2026-12-29 · Session A 小米 13 桥 v0.3.0 实机冒烟与 Session B 前置修复（桥 v0.3.1）
+
+- **Session A 实机冒烟（无 LLM，获授权执行，`main@4b301c0`）**：
+  - **设备与基线**：小米 13（`fuxi` / `1080×2400` / Android 16 SDK 36 / `OS3.0.310.0.WMCCNXM`），桥 APK `v0.3.0`（`versionCode=11`，SHA-256 `7330b765...`），抖音 `41.6.0`，小红书 `9.59.3`。全程零 LLM 加载，结束已强停测试 App 回桌面 `com.miui.home`、关闭无障碍服务（`accessibility_enabled=0`）、清空 ADB 转发、核验输入法未变（电量 `90% → 89%`，温度 `41.3°C → 41.4°C`）。
+  - **基础 6 项全过**：① 安装启用连通（`ping 35.7 ms`，桌面 `dump 118.3 ms / 55 节点`）；② 跨桌面→设置→抖音→小红书→抖音切换 `bridge_pid` 稳定无重启；③ 导出树含 `editable="true"`；④ 系统设置无标签搜索框自动命中唯一 `rid="android:id/input"` 完成 `focus` + `set_text("WLAN")`（`performed=true, verified=true`）且不提交，抖音搜索框（唯一 `rid`）`execute_input` 同样 `verified=true` 不提交；⑤ `launch_package` 显式拉起 3 个目标 App 均成功；⑥ 抖音单次可逆收藏实测 `未选中，收藏3341，按钮` → `已选中，收藏3342，按钮`（`performed=true, verified=true`, `favorite_flipped`, `ContentIdentity` 前后一致），二次调用返回 `performed=false, recovery="already_in_state"` 防误取消（按约定交人工取消测试收藏）。
+  - **Task 2 五项探针与 3 项实机发现**：
+    1. 桌面 `com.miui.home` 识别为 home ✅；抖音与小红书详情 3.5 秒前后 `ContentIdentity.same_as=true` ✅；
+    2. **抖音搜索提交硬阻塞**：输入后右上角 `TextView("搜索")` 及 8 层祖先均 `clickable="false"`，而首条可点联想行 `ViewGroup` 与焦点 `EditText` 同名触发 `ambiguous_target`；
+    3. **小红书输入框前缀**：搜索 `EditText` 保留 `"搜索, "` 前缀导致写入后变为 `"搜索, 端侧大模型"`，旧严格等值回读误判 `verified=false`（实际写入成功，且 `Button("搜索")` 可点击）；
+    4. **小红书收藏文案**：详情页为裸 `"收藏 52"`（`checked=false`），按契约保持 `favorite_state="unknown"` 拒绝收藏，故 Session B Task 2 锁定抖音。
+- **Session B 前置修复（分支 `fix/session-b-readiness`）**：
+  - **桥升级 `v0.3.1`（`versionCode=12`）**：新增显式原生 `ime_enter` 命令（Android API 30+ `ACTION_IME_ENTER`，复用 `ActionIdentity.uniqueEditable`，永不由 `set_text` 隐式触发，绝不回退 `adb shell input`）；在 `a11y_bridge.py`、`a11y_runtime.py` 与 `runtime_adapter.py` 完成门禁接线（仅当无任何可点击提交按钮且焦点为唯一非阻塞搜索输入框时，将同名联想行 `ambiguous_target` 或已聚焦搜索框点击安全转派原生 `ime_enter`）。
+  - **小红书前缀回读兼容**：`a11y_runtime.execute_input` 允许精确匹配 `text` 或短标点字段前缀 `before_text + text`，仍严格拒绝无关后缀与普通旧文本拼接。
+  - **受控采集与真机 Prefill 放行**：`tools/a11y_tree_kit.py --live` 在保留 `--operator-ack authorized-session` 与 `--out` 门禁下补通只读采集与落盘前全量 PII 审计；`eval/bench_b04_prefill_ablation.py` 新增 `--adb-forwarded-phone`（强制核验本机无 `llama-server.exe`、存在对应端口 ADB 转发且手机端 `pidof llama-server` 存活后才放行回环 URL）。
+
 ## 2026-12-29 · C09 负责人交接
 
 - anti 接替 Cursor，在 `feat/cursor-a11y` 继续维护 Android 无障碍桥、Python 执行器、回读验证和控件树脱敏。此前工作见 [Cursor 历史日志](cursor.md)。

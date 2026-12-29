@@ -11,6 +11,7 @@
 - 点击走节点 `ACTION_CLICK`，滚动走 `ACTION_SCROLL_FORWARD/BACKWARD`，返回走 `GLOBAL_ACTION_BACK`。
 - 聚焦走 `ACTION_FOCUS`，仅可编辑输入框在聚焦失败时可补一次 `ACTION_CLICK`。普通按钮不能作为 focus 目标，也不发送回车。
 - 写入文本走 `ACTION_SET_TEXT`，不触发 IME Enter，也不自动点击提交按钮。
+- 显式提交（v0.3.1+）走原生 `ACTION_IME_ENTER`（`ime_enter` 命令，API 30+），仅允许可编辑、非密码、非评论/私信节点显式触发，绝不由 `set_text` 隐式触发，也不回退 `adb shell input`。
 - 密码框拒绝点击。
 - 控件必须 `enabled`；点击还要求 `clickable`。
 
@@ -24,9 +25,10 @@ scroll pkg=<package> dir=forward|backward action_id=<id> [label=...] [bounds=...
 back action_id=<id> [pkg=<package>] timeout_ms=2000 readback=1
 focus pkg=<package> label=<text-or-desc> bounds=[l,t][r,b] action_id=<id> timeout_ms=2000 readback=1
 set_text pkg=<package> label=<text-or-desc> bounds=[l,t][r,b] text=<utf8> action_id=<id> timeout_ms=2000 readback=1
+ime_enter pkg=<package> label=<text-or-desc> bounds=[l,t][r,b] action_id=<id> timeout_ms=2000 readback=1
 ```
 
-`focus` 与 `set_text` 自桥 v0.3.0 起提供。`set_text` 只写入文本，不发送回车。v0.2.1 对这两条命令返回 `unknown_command`。C09 重定位、验证与数据工具见 [a11y_c09.md](a11y_c09.md)。
+`focus` 与 `set_text` 自桥 v0.3.0 起提供；`ime_enter` 自桥 v0.3.1 起提供（显式提交搜索框，不自动随 `set_text` 触发）。旧服务对未知命令返回 `unknown_command`。C09 重定位、验证与数据工具见 [a11y_c09.md](a11y_c09.md)。
 
 `timeout_ms` 限制在 50–5000。`readback=1` 时，动作后附带活动窗口的新鲜完整树；截断树不作为回读正文。
 
