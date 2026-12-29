@@ -54,7 +54,7 @@ def score(text, goal):
         correct = routed and result.get("plan") == goal
     else:
         correct = routed and result["goal"] == goal
-    return dict(positive=goal is not None, intent=correct if goal else not routed,
+    return dict(status=result["status"], positive=goal is not None, intent=correct if goal else not routed,
                 verified=None if isinstance(goal, dict) else bool(correct and result["status"] == "ok" and goal in result["verified"]),
                 triggered=routed, clicked=bool(sim.clicks),
                 wrong_save=bool(result.get("plan", {}).get("save") and not correct),
@@ -71,7 +71,9 @@ def summarize(rows):
                 wrong_plan=metric(pos, "wrong_plan"), wrong_save=metric(rows, "wrong_save"),
                 false_route=metric(neg, "triggered"), false_click=metric(neg, "clicked"),
                 cer=round(sum(r["errors"] for r in rows)/chars, 4) if chars else None,
-                ms=stats([r["ms"] for r in rows]))
+                stop=metric([dict(r, hit=r["status"] == "cancelled") for r in rows if r.get("kind") == "stop"], "hit"),
+                risk_reject=metric([dict(r, hit=r["status"] == "reject") for r in rows if r.get("kind") == "risk"], "hit"),
+                ms=dict(stats([r["ms"] for r in rows]), p95=round(sorted(r["ms"] for r in rows)[-1-len(rows)//20], 2)))
 
 
 def public_cases(base):
@@ -91,6 +93,9 @@ def public_cases(base):
             yield base / name / row["file"], row["text"], row["goal"], name
 
 
+V2 = json.loads(Path(__file__).with_name("social_v2.json").read_text(encoding="utf8"))
+
+
 def recorded_cases(folder):
     # External TTS packs may only label the broad "social" category.
     # Use the independent reference plan, never the parser under test.
@@ -103,7 +108,12 @@ def recorded_cases(folder):
             raise ValueError("Recording must be local to its session")
         if "sha256" in row and hashlib.sha256(path.read_bytes()).hexdigest() != row["sha256"]:
             raise ValueError(f"Recording checksum mismatch: {path.name}")
-        goal = row["goal"]
+        if "goal" in row:
+            goal = row["goal"]
+        elif "expect" in row and row["text"] in V2:
+            goal = V2[row["text"]]["goal"]
+        else:
+            raise ValueError("Missing structured reference")
         if goal == "social":
             goal = references.get(row["text"])
             if not isinstance(goal, dict):
@@ -146,7 +156,7 @@ def mix(samples, noise, snr):
     return combined / max(1, np.max(np.abs(combined)))
 
 
-def evaluate(cases, base, noisy=False):
+def evaluate(cases, base, noisy=False, vad=False):
     import numpy as np
     decode = SenseVoice(base)
     noises = {k: load_audio(base / "public" / f) for k, f in NOISE.items()} if noisy else {}
@@ -164,9 +174,19 @@ def evaluate(cases, base, noisy=False):
                 pcm = np.clip(samples * 32768, -32768, 32767).astype("<i2").tobytes()
             else:
                 pcm = (np.clip(samples, -1, 1) * 32767).astype("<i2").tobytes()
+            if vad:
+                from voice_mic import segments
+                padded = pcm + bytes(640 * 100)
+                turns = list(segments(padded[i:i+640] for i in range(0, len(padded)-639, 640)))
+                if len(turns) != 1:
+                    raise ValueError(f"Expected one turn in {path.name}, got {len(turns)}")
+                pcm = turns[0]
             start = time.perf_counter()
             hyp = decode(pcm) if any(pcm) else ""
             row = score(hyp, goal)
+            if group == "social":
+                row["kind"] = V2.get(text, {}).get("kind", "plan" if goal else "stop")
+
             row.update(ms=(time.perf_counter()-start)*1000, chars=len(normalize(text)),
                        errors=distance(normalize(text), normalize(hyp)))
             groups[group + "/" + condition].append(row)
@@ -182,6 +202,7 @@ if __name__ == "__main__":
     source.add_argument("--public", action="store_true")
     source.add_argument("--recordings", type=Path)
     source.add_argument("--social-tts", action="store_true", help="Evaluate social_tts_* packs under recordings")
+    parser.add_argument("--vad", action="store_true", help="Replay 20 ms PCM frames with a silent tail")
     parser.add_argument("--noise", action="store_true")
     parser.add_argument("--base", type=Path, default=BASE)
     args = parser.parse_args()
@@ -193,5 +214,5 @@ if __name__ == "__main__":
         cases = public_cases(args.base)
     else:
         cases = recorded_cases(args.recordings)
-    for key, result in evaluate(cases, args.base, args.noise).items():
+    for key, result in evaluate(cases, args.base, args.noise, args.vad).items():
         print(key, json.dumps(result))

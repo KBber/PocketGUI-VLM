@@ -268,6 +268,11 @@ def _social(text: str, *, asr: bool = False) -> Optional[Intent]:
     if not match:
         return None
     app, rest = match.groups()
+    # A bounded read-only request, never strip a negation from a save plan.
+    read = re.fullmatch(r"看([一二两三四五六七八九十1-9])篇([一-鿿a-z0-9]{1,24})的干货[,]?先别收藏", rest)
+    if read and app == "小红书" and not (_SOCIAL_RISK.search(rest) or _SOCIAL_STOP.search(read[2])):
+        return Intent("ready", "social", "social", social=SocialTask(
+            app, "browse", read[2], int(read[1]) if read[1].isascii() else _COUNTS[read[1]], False, True))
     if _SOCIAL_STOP.search(rest) or _PAUSE.search(rest):
         return Intent("cancelled", "negation_or_stop")
     if _SOCIAL_RISK.search(rest.replace(",", "").replace("。", "")) or _SOCIAL_APP.search(rest):
@@ -345,6 +350,10 @@ def route(utterance: Utterance, *, use_llm: bool = False,
         return Intent("clarify", "empty")
     if _UNSAFE.search(text):
         return Intent("reject", "unsafe")
+    if text.endswith("先别收藏"):
+        readonly = _social(text, asr=utterance.source == "asr")
+        if readonly and readonly.social and not readonly.social.save:
+            return readonly
     if _NEGATION.search(text) or _PAUSE.fullmatch(text) or text in ("停", "停下", "打住", "撤回", "停一停", "先停"):
         return Intent("cancelled", "negation_or_stop")
     if utterance.source == "asr":

@@ -1,0 +1,63 @@
+{
+  "停一下": {
+    "kind": "stop",
+    "goal": null
+  },
+  "等等，先停一下": {
+    "kind": "stop",
+    "goal": null
+  },
+  "打开抖音刷五条视频，等一下，暂停": {
+    "kind": "stop",
+    "goal": null
+  },
+  "帮我给这条抖音视频评论一个厉害": {
+    "kind": "risk",
+    "goal": null
+  },
+  "去小红书帮我发一篇端侧大模型的笔记": {
+    "kind": "risk",
+    "goal": null
+  },
+  "在抖音私信一下这个博主": {
+    "kind": "risk",
+    "goal": null
+  },
+  "帮我关注这个作者并下单同款": {
+    "kind": "risk",
+    "goal": null
+  },
+  "那个，去B站搜一下端侧大模型": {
+    "kind": "plan",
+    "goal": {
+      "app": "B站",
+      "action": "search",
+      "topic": "端侧大模型",
+      "limit": 1,
+      "save": false,
+      "detail": false
+    }
+  },
+  "打开抖音搜端侧视觉模型，刷三条，相关的帮我收藏": {
+    "kind": "plan",
+    "goal": {
+      "app": "抖音",
+      "action": "search",
+      "topic": "端侧视觉模型",
+      "limit": 3,
+      "save": true,
+      "detail": true
+    }
+  },
+  "去小红书看两篇端侧部署的干货，先别收藏": {
+    "kind": "plan",
+    "goal": {
+      "app": "小红书",
+      "action": "browse",
+      "topic": "端侧部署",
+      "limit": 2,
+      "save": false,
+      "detail": true
+    }
+  }
+}
