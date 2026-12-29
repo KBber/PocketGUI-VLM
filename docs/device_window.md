@@ -85,7 +85,7 @@ Use the same prompt sequence for every run, in real navigation order.
 At least 10 runs per cell. Alternate configurations rather than running them in blocks. If time is short, drop v2 cache-off first.
 
 ```
-PYTHONPATH=src python3 src/planner_frontend.py --goal "<goal>" \
+python -X utf8 scripts/exp_a11y_tree_planner.py --goal "<goal>" \
   --runtime-adapter --enable-llm-execution --target-package <package> \
   --task task1 --config v2-cache-on --run-id t1-on-r01 --telemetry \
   --cache-prompt --out <run>.json --steps-jsonl <session>.jsonl   # Task 2 only: add --allow-bookmark
@@ -162,5 +162,5 @@ Report P50 and P95. Plot stale rate against snapshot age: this directly tests wh
 - [ ] Traces pass the privacy checks, and the held-out split is frozen
 - [ ] Prompt length chosen from the stage 3 data and the AndroidControl retention check
 - [ ] Done-recall and false-`back` rate reported for v2
-- [ ] `build_planner_data.py` writes the full v3 error names
+- [ ] `scripts/build_b04_planner_data.py` writes the full v3 error names
 - [ ] Release gate written down and agreed by all three teammates

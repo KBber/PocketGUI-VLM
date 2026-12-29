@@ -1,6 +1,6 @@
-# ExecutionAdapter ↔ a11y_runtime contract (v1, matches `src/`)
+# ExecutionAdapter ↔ a11y_runtime contract (v1)
 
-> **Status:** implemented in `src/runtime_adapter.py` and tested offline against a fake bridge. Not yet run on a phone. Bridge APK `v0.3.0` is required: `v0.2.1` has no `focus` or `set_text`. Fields with no label also need the build with `rid` support.
+> **Status:** implemented in `runtime_adapter.py` and tested offline against a fake bridge. Not yet run on a phone. Bridge APK `v0.3.0` is required: `v0.2.1` has no `focus` or `set_text`. Fields with no label also need the build with `rid` support.
 
 ## Principles
 
@@ -60,7 +60,7 @@
 | `verified` | Runtime confirmed the intended effect |
 | `error` | Canonical code, or empty |
 | `stop` | Ends the task: `permission_revoked`, `execution_disabled`, `unknown_command` (APK too old). A non-bookmark action whose permission version changed is replanned instead if the task is still running. |
-| `snapshot_age_ms`, `stage_ms` | Timing; see `DEVICE_WINDOW.md` |
+| `snapshot_age_ms`, `stage_ms` | Timing; see `docs/device_window.md` |
 | `planner_state` | Overrides `changed` / `unchanged` / `error` in history |
 | `kind`, `recovery`, `elapsed_ms`, `detail` | For logs. `detail` has no labels or typed text. |
 
@@ -79,7 +79,7 @@ After an unconfirmed click, the same control on the same page is not tapped agai
 
 ## Errors shown to the planner
 
-`normalize_history_error()` in `planner_frontend.py` is the only translation point. Logs keep the original code.
+`normalize_history_error()` in `scripts/exp_a11y_tree_planner.py` is the only translation point. Logs keep the original code.
 
 | Runtime errors | Planner v2 sees |
 | :--- | :--- |
@@ -92,7 +92,7 @@ After an unconfirmed click, the same control on the same page is not tapped agai
 **The 16-character bug.** `format_history_entry()` cut errors to 16 characters, so v2 learned the literal string `done_rejected:em…`. Fixing it outright would show v2 a string it never saw. So:
 - `history_vocab="v2"` (default) keeps the trained strings byte for byte.
 - `history_vocab="v3"` keeps whole codes, e.g. `missing_identity` or `done_rejected:save_not_verified`.
-- **For v3 training data**, `build_planner_data.py` must call `normalize_history_error(..., "v3")` and pass `error_limit=None`. That script is not in `src/`, so this still has to be done.
+- **For v3 training data**, `scripts/build_b04_planner_data.py` must call `normalize_history_error(..., "v3")` and pass `error_limit=None`; this still has to be wired before v3 data generation.
 
 Parse failures still use their old format (`parse->error(...)`), which v2 also never saw. The grammar should make them rare.
 
@@ -111,7 +111,7 @@ Set `target_package` for real tasks. Without it, any app is accepted and there i
 
 ## Voice control
 
-`VoicePermissionAdapter` (`src/voice_bridge.py`) gives any `VoiceTaskControl`-compatible object the `PermissionGuard` interface. An error or unexpected value from the controller is a denial.
+`VoicePermissionAdapter` (`voice_bridge.py`) gives any `VoiceTaskControl`-compatible object the `PermissionGuard` interface. An error or unexpected value from the controller is a denial.
 
 | Voice event | Effect on the running task |
 | :--- | :--- |
@@ -137,22 +137,22 @@ The second check matters because the shared `_has_verified_saved_state()` accept
 
 Step logs, printed output and the final report are sanitized on both execution paths. Each step record must pass `review_sanitized()` or its content is withheld. This removes phone numbers, emails, ID numbers, credentials and labelled account names, not ordinary search text or other names.
 
-**Known gap for trace collection:** `redact_text()` and `review_sanitized()` miss secrets inside JSON text, such as `"password":"..."`. Logs handle this separately; collected traces do not yet.
+**Trace collection status:** `redact_text()` and `review_sanitized()` now redact and detect JSON-quoted secrets such as `"password":"..."` (covered in `tests/test_a11y_c093.py`).
 
 **Prompts are not redacted.** They hold raw screen labels, so llama-server logs must be treated as sensitive.
 
 ## Open items
 
-- [ ] **Blank search box:** fixed offline through `rid`. Still to do: pass `rid` through `TreeService.java`, compile, run the host test, rebuild the APK, and confirm on the phone that the real box has a unique `resource-id`.
+- [ ] **Blank search box:** fixed offline through `rid` (already wired in `TreeService.java` and verified by `ActionIdentityHostTest`). Still to do: rebuild/install the APK on the phone and confirm that the real box has a unique `resource-id`.
 - [ ] **Bookmark wording.** `favorite_state()` only understands labels such as 未收藏, 已收藏 or 未选中，收藏. A bare 收藏 and all English labels are refused. Capture the real label before the main window.
-- [ ] **Old path is still unsafe.** Without an adapter, `planner_frontend.execute_action` still falls back to `adb` swipe and back, and has no execution gate. It is unchanged so v1 and v2 baselines stay comparable. Retire it once the adapter is proven.
+- [ ] **Old path is still unsafe.** Without an adapter, `scripts/exp_a11y_tree_planner.py:execute_action` still falls back to `adb` swipe and back, and has no execution gate. It is unchanged so v1 and v2 baselines stay comparable. Retire it once the adapter is proven.
 - [ ] **Setting switches** are treated as ordinary clicks. Decide whether to block them for read-only tasks.
 - [ ] **Voice runner:** `voice-guard` still has to start the task loop with `VoicePermissionAdapter`. Untested with a live microphone.
 - [ ] **Launching** by resolved component is untested on a phone.
 
 ## Tests
 
-`PYTHONPATH=src python3 -m unittest discover -s tests -v`
+`python -X utf8 -m unittest discover -s tests -v`
 
 `ContractTests` holds the 15 checks below; `RecoveryAndHistoryTests` covers recovery, history and `rid`. Only `a11y_bridge` is faked, plus scripted LLM replies and app launch where needed. Any `adb` use fails the test.
 
