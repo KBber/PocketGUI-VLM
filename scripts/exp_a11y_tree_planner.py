@@ -23,6 +23,7 @@ import math
 import re
 import sys
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Tuple, Union, runtime_checkable
 
@@ -31,6 +32,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import a11y_bridge  # noqa: E402
+from a11y_sanitize import safe_log_record, sanitize_log  # noqa: E402
 from llm_client import DEFAULT_BASE_URL, chat, health  # noqa: E402
 from ui_tree import Node, adb, foreground_package, parse  # noqa: E402
 
@@ -83,6 +85,7 @@ HISTORY_ERROR_V2: Dict[str, str] = {
     "verification_failed": _LOOK_AGAIN,
     "not_performed": _LOOK_AGAIN,
     "action_rejected": _LOOK_AGAIN,
+    "permission_revoked": _LOOK_AGAIN,
     # This control cannot be used: choose a different one.
     "ambiguous_target": _PICK_ANOTHER,
     "missing_identity": _PICK_ANOTHER,
@@ -128,9 +131,9 @@ class C09ExecutionAdapter(Protocol):
     """Execution/verification interface for the a11y_runtime native bridge.
 
     `runtime_adapter.A11yRuntimeAdapter` is the implementation. The loop also calls these
-    optional hooks when present: `prepare_step(raw_nodes)` before each LLM call,
-    `note_failure(reason)` after a parse error or rejected `done`, and `sanitize_log(value)`
-    before anything is printed or saved. `execute_action` may return `stop` and `planner_state`.
+    optional hooks when present: `prepare_step(raw_nodes)` before each LLM call and
+    `note_failure(reason)` after a parse error or rejected `done`. `execute_action` may also return
+    `stop`, `planner_state`, `snapshot_age_ms` and `stage_ms`.
     """
 
     def dump_active_tree(self, *, retries: int = 3) -> Optional[str]:
@@ -963,6 +966,24 @@ def execute_action(
     return {"ok": False, "error": f"unsupported:{act}", "detail": f"unsupported_action:{act}"}
 
 
+def new_run_id() -> str:
+    """Readable id. Digit runs stay short so it can never look like a phone or ID number."""
+    return f"run-{time.strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:6]}"
+
+
+def _read_telemetry(telemetry_fn: Optional[Callable[[], Dict[str, Any]]]) -> Dict[str, Any]:
+    """Numeric readings only. A failing sensor must not end a run."""
+    if telemetry_fn is None:
+        return {}
+    try:
+        return {
+            str(k): v for k, v in dict(telemetry_fn() or {}).items()
+            if v is None or type(v) in (int, float)
+        }
+    except Exception as exc:
+        return {"error": type(exc).__name__}
+
+
 def run_task_loop(
     goal: str,
     *,
@@ -980,18 +1001,33 @@ def run_task_loop(
     done_verifier: Optional[DoneVerifier] = default_done_verifier,
     c09_adapter: Optional[C09ExecutionAdapter] = None,
     history_vocab: str = "v2",
+    run_id: str = "",
+    task: str = "",
+    config: str = "",
+    step_log_path: Optional[Path] = None,
+    telemetry_fn: Optional[Callable[[], Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Run generic A11y numbered tree planner for up to `max_steps` steps.
 
     If `c09_adapter` (a11y_runtime execution/verification interface) is supplied,
     tree dumping, action execution, and `done` readback verification delegate to it.
     `history_vocab` must match the planner's training data; it applies only with an adapter.
+
+    `run_id`, `task` and `config` label every step record. `step_log_path` appends each record as
+    one JSON line as soon as the step ends. `telemetry_fn` is read once per step.
+    All logged output is sanitized; the prompt sent to the model is not.
     """
     if history_vocab not in HISTORY_VOCABS:
         raise ValueError(f"Invalid history vocab: {history_vocab!r}")
     prepare_step = getattr(c09_adapter, "prepare_step", None)
     note_failure = getattr(c09_adapter, "note_failure", None) or (lambda reason: None)
-    sanitize_log = getattr(c09_adapter, "sanitize_log", None) or (lambda value: value)
+    backend = "c09_adapter" if c09_adapter is not None else "a11y_bridge"
+    run_id = run_id or new_run_id()
+    task = task or goal
+    config = config or (
+        f"{backend},history={history_vocab},cache={'on' if cache_prompt else 'off'},"
+        f"prompt={max_prompt_tokens},grammar={'on' if use_grammar else 'off'}"
+    )
     error_limit = None if c09_adapter is not None and history_vocab == "v3" else 16
 
     def _history_error(error: str) -> str:
@@ -1009,21 +1045,34 @@ def run_task_loop(
             return c09_adapter.dump_active_tree(retries=retries)
         return a11y_bridge.dump_xml(retries=retries, windows="active", fresh=True)
 
+    def _since(t0: float) -> float:
+        return round((time.perf_counter() - t0) * 1000.0, 1)
+
     for step in range(1, max_steps + 1):
         raw_nodes: List[Node] = []
+        stage_ms: Dict[str, Optional[float]] = {
+            "snapshot": None, "prepare": None, "prefill": None, "decode": None, "reread": None,
+            "dispatch": None, "settle": None, "telemetry": None, "sanitize": None,
+        }
+        snapshot_age_ms: Optional[float] = None
+        t_snapshot = snapshot_at = time.perf_counter()
         for _attempt in range(3):
+            snapshot_at = time.perf_counter()
             xml = _dump_xml(retries=3)
             raw_nodes = parse(xml or "")
             if raw_nodes:
                 break
             time.sleep(1.5)
+        stage_ms["snapshot"] = _since(t_snapshot)
         if prepare_step is not None:
+            t_prepare = time.perf_counter()
             # Permission check and rule-based recovery run here, before paying for an LLM call.
             prepared = prepare_step(raw_nodes)
             if prepared["stop"]:
                 status = f"stopped:{prepared['reason']}"
                 break
             raw_nodes = prepared["nodes"]
+            stage_ms["prepare"] = _since(t_prepare)
         pkg = foreground_package(raw_nodes) or ""
         pruned_all = prune_ui_tree(raw_nodes, width, height, max_nodes=max_nodes)
         messages, elements = build_planner_messages(
@@ -1050,7 +1099,10 @@ def run_task_loop(
             )
         except Exception as exc:
             llm_err = f"{type(exc).__name__}:{exc}"
-        wall_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        wall_ms = _since(t0)
+        for stage, key in (("prefill", "prompt_ms"), ("decode", "predicted_ms")):
+            if isinstance(timings.get(key), (int, float)):
+                stage_ms[stage] = round(float(timings[key]), 1)
 
         parsed = (
             {"ok": False, "format_status": "llm_error", "error": llm_err, "action": None}
@@ -1073,6 +1125,7 @@ def run_task_loop(
             act_key = json.dumps(act, ensure_ascii=False, sort_keys=True)
             repeat_cnt = seen_state_actions.get((sig_before, act_key), 0) + 1
             seen_state_actions[(sig_before, act_key)] = repeat_cnt
+            snapshot_age_ms = _since(snapshot_at)
 
             target_label = elements[act["id"]].label if act["action"] in ("click", "type") else ""
             if act["action"] == "done":
@@ -1108,6 +1161,7 @@ def run_task_loop(
                     ))
                     note_failure(err_tag)
             else:
+                t_execute = time.perf_counter()
                 try:
                     if c09_adapter is not None:
                         exec_res = c09_adapter.execute_action(act, elements, pkg, width, height)
@@ -1115,9 +1169,16 @@ def run_task_loop(
                         exec_res = execute_action(act, elements, pkg, width=width, height=height)
                 except Exception as exc:
                     exec_res = {"ok": False, "error": type(exc).__name__, "detail": f"exec_exception:{type(exc).__name__}:{exc}"}
+                if "stage_ms" in exec_res:
+                    stage_ms.update(exec_res["stage_ms"])
+                    snapshot_age_ms = exec_res["snapshot_age_ms"]
+                else:
+                    stage_ms["dispatch"] = _since(t_execute)
 
+                t_settle = time.perf_counter()
                 time.sleep(settle_s)
                 after_nodes = parse(_dump_xml(retries=2) or "")
+                stage_ms["settle"] = round((stage_ms["settle"] or 0.0) + _since(t_settle), 1)
                 after_pkg = foreground_package(after_nodes) or ""
                 after_elems = prune_ui_tree(after_nodes, width, height, max_nodes=max_nodes)
                 sig_after = tree_signature(after_elems, after_pkg)
@@ -1147,8 +1208,15 @@ def run_task_loop(
                 if exec_res.get("stop"):
                     status = f"stopped:{exec_res['error']}"
 
+        t_telemetry = time.perf_counter()
+        telemetry = _read_telemetry(telemetry_fn)
+        stage_ms["telemetry"] = _since(t_telemetry)
         step_rec = {
+            "run_id": run_id,
+            "config": config,
+            "task": task,
             "step": step,
+            "action_id": f"{run_id}-s{step:02d}",
             "pkg": pkg,
             "raw_node_count": len(raw_nodes),
             "pruned_node_count": len(elements),
@@ -1160,8 +1228,11 @@ def run_task_loop(
             "cache_tokens": timings.get("cache_n"),
             "actual_decode_tokens": timings.get("predicted_n"),
             "wall_ms": wall_ms,
-            "prompt_ms": round(float(timings["prompt_ms"]), 1) if isinstance(timings.get("prompt_ms"), (int, float)) else None,
-            "decode_ms": round(float(timings["predicted_ms"]), 1) if isinstance(timings.get("predicted_ms"), (int, float)) else None,
+            "prompt_ms": stage_ms["prefill"],
+            "decode_ms": stage_ms["decode"],
+            "snapshot_age_ms": snapshot_age_ms,
+            "stage_ms": stage_ms,
+            "telemetry": telemetry,
             "raw_output": raw_out,
             "format_status": parsed["format_status"],
             "parsed_action": parsed["action"],
@@ -1172,18 +1243,25 @@ def run_task_loop(
             "ui_changed": sig_after != sig_before,
             "root_cause": root_cause,
         }
-        if "outcome" in exec_res:
-            step_rec["runtime"] = {
-                k: exec_res.get(k)
-                for k in ("outcome", "dispatched", "verified", "error", "kind", "recovery", "elapsed_ms")
-            }
-        step_rec = sanitize_log(step_rec)
+        # Null when nothing was executed: `done`, a parse failure, or no adapter.
+        step_rec["runtime"] = {
+            k: exec_res.get(k)
+            for k in ("outcome", "dispatched", "verified", "error", "kind", "recovery", "elapsed_ms")
+        } if "outcome" in exec_res else None
+        t_sanitize = time.perf_counter()
+        step_rec = safe_log_record(step_rec)
+        if "stage_ms" in step_rec:
+            step_rec["stage_ms"]["sanitize"] = _since(t_sanitize)
         steps_log.append(step_rec)
+        if step_log_path is not None:
+            step_log_path.parent.mkdir(parents=True, exist_ok=True)
+            with step_log_path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(step_rec, ensure_ascii=False) + "\n")
         print(
             f"[Step {step:2d}/{max_steps}] pkg={pkg} nodes={len(raw_nodes)}->{len(elements)} "
-            f"(clk={step_rec['clk_count']},edt={step_rec['edt_count']}) "
+            f"(clk={step_rec.get('clk_count')},edt={step_rec.get('edt_count')}) "
             f"tok~{est_tok}(real={timings.get('prompt_n')},cache={timings.get('cache_n')}) {wall_ms:.0f}ms | "
-            f"raw={step_rec['raw_output'].strip()[:70]!r} | diff={state_diff} | cause={step_rec['root_cause']}",
+            f"raw={str(step_rec.get('raw_output')).strip()[:70]!r} | diff={state_diff} | cause={step_rec.get('root_cause')}",
             flush=True,
         )
         if status != "max_steps_exceeded":
@@ -1191,6 +1269,9 @@ def run_task_loop(
 
     total_ms = round((time.perf_counter() - t_start) * 1000.0, 1)
     return {
+        "run_id": sanitize_log(run_id),
+        "config": sanitize_log(config),
+        "task": sanitize_log(task),
         "goal": sanitize_log(goal),
         "status": status,
         "final_result": sanitize_log(final_result),
@@ -1199,7 +1280,7 @@ def run_task_loop(
         "max_prompt_tokens": max_prompt_tokens,
         "use_grammar": use_grammar,
         "cache_prompt": cache_prompt,
-        "execution_backend": "c09_adapter" if c09_adapter is not None else "a11y_bridge",
+        "execution_backend": backend,
         "total_ms": total_ms,
         "recovery_events": list(getattr(c09_adapter, "events", ())),
         "steps": steps_log,
@@ -1227,6 +1308,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--allow-bookmark", action="store_true", help="Permit one-way bookmarking (default: off)")
     p.add_argument("--enable-llm-execution", action="store_true", help="Required with --runtime-adapter (default: off)")
     p.add_argument("--history-vocab", choices=HISTORY_VOCABS, default="v2", help="Must match the planner's training data")
+    p.add_argument("--run-id", default="", help="Label for this run (default: generated)")
+    p.add_argument("--task", default="", help="Short task label for the logs, e.g. task1 (default: the goal)")
+    p.add_argument("--config", default="", help="Configuration label for the logs, e.g. v2-cache-on")
+    p.add_argument("--steps-jsonl", type=Path, default=None, help="Append one sanitized JSON line per step")
+    p.add_argument("--telemetry", action="store_true", help="Log battery, temperature, memory and process ids per step")
     p.add_argument("--out", type=Path, default=None, help="Optional JSON output path for step log")
     args = p.parse_args(argv)
 
@@ -1260,6 +1346,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             execution_enabled=True,
         )
 
+    telemetry_fn = None
+    if args.telemetry:
+        from device_telemetry import device_telemetry as telemetry_fn
+
     ok, msg = health(args.base_url)
     if not ok:
         raise SystemExit(f"llama-server unavailable at {args.base_url}: {msg}")
@@ -1279,6 +1369,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         settle_s=args.settle_s,
         c09_adapter=adapter,
         history_vocab=args.history_vocab,
+        run_id=args.run_id,
+        task=args.task,
+        config=args.config,
+        step_log_path=args.steps_jsonl,
+        telemetry_fn=telemetry_fn,
     )
     if args.out is not None:
         args.out.parent.mkdir(parents=True, exist_ok=True)

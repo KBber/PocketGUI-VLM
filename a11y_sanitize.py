@@ -312,6 +312,48 @@ def sanitize_record(row: Dict) -> Dict:
     return cleaned
 
 
+# `_TOKENISH` and `_ACCOUNT` miss JSON text, where a quote sits between the key and the colon.
+_QUOTED_SECRET = re.compile(
+    r"""(?i)["'](?:password|passwd|pwd|token|secret|cookie|authorization|账号|帐号|用户名|昵称|私信)\\?["']\s*[:=]"""
+)
+
+
+def sanitize_log(value: Any, key: str = "") -> Any:
+    """Redact a log value so that `review_sanitized` accepts it.
+
+    `redact_text` keeps the prefix of e.g. `账号:[redacted]`, which the review still reports, so any
+    string that is not clean after redaction is dropped whole.
+    """
+    if _sensitive_key(key):
+        return value if value is None or value == "" or isinstance(value, bool) else REDACTED
+    if isinstance(value, str):
+        if "<hierarchy" in value or _QUOTED_SECRET.search(value):
+            return REDACTED
+        cleaned = redact_text(value)
+        return REDACTED if pii_hits(cleaned) else cleaned
+    if isinstance(value, dict):
+        return {sanitize_log(str(k)): sanitize_log(v, str(k)) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [sanitize_log(v, key) for v in value]
+    return value
+
+
+def safe_log_record(record: Dict) -> Dict:
+    """Sanitize a step record and check the result. A record that still fails is withheld."""
+    cleaned = sanitize_log(record)
+    try:
+        issues = review_sanitized(cleaned)
+    except Exception as exc:
+        issues = [type(exc).__name__]
+    if not issues:
+        return cleaned
+    return {
+        **{k: cleaned.get(k) for k in ("run_id", "step") if isinstance(cleaned.get(k), (str, int))},
+        # The part after ":" can name a key that came from model output.
+        "log_withheld": sorted({issue.split(":")[0] for issue in issues}),
+    }
+
+
 def inspect_text(text: str, field: str) -> List[str]:
     return [f"{field}:{hit}" for hit in pii_hits(text)]
 

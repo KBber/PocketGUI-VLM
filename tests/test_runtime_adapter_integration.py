@@ -146,7 +146,7 @@ LOST = {"error": "timed out"}
 
 
 class AdapterCase(unittest.TestCase):
-    def start(self, xml, *, bookmark=True, enabled=True, target=APP, **kw):
+    def start(self, xml, *, bookmark=True, enabled=True, target=APP, guard=None, **kw):
         self.phone = FakeBridge(xml)
         for name in ("dump_xml", "click", "focus", "set_text", "scroll", "back"):
             self._patch(a11y_bridge, name, getattr(self.phone, name))
@@ -161,7 +161,7 @@ class AdapterCase(unittest.TestCase):
             self.phone.xml = RESULTS
             return True
 
-        self.guard = PermissionGuard(bookmark_allowed=bookmark)
+        self.guard = guard or PermissionGuard(bookmark_allowed=bookmark)
         self.adapter = ra.A11yRuntimeAdapter(self.guard, **{
             "target_package": target, "execution_enabled": enabled,
             "launch_fn": launch, "sleep_fn": lambda s: None, **kw,
@@ -174,7 +174,7 @@ class AdapterCase(unittest.TestCase):
 
     def plan(self, action, **match):
         """Snapshot, prune and parse as the live loop does. `label` picks the element."""
-        prep = self.adapter.prepare_step(ui_tree.parse(self.phone.xml))
+        prep = self.adapter.prepare_step(ui_tree.parse(self.adapter.dump_active_tree()))
         self.assertFalse(prep["stop"], prep["reason"])
         pkg = ui_tree.foreground_package(prep["nodes"])
         _, elements = pf.build_planner_messages(
@@ -197,8 +197,17 @@ class AdapterCase(unittest.TestCase):
         return self.do({"action": "click"}, label=label)
 
     def loop(self, *outputs, goal="查找端侧推理教程", **kw):
-        """Run the real task loop with scripted model output."""
-        self.chat = mock.Mock(side_effect=[(o, {}, 0.0) for o in outputs])
+        """Run the real task loop with scripted model output.
+
+        An output may be `(hook, text)`: the hook runs while the model is "thinking".
+        """
+        script = iter(outputs)
+
+        def reply(**_):
+            hook, text = (lambda: None, step) if isinstance(step := next(script), str) else step
+            hook()
+            return text, {}, 0.0
+        self.chat = mock.Mock(side_effect=reply)
         self._patch(pf, "chat", self.chat)
         self._patch(pf.time, "sleep", lambda s: None)
         self.stdout = io.StringIO()

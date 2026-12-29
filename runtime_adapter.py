@@ -24,7 +24,6 @@ from a11y_identity import (
     snapshot_content,
     snapshot_identity,
 )
-from a11y_sanitize import redact_text
 from a11y_verify import classify_tree, favorite_identity_key, page_signature
 from permission_guard import HARD_BLOCKED_ACTIONS, PermissionGuard
 from scripts.exp_a11y_tree_planner import _SAVE_GOAL_KEYWORDS, DonePolicy, make_done_verifier
@@ -135,7 +134,7 @@ class A11yRuntimeAdapter:
 
     def __init__(
         self,
-        guard: PermissionGuard,
+        guard: PermissionGuard,  # or voice_bridge.VoicePermissionAdapter
         *,
         target_package: str = "",
         allowed_packages: Sequence[str] = (),
@@ -144,7 +143,7 @@ class A11yRuntimeAdapter:
         failure_limit: int = a11y_runtime.NO_PROGRESS_LIMIT,
         settle_s: float = 0.8,
         launch_fn: Callable[[str], bool] = launch_package,
-        sleep_fn: Callable[[float], None] = time.sleep,
+        sleep_fn: Optional[Callable[[float], None]] = None,
     ):
         self.guard = guard
         self.target_package = target_package
@@ -156,8 +155,12 @@ class A11yRuntimeAdapter:
         self.settle_s = settle_s
         self.events: List[Dict[str, Any]] = []
         self._launch = launch_fn
-        self._sleep = sleep_fn
+        self._sleep = sleep_fn or time.sleep
         self._version = guard.version
+        self._plan_id = getattr(guard, "plan_id", None)
+        self._last_dump_at: Optional[float] = None
+        self._planned_at: Optional[float] = None
+        self._reset_timing()
         self._proposal_open = False
         self._failures = 0
         self._used_rungs: set = set()
@@ -168,6 +171,7 @@ class A11yRuntimeAdapter:
     # ---------------------------------------------------------------- tree access
 
     def dump_active_tree(self, *, retries: int = 3) -> Optional[str]:
+        self._last_dump_at = time.perf_counter()
         return a11y_bridge.dump_xml(retries=retries, windows="active", fresh=True)
 
     def _read(self) -> List[Node]:
@@ -175,8 +179,12 @@ class A11yRuntimeAdapter:
 
     def _settled_dump(self) -> Optional[str]:
         """Dump used by a11y_runtime after a dispatch, once the UI has had time to react."""
+        self._end_dispatch()
+        t0 = time.perf_counter()
         self._sleep(self.settle_s)
-        return self.dump_active_tree(retries=1)
+        xml = self.dump_active_tree(retries=1)
+        self._stage["settle"] += time.perf_counter() - t0
+        return xml
 
     def _problem(self, nodes: Sequence[Node]) -> str:
         kind = classify_tree(nodes)
@@ -198,6 +206,18 @@ class A11yRuntimeAdapter:
     def _is_home(self, pkg: str) -> bool:
         return pkg in self.home_packages or "launcher" in pkg.lower() or pkg.endswith(".home")
 
+    # ---------------------------------------------------------------- timing
+
+    def _reset_timing(self) -> None:
+        self._stage = {"reread": 0.0, "dispatch": 0.0, "settle": 0.0}
+        self._dispatching_since: Optional[float] = None
+        self._first_dispatch_at: Optional[float] = None
+
+    def _end_dispatch(self) -> None:
+        if self._dispatching_since is not None:
+            self._stage["dispatch"] += time.perf_counter() - self._dispatching_since
+            self._dispatching_since = None
+
     # ---------------------------------------------------------------- permission
 
     def _gate(self, action: str) -> Callable[[], Optional[str]]:
@@ -205,8 +225,14 @@ class A11yRuntimeAdapter:
         version = self._version
 
         def check() -> Optional[str]:
+            self._end_dispatch()
             allowed, reason = self.guard.check_dispatch(action, version)
-            return None if allowed else reason
+            if not allowed:
+                return reason
+            # The bridge call follows at once, so this also starts the dispatch timer.
+            self._dispatching_since = time.perf_counter()
+            self._first_dispatch_at = self._first_dispatch_at or self._dispatching_since
+            return None
 
         return check
 
@@ -221,6 +247,12 @@ class A11yRuntimeAdapter:
         self._version = snapshot.version
         if not snapshot.running:
             return self._stop("permission_revoked")
+        plan_id = getattr(self.guard, "plan_id", None)
+        if self._plan_id is None:
+            self._plan_id = plan_id
+        elif plan_id != self._plan_id:
+            # This task must not carry on under permissions granted for a different one.
+            return self._stop("plan_changed")
         nodes = self._wait_ready(nodes)
         reason = self._problem(nodes)
         if not reason and self._failures >= self.failure_limit:
@@ -230,6 +262,7 @@ class A11yRuntimeAdapter:
             if stop_reason:
                 return self._stop(stop_reason)
         self._proposal_open = True
+        self._planned_at = self._last_dump_at
         return {"stop": False, "reason": "", "nodes": nodes}
 
     def _stop(self, reason: str) -> Dict[str, Any]:
@@ -289,6 +322,18 @@ class A11yRuntimeAdapter:
         width: int,
         height: int,
     ) -> Dict[str, Any]:
+        self._reset_timing()
+        result = self._execute(action, elements, pkg, width, height)
+        self._end_dispatch()
+        # Age of the planner's tree at the first bridge call, or at the refusal if there was none.
+        decided_at = self._first_dispatch_at or time.perf_counter()
+        result["snapshot_age_ms"] = (
+            None if self._planned_at is None else round((decided_at - self._planned_at) * 1000, 1)
+        )
+        result["stage_ms"] = {k: round(v * 1000, 1) for k, v in self._stage.items()}
+        return result
+
+    def _execute(self, action, elements, pkg, width, height) -> Dict[str, Any]:
         act = action.get("action")
         if not self.execution_enabled:
             return self._refuse(act, "execution_disabled")
@@ -298,7 +343,9 @@ class A11yRuntimeAdapter:
         if act not in PLANNER_ACTIONS:
             return self._refuse(act, "unknown_action")
 
+        t0 = time.perf_counter()
         fresh = self._read()
+        self._stage["reread"] = time.perf_counter() - t0
         kind = classify_tree(fresh, pkg)
         if kind != "ready":
             return self._refuse(act, "package_mismatch" if kind == "wrong_app" else kind)
@@ -392,7 +439,7 @@ class A11yRuntimeAdapter:
         if performed is not False and changed or verified:
             self._failures = 0
             self._used_rungs.clear()
-        else:
+        elif error != "permission_revoked":  # the user spoke; the planner did nothing wrong
             self._failures += 1
         dispatched = {True: "yes", None: "maybe", False: "no"}[performed]
         cause = result["error"] or ""
@@ -405,12 +452,16 @@ class A11yRuntimeAdapter:
             "kind": kind,
             "recovery": result["recovery"],
             "elapsed_ms": result["elapsed_ms"],
-            "stop": error in STOP_ERRORS,
+            "stop": error in STOP_ERRORS and not self._can_replan(kind, error),
             # A lost reply with a visible change is reported to the planner as a change.
             "planner_state": "changed" if performed is None and changed else None,
             # No labels or typed text here: this string goes to logs.
             "detail": f"{kind}:{outcome},dispatched={dispatched},verified={verified},err={error},cause={cause}",
         }
+
+    def _can_replan(self, kind: str, error: str) -> bool:
+        """The version changed during the step but the task still runs, e.g. a pause then resume."""
+        return error == "permission_revoked" and kind != "favorite" and self.guard.snapshot().running
 
     def verify_done(self, ctx: Dict[str, Any]) -> Tuple[bool, str]:
         """Accept `done` only on evidence from a fresh tree, not the one the planner saw."""
@@ -438,12 +489,3 @@ class A11yRuntimeAdapter:
             if not self._bookmarked.same_as(snapshot_content(fresh, pkg)):
                 return False, "content_changed"
         return True, "ok"
-
-    def sanitize_log(self, value: Any) -> Any:
-        if isinstance(value, str):
-            return redact_text(value)
-        if isinstance(value, dict):
-            return {k: self.sanitize_log(v) for k, v in value.items()}
-        if isinstance(value, (list, tuple)):
-            return [self.sanitize_log(v) for v in value]
-        return value
