@@ -312,7 +312,7 @@ windows {
         self.assertFalse(audit["gates_passed"])
         self.assertGreaterEqual(audit["raw_episode_overlap"], 1)
 
-    def test_cursor_real_desensitized_tree_interface_and_pii_guard(self):
+    def test_c09_real_desensitized_tree_interface_and_pii_guard(self):
         with tempfile.TemporaryDirectory() as td:
             good_path = Path(td) / "real_good.jsonl"
             sample = {
@@ -527,7 +527,7 @@ windows {
         self.assertFalse(ok)
         self.assertIn("missing_task_evidence", reason)
 
-        # 5. Cursor C09 adapter protocol hook in run_task_loop
+        # 5. C09 adapter protocol hook in run_task_loop
         class _MockC09Adapter:
             def __init__(self):
                 self.dumped = 0

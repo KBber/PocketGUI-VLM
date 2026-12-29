@@ -17,13 +17,13 @@ B04-v2 Key Fixes (addressing B04-v1 audit findings):
        ID remapping, diverse distractor nodes, and same-screen multi-goal minimal pairs.
      - Enforces disjoint `template_family` sets between train and val/test, plus an
        automated layout-only majority-lookup gate (`zh_layout_only_acc <= 0.35`).
-  3. Anti-Premature-Done Negatives & Cursor Real Desensitized Tree Interface (P0.3):
+  3. Anti-Premature-Done Negatives & C09 Tree Interface (owner: anti) (P0.3):
      - Explicit negative coverage across 5 categories: `empty_tree`, `wrong_app`,
        `search_incomplete`, `not_saved`, and `consecutive_failures`.
      - Decoupled input/submission contract (`type` enters text without auto-Enter;
        follow-up `click` selects explicit submit button or target app icon).
      - Versioned `--real-trees-jsonl` ingestion hook (`schema_version="b04_real_tree_v1"`)
-       for Cursor's desensitized real-device accessibility trees.
+       for anti's desensitized real-device accessibility trees.
 """
 
 import argparse
@@ -77,7 +77,7 @@ NO_PREMATURE_DONE_KINDS = (
     "consecutive_failures",
 )
 
-# Forbidden PII patterns when validating Cursor desensitized real trees
+# Forbidden PII patterns when validating sanitized C09 trees from anti
 _PII_PATTERNS = (
     re.compile(r"\b1[3-9]\d{9}\b"),  # CN mobile number
     re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"),  # email
@@ -1619,7 +1619,7 @@ def generate_chinese_domestic_samples(
 
 
 # ---------------------------------------------------------------------------
-# P0.3: Cursor Real Desensitized Accessibility Tree Ingestion Interface
+# P0.3: Desensitized C09 accessibility trees from anti
 # ---------------------------------------------------------------------------
 
 def _assert_desensitized(text: str, field_name: str) -> None:
@@ -1633,7 +1633,7 @@ def load_real_desensitized_trees(
     *,
     max_prompt_tokens: int = 500,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Ingest Cursor's desensitized real-device accessibility trees (`b04_real_tree_v1`).
+    """Ingest anti's desensitized real-device accessibility trees (`b04_real_tree_v1`).
 
     Expected JSONL record fields:
       - `schema_version`: `"b04_real_tree_v1"`
@@ -2020,7 +2020,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--train-parquet", type=Path, default=DEFAULT_RAW_DIR / "train-00000-of-00006.parquet")
     p.add_argument("--val-parquet", type=Path, default=DEFAULT_RAW_DIR / "test-00000-of-00001.parquet")
     p.add_argument("--real-trees-jsonl", type=Path, action="append", default=[],
-                   help="Optional Cursor desensitized real-device tree JSONL(s) (schema b04_real_tree_v1)")
+                   help="Optional sanitized C09 tree JSONL files from anti (schema b04_real_tree_v1)")
     p.add_argument("--train-out", type=Path, default=DEFAULT_TRAIN_OUT)
     p.add_argument("--val-out", type=Path, default=DEFAULT_VAL_OUT)
     p.add_argument("--manifest-out", type=Path, default=DEFAULT_MANIFEST_OUT)

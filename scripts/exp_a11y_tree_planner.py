@@ -68,7 +68,7 @@ DoneVerifier = Callable[[Dict[str, Any]], Tuple[bool, str]]
 
 @runtime_checkable
 class C09ExecutionAdapter(Protocol):
-    """Reserved execution/verification adapter interface for Cursor's C09 native bridge."""
+    """Reserved execution/verification adapter interface for anti's C09 native bridge."""
 
     def dump_active_tree(self, *, retries: int = 3) -> Optional[str]:
         ...
@@ -913,7 +913,7 @@ def run_task_loop(
 ) -> Dict[str, Any]:
     """Run generic A11y numbered tree planner for up to `max_steps` steps.
 
-    If `c09_adapter` (Cursor C09 native execution/verification interface) is supplied,
+    If `c09_adapter` (C09 native execution/verification interface maintained by anti) is supplied,
     tree dumping, action execution, and `done` readback verification delegate to it.
     """
     t_start = time.perf_counter()
