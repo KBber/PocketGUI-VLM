@@ -1,0 +1,439 @@
+"""Connects planner_frontend to a11y_runtime and permission_guard.
+
+The planner proposes one action from a tree that is several seconds old by the time the LLM
+answers. This adapter re-reads the screen, finds the same control again, and dispatches at most
+once through a11y_runtime. It never sends `adb shell input` taps, swipes or key events.
+
+Per step, `run_task_loop` calls `prepare_step` (permission snapshot and rule-based recovery),
+then the LLM, then `execute_action` or `verify_done`. See ADAPTER_CONTRACT.md.
+"""
+
+import re
+import time
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+import a11y_bridge
+import a11y_runtime
+import ui_tree
+from a11y_executor import favorite_state
+from a11y_identity import (
+    ContentIdentity,
+    RelocateError,
+    relocate,
+    require_same_content,
+    snapshot_content,
+    snapshot_identity,
+)
+from a11y_sanitize import redact_text
+from a11y_verify import classify_tree, favorite_identity_key, page_signature
+from permission_guard import HARD_BLOCKED_ACTIONS, PermissionGuard
+from scripts.exp_a11y_tree_planner import _SAVE_GOAL_KEYWORDS, DonePolicy, make_done_verifier
+from ui_tree import Node, foreground_package, parse
+
+PLANNER_ACTIONS = frozenset({"click", "type", "swipe_up", "back"})
+# Errors that end the task instead of being replanned.
+STOP_ERRORS = frozenset({"permission_revoked", "execution_disabled", "unknown_command"})
+PROGRESS_KINDS = frozenset({
+    "page_changed", "content_changed", "scroll_changed", "text_changed",
+    "favorite_flipped", "selection_flipped", "control_state_changed",
+})
+READY_POLLS = 4
+
+_PACKAGE = re.compile(r"[A-Za-z][\w]*(?:\.[A-Za-z][\w]*)+")
+_COMPONENT = re.compile(r"[\w.]+/[\w.$]+")
+
+# --- control semantics -----------------------------------------------------------------
+# The planner only says "click", so consequential controls are recognised by their label.
+_COUNT = r"[\d.,万亿wWkK+\s]*"
+
+
+def _whole_label(body: str) -> "re.Pattern[str]":
+    return re.compile(
+        rf"(?:(?:已|未)选中[,，\s]*)?(?:{body}){_COUNT}(?:[,，\s]*按钮)?", re.IGNORECASE,
+    )
+
+
+_BLOCKED_CONTROLS = {
+    "comment": _whole_label(r"(?:写|发|发表|查看|全部)?评论|回复|(?:add (?:a )?)?comments?|reply"),
+    "post": _whole_label(r"发布|发表|发帖|发送|转发|post|publish|send|repost"),
+    "message": _whole_label(r"(?:发)?私信|发消息|发信息|(?:send )?message|dm"),
+    "follow": _whole_label(r"\+?\s*关注|已关注|取消关注|互相关注|回关|\+?\s*(?:un)?follow(?:ing)?"),
+    "purchase": _whole_label(
+        r"(?:立即|马上|去)?(?:购买|抢购|支付|付款|结算|下单)|加入购物车"
+        r"|buy(?: now)?|purchase|pay(?: now)?|checkout|add to cart"
+    ),
+    "order": _whole_label(r"提交订单|place order"),
+}
+_BLOCKED_FIELDS = {
+    "comment": re.compile(r"评论|说点|弹幕|回复|comment|reply", re.IGNORECASE),
+    "message": re.compile(r"发消息|发信息|私信|message", re.IGNORECASE),
+}
+_BOOKMARK_WORD = re.compile(r"收藏|\b(?:bookmark|favou?rite|save|star)(?:d|ed|red)?\b", re.IGNORECASE)
+_BOOKMARK_NAVIGATION = re.compile(r"我的收藏|收藏(?:夹|列表|内容)|(?:my )?(?:bookmarks|favou?rites)", re.IGNORECASE)
+
+
+def _control_labels(node: Node) -> List[str]:
+    own = [node.attr.get(k, "").strip() for k in ("text", "content-desc", "hint")]
+    own = [v for v in own if v]
+    inner = [v for v in node.labels() if v not in own and not re.fullmatch(_COUNT, v)]
+    # A small button often keeps its label on a child. A result card also has child labels such as
+    # "评论 33", but many of them, and those describe the content rather than the control.
+    return own + (inner if len(inner) <= 2 else [])
+
+
+def classify_click(node: Node) -> str:
+    """`click`, `favorite`, or a hard-blocked action name. Uncertain controls lean to refusal."""
+    labels = _control_labels(node)
+    for kind, pattern in _BLOCKED_CONTROLS.items():
+        if any(pattern.fullmatch(v) for v in labels):
+            return kind
+    if favorite_state(node) != "unknown":
+        return "favorite"
+    for v in labels:
+        if len(v) <= 16 and _BOOKMARK_WORD.search(v) and not _BOOKMARK_NAVIGATION.fullmatch(v):
+            return "favorite"  # a11y_runtime then refuses with favorite_unknown
+    return "click"
+
+
+def classify_input(node: Node) -> str:
+    text = " ".join(node.attr.get(k, "") for k in ("hint", "content-desc")).strip()
+    text = text or node.attr.get("text", "")
+    for kind, pattern in _BLOCKED_FIELDS.items():
+        if pattern.search(text):
+            return kind
+    return "type"
+
+
+def launch_package(package: str) -> bool:
+    """Open an app's launcher activity by explicit component. No input events are injected."""
+    if not _PACKAGE.fullmatch(package or ""):
+        return False
+    out = ui_tree.adb(
+        "shell", "cmd", "package", "resolve-activity", "--brief",
+        "-c", "android.intent.category.LAUNCHER", package, timeout=10,
+    ).decode("utf-8", "replace")
+    component = (out.strip().splitlines() or [""])[-1].strip()
+    if not _COMPONENT.fullmatch(component) or not component.startswith(package + "/"):
+        return False
+    # Single quotes: the device shell would otherwise expand `$` in inner-class names.
+    ui_tree.adb("shell", "am", "start", "-n", f"'{component}'", timeout=10)
+    return True
+
+
+class A11yRuntimeAdapter:
+    """One instance per task. Implements scripts.exp_a11y_tree_planner.C09ExecutionAdapter."""
+
+    def __init__(
+        self,
+        guard: PermissionGuard,
+        *,
+        target_package: str = "",
+        allowed_packages: Sequence[str] = (),
+        home_packages: Sequence[str] = (),
+        execution_enabled: bool = False,
+        failure_limit: int = a11y_runtime.NO_PROGRESS_LIMIT,
+        settle_s: float = 0.8,
+        launch_fn: Callable[[str], bool] = launch_package,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ):
+        self.guard = guard
+        self.target_package = target_package
+        # Without a target or allow-list, any app is accepted and wrong_app is never raised.
+        self.allowed = frozenset(p for p in (target_package, *allowed_packages) if p)
+        self.home_packages = frozenset(home_packages)
+        self.execution_enabled = execution_enabled
+        self.failure_limit = max(1, int(failure_limit))
+        self.settle_s = settle_s
+        self.events: List[Dict[str, Any]] = []
+        self._launch = launch_fn
+        self._sleep = sleep_fn
+        self._version = guard.version
+        self._proposal_open = False
+        self._failures = 0
+        self._used_rungs: set = set()
+        self._uncertain: set = set()
+        self._bookmark_unresolved = False
+        self._bookmarked: Optional[ContentIdentity] = None
+
+    # ---------------------------------------------------------------- tree access
+
+    def dump_active_tree(self, *, retries: int = 3) -> Optional[str]:
+        return a11y_bridge.dump_xml(retries=retries, windows="active", fresh=True)
+
+    def _read(self) -> List[Node]:
+        return parse(self.dump_active_tree(retries=3) or "")
+
+    def _settled_dump(self) -> Optional[str]:
+        """Dump used by a11y_runtime after a dispatch, once the UI has had time to react."""
+        self._sleep(self.settle_s)
+        return self.dump_active_tree(retries=1)
+
+    def _problem(self, nodes: Sequence[Node]) -> str:
+        kind = classify_tree(nodes)
+        if kind != "ready":
+            return kind
+        if self.allowed and foreground_package(nodes) not in self.allowed:
+            return "wrong_app"
+        return ""
+
+    def _wait_ready(self, nodes: Sequence[Node]) -> List[Node]:
+        nodes = list(nodes)
+        for _ in range(READY_POLLS):
+            if not self._problem(nodes):
+                break
+            self._sleep(self.settle_s)
+            nodes = self._read()
+        return nodes
+
+    def _is_home(self, pkg: str) -> bool:
+        return pkg in self.home_packages or "launcher" in pkg.lower() or pkg.endswith(".home")
+
+    # ---------------------------------------------------------------- permission
+
+    def _gate(self, action: str) -> Callable[[], Optional[str]]:
+        """Check run by a11y_runtime right before each bridge call, against the planned version."""
+        version = self._version
+
+        def check() -> Optional[str]:
+            allowed, reason = self.guard.check_dispatch(action, version)
+            return None if allowed else reason
+
+        return check
+
+    # ---------------------------------------------------------------- before the LLM call
+
+    def prepare_step(self, nodes: Sequence[Node]) -> Dict[str, Any]:
+        """Open one proposal, recovering first if needed. Returns {stop, reason, nodes}."""
+        self._proposal_open = False
+        if not self.execution_enabled:
+            return self._stop("execution_disabled")
+        snapshot = self.guard.snapshot()
+        self._version = snapshot.version
+        if not snapshot.running:
+            return self._stop("permission_revoked")
+        nodes = self._wait_ready(nodes)
+        reason = self._problem(nodes)
+        if not reason and self._failures >= self.failure_limit:
+            reason = "consecutive_failures"
+        if reason:
+            nodes, stop_reason = self._recover(reason, nodes)
+            if stop_reason:
+                return self._stop(stop_reason)
+        self._proposal_open = True
+        return {"stop": False, "reason": "", "nodes": nodes}
+
+    def _stop(self, reason: str) -> Dict[str, Any]:
+        self.events.append({"event": "stop", "reason": reason})
+        return {"stop": True, "reason": reason, "nodes": []}
+
+    def _recover(self, reason: str, nodes: List[Node]) -> Tuple[List[Node], str]:
+        """`back` once, then relaunch once, then stop. Rungs reset only after real progress."""
+        for rung in ("back", "relaunch"):
+            pkg = foreground_package(nodes)
+            if rung in self._used_rungs:
+                continue
+            if rung == "back" and (not pkg or self._is_home(pkg)):
+                continue
+            if rung == "relaunch" and not self.target_package:
+                continue
+            self._used_rungs.add(rung)
+            before = page_signature(nodes)
+            if rung == "back":
+                error = a11y_runtime.execute_back(
+                    nodes, expected_pkg=pkg, dump_fn=self._settled_dump, gate=self._gate("back"),
+                )["error"]
+            else:
+                error = self._gate("open_app")()
+                if not error:
+                    try:
+                        error = None if self._launch(self.target_package) else "launch_failed"
+                    except Exception as exc:  # adb missing, timeout, non-zero exit
+                        error = f"launch_failed:{type(exc).__name__}"
+            if error in STOP_ERRORS:
+                return nodes, error
+            nodes = self._wait_ready(self._read())
+            recovered = not self._problem(nodes) and (
+                rung == "relaunch" and not error
+                or reason != "consecutive_failures"
+                or page_signature(nodes) != before
+            )
+            self.events.append({
+                "event": "recovery", "reason": reason, "rung": rung,
+                "error": error, "recovered": recovered,
+            })
+            if recovered:
+                self._failures = 0
+                return nodes, ""
+        return nodes, reason
+
+    def note_failure(self, reason: str) -> None:
+        self._failures += 1
+
+    # ---------------------------------------------------------------- after the LLM call
+
+    def execute_action(
+        self,
+        action: Dict[str, Any],
+        elements: Sequence[Any],
+        pkg: str,
+        width: int,
+        height: int,
+    ) -> Dict[str, Any]:
+        act = action.get("action")
+        if not self.execution_enabled:
+            return self._refuse(act, "execution_disabled")
+        if not self._proposal_open:
+            return self._refuse(act, "duplicate_action")
+        self._proposal_open = False
+        if act not in PLANNER_ACTIONS:
+            return self._refuse(act, "unknown_action")
+
+        fresh = self._read()
+        kind = classify_tree(fresh, pkg)
+        if kind != "ready":
+            return self._refuse(act, "package_mismatch" if kind == "wrong_app" else kind)
+        if act == "back":
+            if self._is_home(pkg):
+                return self._refuse(act, "back_on_home", planner_state="unchanged")
+            return self._finish(act, a11y_runtime.execute_back(
+                fresh, expected_pkg=pkg, dump_fn=self._settled_dump, gate=self._gate("back"),
+            ))
+        if act == "swipe_up":
+            return self._finish(act, a11y_runtime.execute_scroll(
+                fresh, width, height, expected_pkg=pkg,
+                dump_fn=self._settled_dump, gate=self._gate("scroll"),
+            ))
+
+        planned = elements[action["id"]].node
+        if planned is None:
+            return self._refuse(act, "stale_control")
+        try:
+            live = relocate(
+                snapshot_identity(planned), fresh, expected_pkg=pkg,
+                require_clickable=act == "click", require_editable=act == "type",
+            )
+        except RelocateError as exc:
+            return self._refuse(act, exc.reason)
+        if act == "type":
+            return self._type(live, fresh, action["text"], pkg, width, height)
+        return self._click(live, fresh, planned, pkg, width, height)
+
+    def _type(self, live, fresh, text, pkg, width, height) -> Dict[str, Any]:
+        kind = classify_input(live)
+        if kind in HARD_BLOCKED_ACTIONS:
+            return self._refuse(kind, "blocked_action")
+        return self._finish("type", a11y_runtime.execute_input(
+            live, fresh, text, width, height, expected_pkg=pkg,
+            dump_fn=self._settled_dump, gate=self._gate("type"),
+        ))
+
+    def _click(self, live, fresh, planned, pkg, width, height) -> Dict[str, Any]:
+        kind = classify_click(live)
+        if kind in HARD_BLOCKED_ACTIONS:
+            return self._refuse(kind, "blocked_action")
+        key = None
+        if kind == "favorite":
+            try:
+                require_same_content(planned._tree, fresh, expected_pkg=pkg)
+            except RelocateError as exc:
+                return self._refuse(kind, exc.reason)
+            # The toggle may still be settling, so a second tap could undo the first.
+            if self._bookmark_unresolved and favorite_state(live) != "saved":
+                return self._refuse(kind, "outcome_unknown")
+        else:
+            key = (favorite_identity_key(live), tuple(live.labels()), page_signature(fresh))
+            if key in self._uncertain:
+                return self._refuse(kind, "outcome_unknown")
+        result = a11y_runtime.execute_click(
+            live, fresh, width, height, expected_pkg=pkg, kind=kind,
+            dump_fn=self._settled_dump, gate=self._gate(kind),
+        )
+        if kind == "favorite":
+            if result["verified"]:
+                self._bookmark_unresolved = False
+                self._bookmarked = snapshot_content(fresh, pkg)
+            elif result["performed"] is not False:
+                self._bookmark_unresolved = True
+        elif result["performed"] is None:
+            self._uncertain.add(key)
+        return self._finish(kind, result)
+
+    # ---------------------------------------------------------------- results
+
+    def _refuse(self, kind: Any, error: str, planner_state: Optional[str] = None) -> Dict[str, Any]:
+        result = self._finish(str(kind), a11y_runtime.empty_result(error=error))
+        result["planner_state"] = planner_state
+        return result
+
+    def _finish(self, kind: str, result: Dict[str, Any]) -> Dict[str, Any]:
+        """Translate an a11y_runtime result. `performed=None` never becomes success or failure."""
+        performed, verified = result["performed"], bool(result["verified"])
+        changed = bool(PROGRESS_KINDS & set((result["state_diff"] or {}).get("kinds") or ()))
+        must_verify = kind in ("favorite", "type")
+        if verified or (performed is True and not must_verify):
+            outcome, error = "ok", ""
+        elif performed is None:
+            outcome, error = "unknown", "outcome_unknown"
+        elif performed is True:
+            outcome, error = "unknown", "verification_failed"
+        else:
+            outcome, error = "failed", result["error"] or "not_performed"
+
+        if performed is not False and changed or verified:
+            self._failures = 0
+            self._used_rungs.clear()
+        else:
+            self._failures += 1
+        dispatched = {True: "yes", None: "maybe", False: "no"}[performed]
+        cause = result["error"] or ""
+        return {
+            "ok": outcome == "ok",
+            "error": error,
+            "outcome": outcome,
+            "dispatched": dispatched,
+            "verified": verified,
+            "kind": kind,
+            "recovery": result["recovery"],
+            "elapsed_ms": result["elapsed_ms"],
+            "stop": error in STOP_ERRORS,
+            # A lost reply with a visible change is reported to the planner as a change.
+            "planner_state": "changed" if performed is None and changed else None,
+            # No labels or typed text here: this string goes to logs.
+            "detail": f"{kind}:{outcome},dispatched={dispatched},verified={verified},err={error},cause={cause}",
+        }
+
+    def verify_done(self, ctx: Dict[str, Any]) -> Tuple[bool, str]:
+        """Accept `done` only on evidence from a fresh tree, not the one the planner saw."""
+        if not self.guard.snapshot().running:
+            return False, "permission_revoked"
+        fresh = self._read()
+        problem = self._problem(fresh)
+        if problem:
+            return False, problem
+        pkg = foreground_package(fresh)
+        goal, claim = str(ctx.get("goal") or ""), str(ctx.get("result") or "")
+        ok, reason = make_done_verifier(DonePolicy(require_saved=False))({
+            "goal": goal, "result": claim, "pkg": pkg, "elements": (), "raw_nodes": fresh,
+        })
+        if not ok:
+            return False, reason
+        # The shared verifier accepts any one matching word, so check claimed numbers separately.
+        screen = " ".join(v for n in fresh for v in (n.attr.get("text", ""), n.attr.get("content-desc", "")))
+        numbers = [t for t in re.findall(r"\d[\d.]*\d", claim)]
+        if any(not re.search(rf"(?<![\d.]){re.escape(t)}(?!\d)", screen) for t in numbers):
+            return False, "missing_task_evidence:number_not_on_screen"
+        if any(k in goal.lower() for k in _SAVE_GOAL_KEYWORDS):
+            if self._bookmarked is None or not any(favorite_state(n) == "saved" for n in fresh):
+                return False, "save_not_verified"
+            if not self._bookmarked.same_as(snapshot_content(fresh, pkg)):
+                return False, "content_changed"
+        return True, "ok"
+
+    def sanitize_log(self, value: Any) -> Any:
+        if isinstance(value, str):
+            return redact_text(value)
+        if isinstance(value, dict):
+            return {k: self.sanitize_log(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [self.sanitize_log(v) for v in value]
+        return value

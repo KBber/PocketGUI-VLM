@@ -38,6 +38,8 @@ NON_IDEMPOTENT = frozenset({"favorite", "unfavorite", "submit", "set_text"})
 MAX_DUMPS = 3
 NO_PROGRESS_LIMIT = 3
 DumpFn = Callable[[], Optional[str]]
+# Called immediately before every native dispatch. Returns a denial reason, or None to allow.
+GateFn = Callable[[], Optional[str]]
 
 
 class ProgressGuard:
@@ -87,6 +89,16 @@ def _nodes_from_dump(dump_fn: DumpFn, retries: int = MAX_DUMPS) -> List[Node]:
     return last
 
 
+def _denied(gate: Optional[GateFn], t0: float, **overrides) -> Optional[Dict]:
+    """Result to return when ``gate`` refuses the next dispatch, else None."""
+    reason = gate() if gate is not None else None
+    if not reason:
+        return None
+    return empty_result(**{
+        "error": reason, "retryable": False, "recovery": "stop", "elapsed_ms": _ms(t0), **overrides,
+    })
+
+
 def _favorite_node(target: Node) -> Node:
     if favorite_state(target) != "unknown":
         return target
@@ -108,6 +120,7 @@ def execute_click(
     dump_fn: Optional[DumpFn] = None,
     kind: str = "click",
     expect: str = "page",
+    gate: Optional[GateFn] = None,
 ) -> Dict:
     """Identity-checked click with one stale relocate. Non-idempotent actions never re-click."""
     t0 = time.perf_counter()
@@ -159,6 +172,9 @@ def execute_click(
     except A11yActionRejected as exc:
         return empty_result(error=exc.reason, elapsed_ms=_ms(t0), retryable=False)
 
+    denied = _denied(gate, t0)
+    if denied is not None:
+        return denied
     receipt = a11y_bridge.click(pkg, label, bounds, readback=False)
     classified = classify_receipt(receipt)
     relocated = False
@@ -185,6 +201,9 @@ def execute_click(
                 evidence=readback_evidence(fresh, expected_pkg, before_nodes=before),
                 recovery="relocate_failed",
             )
+        denied = _denied(gate, t0)
+        if denied is not None:
+            return denied
         receipt = a11y_bridge.click(pkg, label, bounds, readback=False)
         classified = classify_receipt(receipt)
         relocated = True
@@ -254,6 +273,7 @@ def execute_scroll(
     dump_fn: Optional[DumpFn] = None,
     label: str = "",
     bounds=None,
+    gate: Optional[GateFn] = None,
 ) -> Dict:
     t0 = time.perf_counter()
     dump_fn = dump_fn or (lambda: a11y_bridge.dump_xml(retries=1))
@@ -271,6 +291,9 @@ def execute_scroll(
             error=getattr(exc, "reason", str(exc)), elapsed_ms=_ms(t0),
             retryable=False, recovery="ambiguous_scroll",
         )
+    denied = _denied(gate, t0)
+    if denied is not None:
+        return denied
     receipt = a11y_bridge.scroll(
         target.attr.get("package", expected_pkg), "forward",
         label=label, bounds=target.bounds, readback=False,
@@ -310,11 +333,15 @@ def execute_back(
     *,
     expected_pkg: str = "",
     dump_fn: Optional[DumpFn] = None,
+    gate: Optional[GateFn] = None,
 ) -> Dict:
     """GLOBAL_ACTION_BACK with page-signature verification. Noise-only changes stay unverified."""
     t0 = time.perf_counter()
     dump_fn = dump_fn or (lambda: a11y_bridge.dump_xml(retries=1))
     before = list(nodes)
+    denied = _denied(gate, t0)
+    if denied is not None:
+        return denied
     receipt = a11y_bridge.back(package=expected_pkg, readback=False)
     classified = classify_receipt(receipt)
     try:
@@ -365,6 +392,7 @@ def execute_input(
     expected_pkg: str = "",
     dump_fn: Optional[DumpFn] = None,
     submit_node: Optional[Node] = None,
+    gate: Optional[GateFn] = None,
 ) -> Dict:
     """focus -> set_text. Submit is a separate explicit click and is never implied."""
     t0 = time.perf_counter()
@@ -384,6 +412,9 @@ def execute_input(
         identity = snapshot_identity(field)
     except A11yActionRejected as exc:
         return empty_result(error=exc.reason, elapsed_ms=_ms(t0), receipt=None)
+    denied = _denied(gate, t0)
+    if denied is not None:
+        return denied
     focus_receipt = a11y_bridge.focus(pkg, label, bounds, readback=False)
     if not focus_receipt.get("ok"):
         classified = classify_receipt(focus_receipt)
@@ -395,6 +426,9 @@ def execute_input(
             recovery="readback_only" if lost else None,
             retryable=False,
         )
+    denied = _denied(gate, t0, receipt=classify_receipt(focus_receipt), evidence="focused_only")
+    if denied is not None:
+        return denied
     set_receipt = a11y_bridge.set_text(pkg, label, bounds, text, readback=False)
     classified = classify_receipt(set_receipt)
     if not set_receipt.get("ok"):

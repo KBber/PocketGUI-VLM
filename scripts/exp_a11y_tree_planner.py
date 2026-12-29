@@ -63,12 +63,75 @@ UNSAFE_TAP_FALLBACK_ERRORS = frozenset({
     "disabled_control",
 })
 
+# Planner v2 was trained on exactly three history error strings: `stale_control`,
+# `ambiguous_target` and `done_rejected:em…`. This is the only place runtime errors are
+# translated for the prompt; logs always keep the original error.
+_LOOK_AGAIN, _PICK_ANOTHER = "stale_control", "ambiguous_target"
+HISTORY_ERROR_V2: Dict[str, str] = {
+    # The screen moved or could not be read: plan again from the new tree.
+    "stale_control": _LOOK_AGAIN,
+    "target_missing": _LOOK_AGAIN,
+    "semantic_conflict": _LOOK_AGAIN,
+    "package_mismatch": _LOOK_AGAIN,
+    "mixed_window": _LOOK_AGAIN,
+    "no_root": _LOOK_AGAIN,
+    "empty_tree": _LOOK_AGAIN,
+    "loading": _LOOK_AGAIN,
+    "wrong_app": _LOOK_AGAIN,
+    "content_changed": _LOOK_AGAIN,
+    "outcome_unknown": _LOOK_AGAIN,
+    "verification_failed": _LOOK_AGAIN,
+    "not_performed": _LOOK_AGAIN,
+    "action_rejected": _LOOK_AGAIN,
+    # This control cannot be used: choose a different one.
+    "ambiguous_target": _PICK_ANOTHER,
+    "missing_identity": _PICK_ANOTHER,
+    "unbound_target": _PICK_ANOTHER,
+    "not_clickable": _PICK_ANOTHER,
+    "not_enabled": _PICK_ANOTHER,
+    "not_editable": _PICK_ANOTHER,
+    "not_focusable": _PICK_ANOTHER,
+    "focus_failed": _PICK_ANOTHER,
+    "set_text_failed": _PICK_ANOTHER,
+    "password_blocked": _PICK_ANOTHER,
+    "favorite_unknown": _PICK_ANOTHER,
+    "content_unknown": _PICK_ANOTHER,
+    "blocked_action": _PICK_ANOTHER,
+    "back_on_home": _PICK_ANOTHER,
+}
+HISTORY_VOCABS = ("v2", "v3")
+
+
+def normalize_history_error(error: str, vocab: str = "v2") -> str:
+    """Translate a runtime error into the planner's history vocabulary.
+
+    `v2` returns only strings Planner v2 was trained on. `v3` keeps the canonical code and drops
+    variable detail such as package names. An unlisted error reads as `stale_control` in v2 and
+    `action_failed` in v3.
+    """
+    if vocab not in HISTORY_VOCABS:
+        raise ValueError(f"Invalid history vocab: {vocab!r}")
+    head, _, rest = str(error or "").partition(":")
+    if head == "done_rejected":
+        # v2 only ever saw the empty_tree reason (rendered `done_rejected:em…`).
+        return "done_rejected:" + ("empty_tree" if vocab == "v2" else rest.partition(":")[0])
+    if vocab == "v2":
+        return HISTORY_ERROR_V2.get(head, _LOOK_AGAIN)
+    return head if head in HISTORY_ERROR_V2 else "action_failed"
+
+
 DoneVerifier = Callable[[Dict[str, Any]], Tuple[bool, str]]
 
 
 @runtime_checkable
 class C09ExecutionAdapter(Protocol):
-    """Reserved execution/verification adapter interface for Cursor's C09 native bridge."""
+    """Execution/verification interface for the a11y_runtime native bridge.
+
+    `runtime_adapter.A11yRuntimeAdapter` is the implementation. The loop also calls these
+    optional hooks when present: `prepare_step(raw_nodes)` before each LLM call,
+    `note_failure(reason)` after a parse error or rejected `done`, and `sanitize_log(value)`
+    before anything is printed or saved. `execute_action` may return `stop` and `planner_state`.
+    """
 
     def dump_active_tree(self, *, retries: int = 3) -> Optional[str]:
         ...
@@ -393,8 +456,13 @@ def format_history_entry(
     state_diff: str,
     target_label: str = "",
     error: str = "",
+    error_limit: Optional[int] = 16,
 ) -> str:
-    """Canonical history line with explicit state diff (`changed` / `unchanged` / `error`)."""
+    """Canonical history line with explicit state diff (`changed` / `unchanged` / `error`).
+
+    `error_limit=16` reproduces the truncated strings in the v2 training data byte for byte
+    (`done_rejected:em…`). Use None for v3 data and serving so error codes stay whole.
+    """
     if state_diff not in ("changed", "unchanged", "error"):
         raise ValueError(f"Invalid state_diff: {state_diff!r}")
     act = action.get("action", "?")
@@ -409,7 +477,8 @@ def format_history_entry(
     else:
         head = str(act)
     if state_diff == "error" and error:
-        return f"{step}:{head}->error({_clean_text(error, limit=16)})"
+        shown = error if error_limit is None else _clean_text(error, limit=error_limit)
+        return f"{step}:{head}->error({shown})"
     return f"{step}:{head}->{state_diff}"
 
 
@@ -910,12 +979,24 @@ def run_task_loop(
     settle_s: float = 1.6,
     done_verifier: Optional[DoneVerifier] = default_done_verifier,
     c09_adapter: Optional[C09ExecutionAdapter] = None,
+    history_vocab: str = "v2",
 ) -> Dict[str, Any]:
     """Run generic A11y numbered tree planner for up to `max_steps` steps.
 
-    If `c09_adapter` (Cursor C09 native execution/verification interface) is supplied,
+    If `c09_adapter` (a11y_runtime execution/verification interface) is supplied,
     tree dumping, action execution, and `done` readback verification delegate to it.
+    `history_vocab` must match the planner's training data; it applies only with an adapter.
     """
+    if history_vocab not in HISTORY_VOCABS:
+        raise ValueError(f"Invalid history vocab: {history_vocab!r}")
+    prepare_step = getattr(c09_adapter, "prepare_step", None)
+    note_failure = getattr(c09_adapter, "note_failure", None) or (lambda reason: None)
+    sanitize_log = getattr(c09_adapter, "sanitize_log", None) or (lambda value: value)
+    error_limit = None if c09_adapter is not None and history_vocab == "v3" else 16
+
+    def _history_error(error: str) -> str:
+        return error if c09_adapter is None else normalize_history_error(error, history_vocab)
+
     t_start = time.perf_counter()
     history: List[str] = []
     steps_log: List[Dict[str, Any]] = []
@@ -936,6 +1017,13 @@ def run_task_loop(
             if raw_nodes:
                 break
             time.sleep(1.5)
+        if prepare_step is not None:
+            # Permission check and rule-based recovery run here, before paying for an LLM call.
+            prepared = prepare_step(raw_nodes)
+            if prepared["stop"]:
+                status = f"stopped:{prepared['reason']}"
+                break
+            raw_nodes = prepared["nodes"]
         pkg = foreground_package(raw_nodes) or ""
         pruned_all = prune_ui_tree(raw_nodes, width, height, max_nodes=max_nodes)
         messages, elements = build_planner_messages(
@@ -979,6 +1067,7 @@ def run_task_loop(
         if not parsed["ok"]:
             root_cause = str(parsed["error"])
             history.append(f"{step}:parse->error({_clean_text(root_cause, 16)})")
+            note_failure(root_cause)
         else:
             act = parsed["action"]
             act_key = json.dumps(act, ensure_ascii=False, sort_keys=True)
@@ -1014,7 +1103,10 @@ def run_task_loop(
                     exec_res = {"ok": False, "error": err_tag, "detail": f"done_rejected({verify_reason})"}
                     state_diff = "error"
                     root_cause = err_tag
-                    history.append(format_history_entry(step, act, "error", error=err_tag))
+                    history.append(format_history_entry(
+                        step, act, "error", error=_history_error(err_tag), error_limit=error_limit,
+                    ))
+                    note_failure(err_tag)
             else:
                 try:
                     if c09_adapter is not None:
@@ -1040,6 +1132,7 @@ def run_task_loop(
                 else:
                     state_diff = "unchanged"
                     root_cause = "loop_repeated_action" if repeat_cnt >= 2 else "no_ui_change"
+                state_diff = exec_res.get("planner_state") or state_diff
 
                 history.append(
                     format_history_entry(
@@ -1047,9 +1140,12 @@ def run_task_loop(
                         act,
                         state_diff,
                         target_label=target_label,
-                        error=exec_res.get("error", ""),
+                        error=_history_error(exec_res.get("error", "")),
+                        error_limit=error_limit,
                     )
                 )
+                if exec_res.get("stop"):
+                    status = f"stopped:{exec_res['error']}"
 
         step_rec = {
             "step": step,
@@ -1076,22 +1172,28 @@ def run_task_loop(
             "ui_changed": sig_after != sig_before,
             "root_cause": root_cause,
         }
+        if "outcome" in exec_res:
+            step_rec["runtime"] = {
+                k: exec_res.get(k)
+                for k in ("outcome", "dispatched", "verified", "error", "kind", "recovery", "elapsed_ms")
+            }
+        step_rec = sanitize_log(step_rec)
         steps_log.append(step_rec)
         print(
             f"[Step {step:2d}/{max_steps}] pkg={pkg} nodes={len(raw_nodes)}->{len(elements)} "
             f"(clk={step_rec['clk_count']},edt={step_rec['edt_count']}) "
             f"tok~{est_tok}(real={timings.get('prompt_n')},cache={timings.get('cache_n')}) {wall_ms:.0f}ms | "
-            f"raw={raw_out.strip()[:70]!r} | diff={state_diff} | cause={root_cause}",
+            f"raw={step_rec['raw_output'].strip()[:70]!r} | diff={state_diff} | cause={step_rec['root_cause']}",
             flush=True,
         )
-        if status == "done":
+        if status != "max_steps_exceeded":
             break
 
     total_ms = round((time.perf_counter() - t_start) * 1000.0, 1)
     return {
-        "goal": goal,
+        "goal": sanitize_log(goal),
         "status": status,
-        "final_result": final_result,
+        "final_result": sanitize_log(final_result),
         "steps_taken": len(steps_log),
         "max_steps": max_steps,
         "max_prompt_tokens": max_prompt_tokens,
@@ -1099,6 +1201,7 @@ def run_task_loop(
         "cache_prompt": cache_prompt,
         "execution_backend": "c09_adapter" if c09_adapter is not None else "a11y_bridge",
         "total_ms": total_ms,
+        "recovery_events": list(getattr(c09_adapter, "events", ())),
         "steps": steps_log,
     }
 
@@ -1118,6 +1221,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--timeout", type=float, default=60.0)
     p.add_argument("--settle-s", type=float, default=1.6)
     p.add_argument("--dump-only", action="store_true", help="Dump and prune current screen once without calling LLM")
+    p.add_argument("--runtime-adapter", action="store_true", help="Execute through a11y_runtime (bridge v0.3.0)")
+    p.add_argument("--target-package", default="", help="App the runtime may relaunch during recovery")
+    p.add_argument("--allow-package", action="append", default=[], help="Extra package the task may use (repeatable)")
+    p.add_argument("--allow-bookmark", action="store_true", help="Permit one-way bookmarking (default: off)")
+    p.add_argument("--enable-llm-execution", action="store_true", help="Required with --runtime-adapter (default: off)")
+    p.add_argument("--history-vocab", choices=HISTORY_VOCABS, default="v2", help="Must match the planner's training data")
     p.add_argument("--out", type=Path, default=None, help="Optional JSON output path for step log")
     args = p.parse_args(argv)
 
@@ -1138,6 +1247,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(messages[1]["content"])
         return 0
 
+    adapter = None
+    if args.runtime_adapter:
+        if not args.enable_llm_execution:
+            p.error("--runtime-adapter also needs --enable-llm-execution")
+        from permission_guard import PermissionGuard
+        from runtime_adapter import A11yRuntimeAdapter
+        adapter = A11yRuntimeAdapter(
+            PermissionGuard(bookmark_allowed=args.allow_bookmark),
+            target_package=args.target_package,
+            allowed_packages=args.allow_package,
+            execution_enabled=True,
+        )
+
     ok, msg = health(args.base_url)
     if not ok:
         raise SystemExit(f"llama-server unavailable at {args.base_url}: {msg}")
@@ -1155,6 +1277,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         max_tokens=args.max_tokens,
         timeout=args.timeout,
         settle_s=args.settle_s,
+        c09_adapter=adapter,
+        history_vocab=args.history_vocab,
     )
     if args.out is not None:
         args.out.parent.mkdir(parents=True, exist_ok=True)
