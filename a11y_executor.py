@@ -34,6 +34,14 @@ REJECTED_ERRORS = frozenset({
     "bad_direction",
     "no_root",
     "unbound_target",
+    "not_editable",
+    "not_focusable",
+    "unknown_command",
+    "semantic_conflict",
+    "favorite_unknown",
+    "already_in_state",
+    "content_unknown",
+    "content_changed",
 })
 
 # Whole-label favorite-control patterns. Substrings such as 未选中 / 未收藏 are not enough:
@@ -77,7 +85,7 @@ def _clickable_nodes(nodes: Sequence[Node], pkg: str) -> List[Node]:
 def _node_all_labels(node: Node) -> List[str]:
     """Exact trimmed labels exposed on self + non-actionable descendants (mirrors Java ActionExecutor)."""
     out: List[str] = []
-    for key in ("text", "content-desc"):
+    for key in ("text", "content-desc", "hint"):
         raw = node.attr.get(key, "")
         if raw:
             out.append(raw)
@@ -88,6 +96,14 @@ def _node_all_labels(node: Node) -> List[str]:
         if lbl and lbl not in out:
             out.append(lbl)
     return out
+
+
+def _is_editable(node: Node) -> bool:
+    return node.flag("editable") or "EditText" in node.attr.get("class", "")
+
+
+def node_in_tree(target: Node, nodes: Sequence[Node]) -> bool:
+    return any(n is target for n in nodes)
 
 
 def check_single_window(nodes: Sequence[Node], expected_pkg: str = "") -> str:
@@ -116,13 +132,20 @@ def resolve_click_for_node(
     expected_pkg: str = "",
     preferred_label: str = "",
 ) -> Tuple[str, str, Tuple[int, int, int, int]]:
-    """Bind `target` (or its smallest clickable ancestor/self) to a unique `(pkg, label, bounds)`."""
+    """Bind `target` (or its smallest clickable ancestor/self) to a unique `(pkg, label, bounds)`.
+
+    ``target`` must belong to ``nodes``. An old node from a previous dump cannot be
+    rebound by center-coordinate containment.
+    """
     pkg = check_single_window(nodes, expected_pkg)
+    if not node_in_tree(target, nodes):
+        raise A11yActionRejected("stale_control")
     clickables = _clickable_nodes(nodes, pkg)
     if not clickables:
         raise A11yActionRejected("not_clickable")
 
-    # Resolve target to clickable self or smallest clickable ancestor containing target's center.
+    # Resolve target to clickable self or smallest clickable ancestor. Coordinate
+    # containment is allowed only for a live node that is already in this tree.
     chosen: Optional[Node] = None
     if target in clickables:
         chosen = target
@@ -133,14 +156,7 @@ def resolve_click_for_node(
                 chosen = cur
                 break
             cur = cur.parent
-        if chosen is None:
-            cx, cy = target.center
-            containing = [
-                c for c in candidates(nodes, width, height)
-                if c.attr.get("package") == pkg and c.flag("clickable") and c.contains(cx, cy)
-            ]
-            if containing:
-                chosen = min(containing, key=lambda c: c.area)
+        # No geometric fallback: overlapping unrelated clickables must not be authorized.
     if chosen is None or not chosen.flag("clickable"):
         raise A11yActionRejected("not_clickable")
     if chosen.flag("password"):
@@ -158,6 +174,80 @@ def resolve_click_for_node(
     if not cand_labels:
         raise A11yActionRejected("missing_identity")
     raise A11yActionRejected("ambiguous_target")
+
+
+def resolve_editable_for_node(
+    target: Node,
+    nodes: Sequence[Node],
+    width: int,
+    height: int,
+    *,
+    expected_pkg: str = "",
+    preferred_label: str = "",
+) -> Tuple[str, str, Tuple[int, int, int, int]]:
+    """Bind a live editable field. Ordinary buttons and stale nodes are rejected."""
+    pkg = check_single_window(nodes, expected_pkg)
+    if not node_in_tree(target, nodes):
+        raise A11yActionRejected("stale_control")
+    chosen = target if _is_editable(target) else None
+    if chosen is None:
+        cur = target.parent
+        while cur is not None:
+            if _is_editable(cur):
+                chosen = cur
+                break
+            cur = cur.parent
+    if chosen is None or not _is_editable(chosen):
+        raise A11yActionRejected("not_editable")
+    if chosen.flag("password"):
+        raise A11yActionRejected("password_blocked")
+    if not chosen.flag("enabled") or chosen.area <= 0:
+        raise A11yActionRejected("not_enabled")
+
+    editables = [
+        n for n in nodes
+        if n.attr.get("package") == pkg and n.flag("enabled") and _is_editable(n) and n.area > 0
+    ]
+    cand_labels = _node_all_labels(chosen)
+    if preferred_label and preferred_label in cand_labels:
+        cand_labels = [preferred_label] + [x for x in cand_labels if x != preferred_label]
+    for lbl in cand_labels:
+        holders = [c for c in editables if lbl in _node_all_labels(c)]
+        if len(holders) == 1 and holders[0] is chosen:
+            return pkg, lbl, chosen.bounds
+    if not cand_labels:
+        raise A11yActionRejected("missing_identity")
+    raise A11yActionRejected("ambiguous_target")
+
+
+def resolve_blank_editable_rid(
+    target: Node,
+    nodes: Sequence[Node],
+    width: int,
+    height: int,
+    *,
+    expected_pkg: str = "",
+) -> Tuple[str, str, Tuple[int, int, int, int]]:
+    """Bind an editable field with no label to ``(pkg, resource-id, bounds)``.
+
+    For ``focus`` and ``set_text`` only; clicks never use a resource-id. The id must be unique
+    among all nodes of the package, including ones that cannot take text.
+    """
+    try:
+        resolve_editable_for_node(target, nodes, width, height, expected_pkg=expected_pkg)
+    except A11yActionRejected as exc:
+        # missing_identity is raised last, so window, password and enabled checks have passed.
+        if exc.reason != "missing_identity":
+            raise
+    else:
+        raise A11yActionRejected("semantic_conflict")  # it has a label, so that must be used
+    rid = target.attr.get("resource-id", "").strip()
+    if not rid or not _is_editable(target):
+        raise A11yActionRejected("missing_identity")
+    pkg = target.attr.get("package", "")
+    if sum(n.attr.get("package") == pkg and n.attr.get("resource-id", "").strip() == rid for n in nodes) != 1:
+        raise A11yActionRejected("ambiguous_target")
+    return pkg, rid, target.bounds
 
 
 def resolve_click_at_point(

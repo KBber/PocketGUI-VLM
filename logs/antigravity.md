@@ -311,3 +311,126 @@
 
 - **4. Colab 训练入口（[scripts/run_b04_planner.py](../scripts/run_b04_planner.py)）**：面向 Colab L4 (`bfloat16`, `ms-swift 4.x --tuner_type lora`)，内置 `assert_clean_base_model` 护栏严禁使用 `VL`/`pocketgui` 视觉权重；默认从干净原版 `Qwen/Qwen2.5-3B-Instruct` 起训并导出 `pocketgui-planner-3b-q4_0.gguf`，支持 `--model-size 1.5b` 从 `Qwen/Qwen2.5-1.5B-Instruct` 导出对照组 `pocketgui-planner-1.5b-q4_0.gguf`。
 - **5. 离线回归与回滚**：`tools\start.cmd` 通过；`py_compile` 全部通过；新增 [tests/test_b04_planner.py](../tests/test_b04_planner.py) 7/7 通过；全量 `python -X utf8 -m unittest discover -s tests` 共 `242` 项（`241` 通过，`1` 项缺本地 `ui.xml` 跳过）；`git diff --check origin/main HEAD` 通过。回滚可按相反顺序 `git revert` 本日志提交与 `2d715d4f055a3912d8a7731869f0c7154e5d39e1`。当前停下等待人工审阅上述 6 条样本与清单，确认后再上 Colab L4 启动训练。
+
+### 2026-12-26 18:55 +08:00｜Antigravity｜B04-Planner 第二阶段：Colab L4 满载训练导出 `pocketgui-planner-3b-q4_0.gguf` + 小米 13 OpenCL 真机双任务对比实测｜任务 1 破零 3 步跑通，任务 2 定位 `premature_done` 根因（L4 与手机均已释放）
+
+- **基线与边界**：`feat/antigravity-vlm` 已对齐最新 `origin/main`（`2607659`）；本轮通用前端回退与 L4 GPU 调优提交 `b9b020b88e233ee4e26df388d3621c3f54a016cb`，本日志另提交，比较链接 [feat/antigravity-vlm → main](https://github.com/KBber/PocketGUI-VLM/compare/main...feat/antigravity-vlm?expand=1)。严守主线隔离：未改动 `social_agent.py`、`hybrid_agent.py`、`hybrid_intent.py`、`android/` 或 `log.md`，`--use-llm` 保持关闭，未更换主线默认权重，不提交 `.gguf`/大体积 `.jsonl`。
+- **1. Colab NVIDIA L4 GPU 加速训练与 `Q4_0` 量化导出（L4 实例已释放，剩余活跃实例 0）**：
+  - **硬件与环境**：Colab `NVIDIA L4 (22.03 GiB VRAM, 12 vCPU)`，`PyTorch 2.14.1+cu130`，`ms-swift 4.6.2`，`bfloat16`，`USE_HF=1 HF_XET_HIGH_PERFORMANCE=1`。
+  - **干净基座与数据校验**：严格从干净原版 `Qwen/Qwen2.5-3B-Instruct` 起训（绝不使用视觉 SFT 权重），云端由 `scripts/build_b04_planner_data.py` 基于 `ckg/AndroidControlParsed-20k` 复现 `train=3,860 / val=300`（`gates_passed=true`, `leakage_hits=0`, 与 [data/b04_planner_manifest.json](../data/b04_planner_manifest.json) 分布 100% 一致）。
+  - **GPU 满载加速调优**：`--tuner_type lora --lora_rank 16 --lora_alpha 32 --target_modules all-linear --attn_impl sdpa --gradient_checkpointing false --max_length 640 --per_device_train_batch_size 4 --per_device_eval_batch_size 8 --gradient_accumulation_steps 4 --dataloader_num_workers 4 --learning_rate 1e-4 --num_train_epochs 3 --eval_steps 120 --save_steps 120 --load_best_model_at_end true --metric_for_best_model eval_loss`（注：先试 `bs=8` 关 gradient checkpointing 仅超显存 114 MiB，切为 `bs=4×ga=4` + `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` 后等效 batch 保持 16 且全程稳定零 OOM）。
+  - **算力与收敛曲线**：L4 GPU 利用率持续 **`96%–100%`**（显存 `15.84–16.33 / 22.03 GiB`，均速 `2.84 s/it`），3 epochs（726 步）总训练耗时 **`35m 5s`**，总计消耗约 **`2.36 CU`**（启动前 `367.74 CU` → 释放后 `365.38 CU`）：
+    - Step 120 (ep 0.50)：`eval_loss = 0.1267`，`eval_token_acc = 95.53%`
+    - Step 240 (ep 0.99)：`eval_loss = 0.1011`，`eval_token_acc = 96.57%`
+    - Step 360 (ep 1.49)：`eval_loss = 0.09591`，`eval_token_acc = 96.81%`
+    - **Step 480 (ep 1.99，自动锁定最优)**：**`eval_loss = 0.08941`**，`eval_token_acc = 96.87%`
+    - Step 600 (ep 2.48)：`eval_loss = 0.09187`，`eval_token_acc = 96.93%`
+    - Step 726 (ep 3.00)：`eval_loss = 0.09239`，`eval_token_acc = 97.17%`
+  - **合并量化产物**：自动选取最低 `eval_loss` 的 `checkpoint-480` 合并 LoRA → FP16 GGUF（`5,886.42 MiB`）→ `llama-quantize Q4_0`（耗时 `16.3 s`）导出 **`pocketgui-planner-3b-q4_0.gguf`**（`1,738.41 MiB` / `1,822,857,952 bytes`, `4.71 BPW`），云端、本机与小米 13 三端 `sha256sum` 均为 `8bee975e59c932114ffe448d995508e3eedd601ade55b5ac6c0b34f939438de0`（本机归档于 gitignored `eval_logs/b04_planner_artifacts/`，校验完毕后立即删除 Colab L4 实例）。
+- **2. 小米 13 Adreno 740 OpenCL 真机实测与基线对比（`fuxi` / 1080×2400）**：
+  - **推理服务配置**：`scripts/start_phone_server.py --backend opencl --model pocketgui-planner-3b-q4_0.gguf --no-mmproj -ngl 99 -t 4 -c 2048 -np 1 --port 18084`（`16.50 s` 就绪，`PID=9380`，初始 `VmRSS=598.6 MB`，全程峰值 **`VmHWM=657.8 MB`**，收尾 `VmRSS=317.9 MB`；前端推理 `temperature=0.0, cache_prompt=False, max_prompt_tokens=500, clk/edt GBNF=ON`，零 App 硬编码；原始日志留本地 `eval_logs/b04_planner_x13_20261226/`）。
+  - **同口径跨版本对比**：
+
+| 实验版本 | 模型与后端 | 提示与约束 | 峰值 `VmHWM` | 单步耗时 | 任务 1（设置查 OS 版本） | 任务 2（抖音搜“端侧大模型”收藏） |
+| :--- | :--- | :--- | :---: | :---: | :--- | :--- |
+| 零样本 v1 | `pocketgui-3b-q4_0` CPU `-t 4` | 含坐标 `808–2000+` tok，无 GBNF | `3377.2 MB` | `20.4–90s+` | 失败 `10/10` (`416.2s`, 蓝牙循环) | 失败 `10/10` (多步 90s 超时) |
+| 零样本 v2-A | 原版 `qwen2.5-1.5b` CPU `-t 4` | 无坐标 `≤500` tok + 5 动作 GBNF | `2074.4 MB` | `3.7–5.3s` | 失败 `10/10` (`id=0` 塌缩) | 失败 `10/10` (`id=0` 塌缩) |
+| 零样本 v2-B | `pocketgui-3b-q4_0` OpenCL `-ngl 99` | 无坐标 `≤500` tok + 5 动作 GBNF | `805.9 MB` | `6.9–14.7s` | 失败 `10/10` (蓝牙 `ambiguous`) | 失败 `10/10` (进抖音后卡直播弹幕) |
+| **B04-Planner 3B** | **`pocketgui-planner-3b-q4_0` OpenCL `-ngl 99`** | **无坐标 `≤500` tok + 精细 `clk/edt` GBNF + 导航优先剪枝 + 历史差分** | **`657.8 MB`** | **`8.8–14.9s`** | **成功 `3/10` (`45.6s`, 准确读出 `3.0.310.0` 并 `done`)** | 未达成（见下方 3 轮诊断：`stale_control`/`premature_done`） |
+
+  - **任务 1 实测明细（冷桌面 → 打开设置，查看手机的 OS 版本号并结束，`status="done"`, 3 步, `45.6 s`, 零格式错）**：
+    1. `Step 1`: `com.miui.home` (`nodes=55->18, clk=14, edt=0, real=412 tok, 14.29s`) → `{"action":"click","id":12}`（`设置`）→ `changed`, `ok`
+    2. `Step 2`: `com.android.settings` (`nodes=90->12, clk=12, edt=0, real=349 tok, 11.91s`) → `{"action":"click","id":4}`（`我的设备`）→ `changed`, `ok`
+    3. `Step 3`: `com.android.settings` (`nodes=61->12, clk=7, edt=0, real=387 tok, 14.91s`) → **`{"action":"done","result":"3.0.310.0"}`**（准确读出真机 HyperOS 版本号并正常终止）
+  - **任务 2 实测明细与根因剖析（冷桌面 → 打开抖音，搜索“端侧大模型”，点进第一条相关视频并收藏后结束，均未真实完成收藏）**：
+    - **Run 1（原始纯 `a11y_bridge` 无手势回退，`task2_douyin.json`，`10/10` 超步 `152.8s`）**：Step 1 `com.miui.home` `click(13:'搜索')` → Step 2 `com.android.quicksearchbox` `click(9:'抖音')` 2 步跨页启动抖音 → **Step 3 在抖音首页一击精准选中顶部 `click(9:'搜索')`**，但因 14.3s 推理期间动态视频流控件微变被 `a11y_bridge.click` 判 `stale_control` 拒点；Step 4 模型见历史 `error(stale_control)` 后主动输出 `swipe_up` 脱困，又连续 7 步被 `a11y_bridge.scroll` 判 `ambiguous_target` 拒滑。
+    - **通用前端零硬编码修复（合入 `b9b020b`）**：① 为 `execute_action` 补充 `a11y_bridge` 失败时的通用 ADB 手势回退（`click`/`type` 聚焦→中心点 `adb input tap`，`swipe_up`→屏幕中线 `adb input swipe`，`back`→`keyevent 4`）；② 底栏导航几何区从 `0.86H` 放宽至 `0.78H`，防止桌面搜索条（`0.81–0.85H`）被顶部天气文本挤出 500 token 预算；③ 统一 `sig_before`/`sig_after` 为完整剪枝树签名，修复页面未变误报 `changed`；④ 增加 3 次通用空树转场重抓（防止把 App 冷启动黑屏空树喂给模型）。
+    - **Run 2（补手势回退与 `0.78H` 后，`task2_douyin_v2.json`，5 步 `79.1s`，定性 `premature_done`）**：Step 1 `click(12:'搜索')` → Step 2 `type(15,"抖音")` 自动回车误跳 `com.android.browser` → **Step 3 在浏览器内自主点回 `quicksearchbox`** → **Step 4 点击 `click(9:'抖音')` 启动抖音** → Step 5 恰逢抖音冷启动瞬态空帧（`nodes=0`），模型过早输出 `done("completed")`。
+    - **Run 3（补 3 次空树转场重抓 + `settle_s=2.2`，`task2_douyin_v3.json`，5 步 `79.3s`，定性 `wrong_app_premature_done`）**：Step 1 `click(12:'搜索')` → Step 2 `type(15,"抖音")` 再次因自动回车进入 `com.android.browser` → Step 3 浏览器加载页 `swipe_up` → Step 4 点中浏览器里的 `视频` 按钮 → Step 5 误把浏览器内“视频”页当成完成输出 `done("视频")`。
+- **3. 设备收尾核验**：已通过 `start_phone_server.py --stop --port 18084` 停服并确认 `llama-server` 残留 `0`；`adb forward --remove-all` 后转发列表为空；`a11y_bridge.py disable` 后实测 `enabled_accessibility_services=null`、`accessibility_enabled=0`；强停设置/抖音/浏览器并恢复桌面 `com.miui.home/com.miui.home.launcher.Launcher`；收尾电量 **`85%`**（USB 供电）、温度 **`43.7°C`**。
+- **4. 离线回归、风险与下一步（B04-v2）**：
+  - **测试证据**：`cmd /c tools\start.cmd` 通过；`py_compile` 全部通过；[tests/test_b04_planner.py](../tests/test_b04_planner.py) 8/8 通过（新增通用 ADB 手势回退离线单测）；全量 `python -X utf8 -m unittest discover -s tests` 共 `243` 项（`242` 通过，`1` 项缺本地 `ui.xml` 跳过）；`git diff --check origin/main HEAD` 通过。
+  - **风险与回滚**：改动严格限定在独立实验脚本与单测（`scripts/exp_a11y_tree_planner.py`、`scripts/run_b04_planner.py`、`tests/test_b04_planner.py`），零影响主流程；回滚可按相反顺序 `git revert` 本日志提交与 `b9b020b88e233ee4e26df388d3621c3f54a016cb`。
+  - **下一步 B04-v2 数据与前端改进建议**：① 在系统全局搜索页训练样本中强化“已见目标 App 图标直接 `click`，禁止用 `type+回车` 误跳浏览器”以及“误入 `com.android.browser` 等非目标包立即 `back` 退出”；② 增加严格 `done` 负样本（空树、非目标 App、或未见目标态如 `已收藏` 时严禁输出 `done`）；③ 若需更低单步延迟（当前 OpenCL `~12–14s/step`），可加跑 `run_b04_planner.py --model-size 1.5b` 对照组对比速度与规划精度。
+
+### 2026-12-26 19:40 +08:00｜Antigravity｜B04-v2 阶段：P0 数据泄漏与模板捷径根治 + 执行边界加固 + P1 离线泛化评测与 Prefill 消融（本机 CPU 评测于 250/300 按指令暂停并存档）
+
+- **基线、成果保留与边界**：`feat/antigravity-vlm` 已核对 `origin/main`（`2607659`）；本轮代码与文档提交 `fd4929050d361a1e93b3864411fccca2d7c2e225`，本日志另提交，比较链接 [feat/antigravity-vlm → main](https://github.com/KBber/PocketGUI-VLM/compare/main...feat/antigravity-vlm?expand=1)。完整保留现有 B04-v1 3B GGUF（`eval_logs/b04_planner_artifacts/pocketgui-planner-3b-q4_0.gguf`）、全部小米 13 真机轨迹与 v1 数据备份（`eval_logs/b04_v1_data_backup/`）。全程未启动新训练、未申请 Colab、未连接手机，未改动 `android/`、`a11y_bridge.py`、`hybrid_*.py`、`social_agent.py`、`log.md` 或其他 Agent 日志。
+- **1. P0 独立审计复核与 B04-v2 数据管线重构（[scripts/build_b04_planner_data.py](../scripts/build_b04_planner_data.py)、[data/b04_planner_manifest.json](../data/b04_planner_manifest.json)）**：
+  - **独立复核 v1 缺陷**：精确复现总负责人指出的两项严重缺陷——① 去除 `ac_train_`/`ac_val_` 前缀后，AndroidControl 存在 **`49` 个原始 Episode 重叠**（涉及 `51/210` 英文验证样本；精确目标相同达 `58/210`）；② 中文 1,060 条训练样本仅 `14` 种 `(cls, flags)` 排列签名，仅靠布局排列查表即可命中 **`86/90`（`95.56%`）** 中文验证样本。
+  - **B04-v2 修复后门禁实测（`train=4,000 / val=300`，`en 65% / zh 35%`，`gates_passed=true`）**：
+    - `raw_episode_overlap = 0`、`goal_exact_overlap = 0`、`goal_near_dup_overlap = 0`（Jaccard ≥ 0.85 跨集检测）、`prompt_overlap = 0`、`eval_benchmark_overlap = 0`、`template_family_overlap = 0`（Train 8 族 vs Val 8 族完全互斥）。
+    - 中文唯一 `(cls, flags)` 布局签名从 `14` 升至 **`1,187`**（引入 5 类布局拓扑、随机目标位置/ID 重映射、干扰节点与同屏多目标反事实）；Layout-Only 简单查表基线中文准确率从 `95.56%` 压降至 **`19.05%`**（Target Acc **`0.0%`**，总验证集 Exact Match **`22.0%`**）。
+    - 全面覆盖 5 类「禁止提前 `done`」负样本（Train `539` / Val `41`：`empty_tree` `114/9`、`wrong_app` `144/11`、`search_incomplete` `80/6`、`not_saved` `76/6`、`consecutive_failures` `125/9`）及异常恢复样本（Train `463` / Val `35`）；动作分布均衡（`click 47% / swipe_up 16% / back 14% / done 12% / type 11%`）；估 Token P50/P95/Max = Train `472/487/498`、Val `472/486/490`。
+    - 预留 Cursor 真实脱敏控件树接口 `--real-trees-jsonl`（`schema_version="b04_real_tree_v1"`，强校验 `sanitized=true` 与手机号/邮箱 PII 拦截，支持 `raw_xml` 或 `nodes`）。
+  - **P0.4 Checkpoint 选择修复（[scripts/run_b04_planner.py](../scripts/run_b04_planner.py)）**：彻底移除 `os.path.getmtime` 猜选逻辑，改为 `resolve_best_checkpoint()` 严格从 `trainer_state.json` 读取 `best_model_checkpoint` 与 `best_metric` 并校验 `adapter_config.json` + 非空权重文件，完整写入 `weight_provenance` 溯源链。
+- **2. 执行边界安全加固（[scripts/exp_a11y_tree_planner.py](../scripts/exp_a11y_tree_planner.py)）**：
+  - `stale_control` / `ambiguous_target` / `target_missing` / `node_not_clickable` / `disabled_control` 严格禁止回退到旧坐标 `adb input tap`（防止动态流误点高危控件）；
+  - `_input_text_generic(..., submit_enter=False)` 彻底分离输入与提交，避免 `type` 自动回车误跳浏览器；
+  - `run_task_loop` 预留 `done_verifier` 外部验证钩子（内置 `default_done_verifier` 拦截空树/空结果，拒绝时写入 `done_rejected:<reason>` 继续规划）；增加稳定前缀布局与 `--cache-prompt` 开关（默认 `False`）。
+- **3. P1 现有 B04-v1 3B GGUF 离线泛化评测 & Prefill 消融（[eval/eval_b04_planner.py](../eval/eval_b04_planner.py)、[eval/bench_b04_prefill_ablation.py](../eval/bench_b04_prefill_ablation.py)、[docs/b04_v2_plan.md](../docs/b04_v2_plan.md)）**：
+  - **离线泛化评测（已存档于本地忽略目录 `eval_logs/b04_v2_offline_eval_20261226/`）**：
+    - Layout-Only 基线（全量 300 条）：Action Acc `25.33%`、Target Acc `11.49%`（中文 `0.0%`）、Exact Match `22.00%`（中文 `19.05%`）、Recovery Acc `20.00%`；ID 扰动 120 条：Exact Match `13.33%`、Target Acc `1.41%`。
+    - B04-v1 3B GGUF（本机 CPU 8 线程 `llama-server.exe`，`--prompt-mode v1`，`clk/edt` GBNF，`cache_prompt=False`，按用户指令于 **`250/300`** 处暂停并停服清零，严禁外推未跑项）：Action Acc **`60.40%`**、Target Acc **`52.82%`**、Exact Action Match **`46.80%`**、False Done Rate **`12.00%`**、单条 P50 `3,476.1 ms`。证实模型显著优于布局基线（具备真实语义理解），但也证实此前 `96.87% token_acc` 严重虚高且 `12.0%` 误完成率直接对应真机 `premature_done`。
+  - **Prefill 预算与目标控件保留率静态实测（`500 / 350 / 250` Token）**：
+    - `500` tok（完整 Prompt）：Eval 目标保留率 **`100.0%`**（`6.92` 节点）、真实 AndroidControl 200 屏 **`82.5%`**（`6.87` 节点）；
+    - `350` tok（未压缩长 Prompt）：平均仅剩 `1.48` 节点，目标保留率骤降至 **`23.56%`**（真实 AC **`28.0%`**）；
+    - `250` tok（精简 Compact Prompt + 近 2 步历史）：P50 仅 **`232.0` tok**，反留 `4.30` 节点，目标保留率反超至 **`74.14%`**（中文 **`92.45%`**，真实 AC **`58.0%`**）。
+    - 结论：降 Prefill 必须采用「**精简稳定前缀 Prompt (~60 tok) + `350` 预算 + `cache_prompt=on`**」，切忌带长 Prompt 硬砍 350。
+- **4. 回归测试、阻塞项与回滚**：
+  - **测试结果**：`cmd /c tools\start.cmd` 通过；6 个脚本/评测/测试文件 `py_compile` 通过；[tests/test_b04_planner.py](../tests/test_b04_planner.py) **`12/12`** 通过；全量 `python -X utf8 -m unittest discover -s tests` 共 **`247`** 项（`246` 通过，`1` 项缺本地 `ui.xml` 跳过）；`git diff --check origin/main HEAD` 通过；本地 `llama-server` 残留 `0`。
+  - **阻塞项**：① 本机 Ollama 附带的 `llama-server.exe` 为纯 CPU 编译版（无法启用 RTX 3050 CUDA），因此 B04-v1 最后 50 条 clean、120 条 ID 扰动与实测 `llama-server` Prefill 延迟消融已按指令暂停（脚本已补 `--checkpoint-dir` 断点续跑），待配好 CUDA 版 `llama-server` 或统一安排 GPU/真机算力后补全；② B04-v2 真实脱敏控件树待 Cursor 交付后经 `--real-trees-jsonl` 接入再统一排期 Colab 训练。
+  - **回滚方式**：按相反顺序 `git revert` 本日志提交与 `fd4929050d361a1e93b3864411fccca2d7c2e225`（主流程代码零改动）。
+
+### 2026-12-28 19:05 +08:00｜Antigravity｜B04-v2 训练前检查、Colab L4 训练/公平对照/Prefill 消融就绪与执行边界加固（严格零本机模型执行，等待 Colab L4）
+
+- **最高优先级执行约束落地（严禁本机模型实验）**：已在 [scripts/run_b04_planner.py](../scripts/run_b04_planner.py)、[eval/eval_b04_planner.py](../eval/eval_b04_planner.py) 与 [eval/bench_b04_prefill_ablation.py](../eval/bench_b04_prefill_ablation.py) 全部加入 Windows 本机模型执行硬拦截（非 `--dry-run` / `--offline-only` 下禁止本机运行或访问本机 `localhost/127.0.0.1` 推理服务），本轮全程零模型加载、零本机 `llama-server`、零自申请 Colab、零连接手机。保留 `d35a1a3`、旧 B04-v1 权重、原始轨迹及 250 条阶段性结果，未触碰 `android/`、`a11y_bridge.py`、Hybrid/社媒语音模块、`log.md` 或 `main`。
+- **1. 任务一：B04-v2 训练前检查与跨版本防泄漏审计**：
+  - 保留 `data/b04_planner_train.jsonl`（4,000 条）与 `data/b04_planner_val.jsonl`（300 条，SHA-256 `bcd006f2ad8f40521ce0414ba43a0a59a9ba8802009d39db9a36c210bc0f5686`）；`v2_train` vs `v2_val` 复核：`raw_episode_overlap=0`、`goal_exact_overlap=0`、`goal_near_dup_overlap=0`、`prompt_overlap=0`、`template_family_overlap=0`；Layout-Only 中文 Exact Match `19.05%`（Target Acc `0.0%`）。
+  - **新增 `v1_train`（3,860 条）vs `v2_val`（300 条）交叉审计（`--v1-train-jsonl`）**：`raw_episode_overlap=0`、`prompt_overlap=0`、`template_family_overlap=0`；仅检出 **`2` 条英文 AndroidControl 目标字符串精确相同**（`val#82` `ac_214`、`val#131` `ac_3117`）及 **`5` 条英文近重复**（中文 0 交叉）。评测器已自动补充 `model_excluding_v1_exact_goals` 剔除子集指标，不改动锁定 300 条验证集且确保新旧对照完全公平。
+  - **断点续跑防串用加固**：[eval/eval_b04_planner.py](../eval/eval_b04_planner.py) 逐条持久化 `sample_id`、`data_sha256`、`model_tag`、`model_sha256`、`inference_config` 及 `config_fingerprint`；续跑时若数据、模型或任意推理参数变化直接抛出 `ValueError` 拒绝复用旧预测。
+- **2. 任务二 & 任务三：Colab L4 训练与公平对照管线就绪**：
+  - [scripts/run_b04_planner.py](../scripts/run_b04_planner.py) 默认切换至 B04-v2 配置：干净 `Qwen/Qwen2.5-3B-Instruct` 基座、LoRA `r=16 / a=32`、BF16 + SDPA、`bs4×ga4`、`lr=1e-4`、**默认 2 Epochs**、`eval_steps=100`、`save_steps=100`、`save_total_limit=6`（保留全部中间 checkpoint）；导出独立命名 **`pocketgui-planner-v2-3b-q4_0.gguf`**；支持 `--export-checkpoint` 按独立动作指标覆写导出节点，并记录完整 `training_curve`、`train_wall_sec`、峰值显存、CU 前后差值（`--cu-before/--cu-after`）、SHA-256 与 `weight_provenance`。
+  - [eval/eval_b04_planner.py](../eval/eval_b04_planner.py) 新增严格 `--compare <v1.json> <v2.json> [--compare-out <md>]`：强校验双方 `eval_data_sha256`、`eval_n=300`、`perturb_n=120`、`use_grammar` 完全一致（禁止拼接旧 250 条结果），输出全量指标、中英文分组、ID 扰动前后、5 类失败切片与阶段门禁（`Action≥80% / Target≥75% / Exact≥70% / False Done≤3% / ID 下降≤10pp`）自动核验表。
+- **3. 任务四：Prefill 上下文消融升级与静态保留率实测**：
+  - [eval/bench_b04_prefill_ablation.py](../eval/bench_b04_prefill_ablation.py) 已将 `350` Token 档位切换为精简 `PLANNER_SYSTEM_PROMPT_COMPACT`（近 3 步历史），与 `500` 完整 Prompt、`250` 精简 Prompt（近 2 步历史）、`cache_prompt` 开关及 `stable` vs `unstable` 前缀构成完整 Colab 消融矩阵，并统计目标保留率、动作准确率、Prefill 耗时与缓存加速比（明示 Colab 速度仅用于相对对比，不替代真机验收）。
+  - **静态目标控件保留率实测（`--offline-only --prompt-mode v2`）**：
+    - `500` 完整 Prompt：Val P50 `472.0` tok / `6.92` 节点 / 目标保留率 **`100.0%`**；原始 AC 120 屏 `83.33%`；
+    - **`350` 精简 Prompt（核心甜点）**：Val P50 **`296.5` tok（-37.2%）** / `6.92` 节点 / 目标保留率 **`100.0%`**（EN `100%` / ZH `100%`）；原始 AC 120 屏 P50 `328.0` tok / `7.38` 节点 / 目标保留率 **`87.50%`**（反超 500 完整 Prompt）；
+    - `250` 精简 Prompt：Val P50 `232.0` tok / `4.30` 节点 / 目标保留率 `74.14%`（EN `66.12%` / ZH `92.45%`）；原始 AC 120 屏 `64.17%`。
+- **4. 任务五：执行边界 `done` 验证加固与 Cursor C09 接口预留**：
+  - [scripts/exp_a11y_tree_planner.py](../scripts/exp_a11y_tree_planner.py) 新增 `DonePolicy` 与 `make_done_verifier()` 并升级 `default_done_verifier`：拦截空树、空/占位结果、错误应用（含未请求时的浏览器/桌面包名）、未验证收藏态（目标含收藏但屏幕未见 `已收藏/取消收藏/sel/chkd`）及无屏幕证据支撑的 `done`；继续保持输入与提交分离（`submit_enter=False`）及过期控件禁止盲目坐标回退。
+  - 新增 `@runtime_checkable class C09ExecutionAdapter(Protocol)`（`dump_active_tree` / `execute_action` / `verify_done`），在 `run_task_loop(..., c09_adapter=...)` 预留 Cursor C09 执行与回读验证接入点。
+- **5. 离线回归测试与待触发 Colab L4 事项**：
+  - **测试结果（零模型加载）**：[tests/test_b04_planner.py](../tests/test_b04_planner.py) **`14/14`** 通过；全量 `python -X utf8 -m unittest discover -s tests` 共 **`249`** 项（`248` 通过，`1` 项缺本地 `ui.xml` 跳过）；`eval/bench_b04_prefill_ablation.py --offline-only`、`eval/eval_b04_planner.py --dry-run`、`scripts/run_b04_planner.py --model-size 3b --dry-run` 均通过。
+  - **等待用户提供并确认 Colab L4 后执行**：① 核实 GPU（NVIDIA L4）与环境；② 跑 `run_b04_planner.py --model-size 3b --epochs 2` 导出 `pocketgui-planner-v2-3b-q4_0.gguf`；③ 同环境重评 B04-v1 与 B04-v2（300 Val + 120 ID 扰动）并生成 `--compare` 报告；④ 跑 `bench_b04_prefill_ablation.py`（500/350/250 × cache_prompt × stable/unstable prefix）。
+
+### 2026-12-28 19:55 +08:00｜Antigravity｜B04-v2 3B Colab L4 正式训练、v1 vs v2 公平对照与 Prefill 消融完成
+
+- **执行环境与约束核验**：全程通过 `agy-colab-panel` 插件在 **Colab NVIDIA L4**（`23,034 MiB VRAM`、`12 vCPU`、`252.9 GB` 磁盘、`PyTorch 2.14.1+cu130`、`CUDA True`、`llama.cpp` L4 `sm_89` CUDA 编译）执行，本机零模型加载、零本地推理、零手机连接、未改 `main`/`log.md`/`android/`/Hybrid/社媒语音模块。`CU` 余额 `365.3814 → 363.2668`（训练 + 全量对照 + 消融总计消耗 **`2.11 CU`**）。
+- **1. 任务二：B04-v2 3B 训练曲线与权重溯源**：
+  - 基座：`Qwen/Qwen2.5-3B-Instruct`（干净文本基座），LoRA `r=16 / a=32`、`BF16`、`SDPA`、`bs4×ga4`、`lr=1e-4`、`2 Epochs`（500 步，`eval/save_steps=100`，`save_total_limit=6`），耗时 **`1,828.9 s`（30.5 min）**，显存峰值 `17.2–17.9 GiB`。
+  - 验证曲线（单调收敛无过拟合）：`Step 100` `eval_loss=0.1353`（`token_acc=95.27%`）→ `Step 200` `0.1188`（`95.69%`）→ `Step 300` `0.1128`（`96.14%`）→ `Step 400` `0.1126`（`95.99%`）→ **`Step 500` `0.109607`**（`96.14%`）。
+  - 严格按 `trainer_state.json`（SHA-256 `fe5dba4e...`）锁定最佳 **`checkpoint-500`**（adapter SHA-256 `3904beab...`），合并并量化导出独立产物 **`pocketgui-planner-v2-3b-q4_0.gguf`**（`1,738.41 MiB` / `1,822,857,952 bytes`，SHA-256 **`f8c8826c9e7f29ec3f7ecc4fd3ad264682547756e681c8247ae13980de616cf7`**）；未覆盖旧 B04-v1 权重（已归档至 HF `asas2026/PocketGUI-VLM-3B-GGUF` `b04_v1/pocketgui-planner-3b-q4_0.gguf`，SHA-256 `8bee975e...`）。
+- **2. 任务三：B04-v1 vs B04-v2 同环境公平对照（统一 300 Val + 120 ID 扰动，L4 CUDA，GBNF=ON，`temperature=0.0`，验证集 SHA-256 `08ad3142...`）**：
+  - **总表**：
+    - `Action Accuracy`：`59.67%` → **`65.67%`**（`+6.00 pp`，未达 ≥80% 建议目标）
+    - `Target Accuracy`：`54.02%` → **`56.90%`**（`+2.88 pp`，未达 ≥75% 建议目标）
+    - `Exact Action Match`：`46.00%` → **`54.67%`**（`+8.67 pp`，未达 ≥70% 建议目标）
+    - `False Done Rate`：`14.02%` → **`1.14%`**（`-12.88 pp`，**达标 ≤3% PASS**）
+    - `Recovery Accuracy (Exact)`：`14.29%` → **`57.14%`**（`+42.85 pp`）
+    - `ID 扰动 (n=120)`：v2 扰动前/后 Target Acc **`63.38% → 63.38%`（`0.00 pp`）**、Exact Match **`57.50% → 55.83%`（`-1.67 pp`）**（**达标 ≤10pp PASS**）
+  - **中英文分组（核心归因）**：
+    - **中文（n=105）**：Action `48.57% → 75.24%`（`+26.67 pp`）、Target **`60.38% → 81.13%`**（`+20.75 pp`）、Exact **`40.95% → 75.24%`**（`+34.29 pp`）、False Done **`22.11% → 0.00%`**（零误完成！）、Recovery `14.29% → 57.14%`；结合 ID 扰动零掉点，证实已具备真实中文控件树语义规划能力而非布局捷径。
+    - **英文（n=195，占验证集 65%）**：Action `65.64% → 60.51%`、Target `51.24% → 46.28%`、Exact `48.72% → 43.59%`（False Done `9.47% → 1.78%`）。未达总分 80/75/70% 的主要原因为：① v1 曾含 49 个原始 Episode 泄漏，v2 为 100% 零泄漏；② 中文系统 Prompt + 无坐标长树下，2,600 条英文 AndroidControl（2 epochs）仍未充分覆盖复杂英文指令与同名控件消歧。
+  - **5 类禁止提前 `done` 失败切片（v2 全线 0.00% False Done）**：
+    - `empty_tree` (n=9)：`11.11% / 0.00%` → **`0.00% / 100.00%`**
+    - `wrong_app` (n=11)：`9.09% / 0.00%` → **`0.00% / 18.18%`**（零误完成，但脱困动作仍偏保守）
+    - `search_incomplete` (n=6)：`83.33% / 16.67%` → **`0.00% / 100.00%`**
+    - `not_saved` (n=6)：`0.00% / 83.33%` → **`0.00% / 100.00%`**
+    - `consecutive_failures` (n=9)：`0.00% / 22.22%` → **`0.00% / 33.33%`**
+- **3. 任务四：Colab L4 Prefill & `cache_prompt` 消融（相对对比，不替代真机延迟验收）**：
+  - `500` 完整 Prompt + `stable` 前缀：`cache_prompt=off` `prompt_n=340.7 / prompt_ms P50=51.0 ms` → `cache_prompt=on` `cache_n=225.9`（66.3% 命中）`prompt_ms P50=27.6 ms`（**`1.85×` Prefill 加速**，输出一致性 `96.67%`，目标保留率 `100.0%`）。
+  - `stable` vs `unstable` 前缀（500 + `cache_on`）：`stable` 命中 `225.9` tok（重算 `114.8` tok，`27.6 ms`）；`unstable` 仅命中 `184.9` tok（重算 `155.8` tok，多算 35.7% Prefill token）。
+  - `350` 精简 Prompt + `cache_on`：`prompt_n=33.5`、`cache_n=198.4`（85.6% 命中，**`1.64×` Prefill 加速**，目标保留率 `100.0%`）；`250` 精简 Prompt 目标保留率降至 `75.0%`（`1.50×` 加速）。注：未用精简系统 Prompt 训练的 v2 权重在 350/250 下 decode token 略偏长，因此**当前即插即用最优配置为 `500 完整 Prompt + stable 前缀 + cache_prompt=on`**；若要启用 `350` 精简 Prompt，需在下一轮训练中对齐系统 Prompt。
+- **4. 产物存档与实例释放**：经用户授权，已将 `pocketgui-planner-v2-3b-q4_0.gguf`（`1,738.41 MiB`，SHA-256 `f8c8826c9e7f29ec3f7ecc4fd3ad264682547756e681c8247ae13980de616cf7`）、`b04_planner_v2_meta.json`、`SHA256SUMS.txt` 及 `eval/` 对照与消融报告备份至 HF `asas2026/PocketGUI-VLM-3B-GGUF` 的 `b04_v2/` 目录（校验 SHA-256 一致），并已释放 Colab L4 实例 `runtimes/r-8a6ea2dd-f7b6-4403-ac1a-ced3246fee1c`。

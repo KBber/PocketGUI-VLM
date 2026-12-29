@@ -322,6 +322,45 @@ def back(*, package: str = "", action_id: Optional[str] = None, timeout: float =
     )
 
 
+def _rid_args(label: str, rid: str) -> Dict[str, str]:
+    """`rid` identifies a blank field only; it is never sent next to a usable label."""
+    return {"rid": rid} if rid and not label else {}
+
+
+def focus(package: str, label: str, bounds: Union[str, Sequence[int]], *,
+          rid: str = "", action_id: Optional[str] = None, timeout: float = 2.0, readback: bool = True,
+          retries: int = 2) -> Dict:
+    """Focus the unique editable/focusable node. Does not submit or send Enter.
+
+    Requires bridge v0.3.0. A v0.2.1 service returns ``unknown_command``; callers must
+    not fall back to coordinate taps or ``adb shell input``.
+
+    ``rid`` is the full resource-id of a field that has no label at all. A service without
+    ``rid`` support answers ``missing_identity``.
+    """
+    return _action(
+        "focus", timeout=timeout + (4.0 if readback else 1.0), retries=retries,
+        pkg=package, label=label, bounds=_bounds_text(bounds), **_rid_args(label, rid),
+        action_id=action_id or new_action_id(), timeout_ms=int(timeout * 1000),
+        readback=int(readback),
+    )
+
+
+def set_text(package: str, label: str, bounds: Union[str, Sequence[int]], text: str, *,
+             rid: str = "", action_id: Optional[str] = None, timeout: float = 2.0, readback: bool = True,
+             retries: int = 2) -> Dict:
+    """ACTION_SET_TEXT on the unique editable node. Never appends Enter or clicks submit.
+
+    ``rid`` works as in :func:`focus`.
+    """
+    return _action(
+        "set_text", timeout=timeout + (4.0 if readback else 1.0), retries=retries,
+        pkg=package, label=label, bounds=_bounds_text(bounds), text=text, **_rid_args(label, rid),
+        action_id=action_id or new_action_id(), timeout_ms=int(timeout * 1000),
+        readback=int(readback),
+    )
+
+
 def dump_xml(retries: int = 3, windows: str = "active", fresh: bool = True, timeout: float = 6.0) -> Optional[str]:
     """Current UI tree as uiautomator-compatible XML, or None.
 

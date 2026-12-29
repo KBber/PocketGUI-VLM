@@ -9,6 +9,8 @@
 - 套接字对端仍只接受 shell / root UID。
 - 服务不声明 `canPerformGestures`，不接受裸坐标。
 - 点击走节点 `ACTION_CLICK`，滚动走 `ACTION_SCROLL_FORWARD/BACKWARD`，返回走 `GLOBAL_ACTION_BACK`。
+- 聚焦走 `ACTION_FOCUS`，仅可编辑输入框在聚焦失败时可补一次 `ACTION_CLICK`。普通按钮不能作为 focus 目标，也不发送回车。
+- 写入文本走 `ACTION_SET_TEXT`，不触发 IME Enter，也不自动点击提交按钮。
 - 密码框拒绝点击。
 - 控件必须 `enabled`；点击还要求 `clickable`。
 
@@ -20,7 +22,11 @@
 click pkg=<package> label=<text-or-desc> bounds=[l,t][r,b] action_id=<id> timeout_ms=2000 readback=1
 scroll pkg=<package> dir=forward|backward action_id=<id> [label=...] [bounds=...] timeout_ms=2000 readback=1
 back action_id=<id> [pkg=<package>] timeout_ms=2000 readback=1
+focus pkg=<package> label=<text-or-desc> bounds=[l,t][r,b] action_id=<id> timeout_ms=2000 readback=1
+set_text pkg=<package> label=<text-or-desc> bounds=[l,t][r,b] text=<utf8> action_id=<id> timeout_ms=2000 readback=1
 ```
+
+`focus` 与 `set_text` 自桥 v0.3.0 起提供。`set_text` 只写入文本，不发送回车。v0.2.1 对这两条命令返回 `unknown_command`。C09 重定位、验证与数据工具见 [a11y_c09.md](a11y_c09.md)。
 
 `timeout_ms` 限制在 50–5000。`readback=1` 时，动作后附带活动窗口的新鲜完整树；截断树不作为回读正文。
 

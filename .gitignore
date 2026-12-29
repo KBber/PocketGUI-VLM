@@ -21,6 +21,7 @@ logs/
 !/logs/
 /logs/*
 !/logs/codex.md
+!/logs/anti.md
 !/logs/cursor.md
 !/logs/antigravity.md
 data/

@@ -132,7 +132,9 @@ class TestIdentityContract(unittest.TestCase):
         resolve_click_for_node(before[0], before, W, H)
         with self.assertRaises(A11yActionRejected) as ctx:
             resolve_click_for_node(before[0], after, W, H)
-        self.assertIn(ctx.exception.reason, {"not_clickable", "unbound_target", "target_missing", "ambiguous_target"})
+        self.assertIn(ctx.exception.reason, {
+            "not_clickable", "unbound_target", "target_missing", "ambiguous_target", "stale_control",
+        })
 
 
 class TestSameBoundsPager(unittest.TestCase):

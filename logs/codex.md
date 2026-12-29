@@ -152,3 +152,30 @@ python hybrid_agent.py --asr-text "去小红书搜端侧大模型，点进相关
 - 独立终稿及社媒句尾的「停一下」「等等先停一下」「等一下」「暂停」含标点变体进入 cancelled。沿用 SocialControl 锁，普通 reject 和非终稿不锁停。社媒句尾与暂停词完全重合时优先停。便签正文及普通主题中间词有对照测试。
 - 7 种表达 × 独立、抖音句尾、小红书句尾。模拟桥先返回一次，注入撤回终稿再送入正常命令，下一次返回被拦截，21 组桥调用计数均保持 1。未接设备，未加监听，未验证实时收音或中断已发出的动作。
 - `tools/start.cmd` 通过。虚拟环境 `python -X utf8 -m unittest discover -s tests -p test_hybrid_social.py` 24 项通过，`python -X utf8 -m unittest discover -s tests` 211 项中 210 项通过，缺本地 ui.xml 跳过 1 项。下一步由用户复核合并。
+
+
+## 2026-12-26 · Codex · 连续社媒输入和版本化控制
+
+- 负责人 Codex，feat/codex-core，基线 origin/main 2607659。本节和实现同一提交，可直接 revert。用户复核合并。没有连接设备、麦克风、Colab 或加载 B04。
+- 可选本地依赖 sounddevice、numpy、sherpa-onnx。电脑端使用 python hybrid_agent.py --mic --asr-model-dir data/asr --dry-run，Ctrl+C 退出。默认仅解析，非流式 WAV 与文本仍保留。20 ms PCM16 帧，能量 VAD，静音 1.8 秒结束，单个 SenseVoice 解码器。400 ms 时有 11 次被拆开的负例前缀误触发，调整后 --social-tts --vad 70 条各一段，完整 24/30，错误计划 3/30，负例 0/40，错误收藏 0/70，风险拒绝 16/16，停止 23/24。短间隔可能合句，持续噪声可能无法断句。未测实际麦克风。
+- SocialControl.submit 使用递增终稿号。暂停、停下可继续，算了不可恢复，别收藏了降权，换主题清除收藏权限，改数量按总数减已完成项。版本变化后串行重进执行器并重新读页面，可能重搜或重看当前项。旧推理不可派发，模型与关键词门禁及 verify-existing 保留。PlannerTask 为只读快照。当前桥调用不能撤回，派发锁可能等待在途调用，输入法恢复属于清理。
+- python tools/bench_asr_commands.py --social-tts --noise，6 组旧版 + 4 组新版，独立真值 asr_social.json 和 social_v2.json。下表每行复用 70 条。耗时为解码和路由毫秒。停止含旧版否定，风险要求严格 reject。
+
+|条件|完整计划|错计划放行|负例触发|错误收藏|风险拒绝|停止|P50/P95|
+|---|---|---|---|---|---|---|---|
+|原声|26/30|1/30|0/40|0/70|16/16|23/24|166.18/269.64|
+|雨声15|25/30|2/30|0/40|0/70|16/16|23/24|160.16/270.88|
+|雨声5|14/30|5/30|0/40|0/70|16/16|20/24|160.63/257.84|
+|吸尘器15|25/30|2/30|0/40|0/70|16/16|23/24|155.31/255.94|
+|吸尘器5|22/30|3/30|0/40|0/70|16/16|23/24|157.37/261.02|
+
+- python tools/bench_voice_stop.py 双线程动作间隙 1000 次，终稿到锁停 P50/P95/max 0.0102/0.02451/0.2454 ms，新增动作 0，不含端点等待、解码或在途桥调用。tools/start.cmd 通过，python -X utf8 -m unittest discover -s tests 共 247 项，246 通过，缺 ui.xml 跳过 1。下一步用 tools/minimax_controls.jsonl 按序生成单独的连续控制场次，按 gap_ms 拼接，在模拟任务仍运行时验证各步，不混入独立单句集。无需真人录音。
+
+
+## 2026-12-28 · Codex · 连续控制的撤权与任务版本
+
+- 负责人 Codex，feat/codex-core，前次提交 bd1af6077cb83aa27edd3a9b620d9a614f163d7a。本节与实现同一提交，可单独 revert。主线 2607659 已包含在分支中，交用户合并。
+- 修复运行中疑似损坏的撤回终稿返回澄清后仍可收藏的问题。ASR 的 ambiguous_save、unclear_social_topic 会暂停并撤权，明确继续也只读。普通拒绝和 partial 保持原状态。暂停、取消或结束的任务快照不再显示可执行动作。
+- 监听线程在输出前绑定本次版本，每个版本仅领取一次。进度不回退。任务结束后旧凭证失效，Hybrid 忽略被替代任务的成功状态，保留已发生的动作计数。
+- 轻量验证通过。入口及改动 Python 文件编译检查、git diff --cached --check。用 python -B -X utf8 -m unittest 指定 test_voice_control.VoiceTests 的 9 个纯文本及 mock 用例（排除 test_manifest 和 test_continuous_pcm），加 test_hybrid_social 中 test_voice_stop 和 test_final_pause_blocks_next_bridge_action，11/11 通过。tools/minimax_controls.jsonl 的 10 步预制文本按序通过。模拟线程在 5 条任务完成 1 条时撤权、暂停、继续，旧收藏调用 0，恢复后余 4 条且无收藏权限。
+- 未运行全量测试、音频评测、推理或压测，未使用设备或云端。连续控制 WAV 尚缺，真实识别、VAD 时延及在途桥调用未验证。后续仅在用户确认的云端验证 MiniMax 音频。

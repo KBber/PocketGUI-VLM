@@ -5,6 +5,7 @@ import android.graphics.Point;
 import android.graphics.Rect;
 import android.hardware.display.DisplayManager;
 import android.os.Build;
+import android.os.Bundle;
 import android.view.Display;
 import android.view.accessibility.AccessibilityNodeInfo;
 
@@ -44,11 +45,30 @@ final class ActionExecutor {
 
     Outcome back(String pkg, String actionId, long timeoutMs, boolean readback)
             throws JSONException, InterruptedException {
-        return run("back", pkg, null, null, null, actionId, timeoutMs, readback);
+        return run("back", pkg, null, null, null, null, null, actionId, timeoutMs, readback);
+    }
+
+    /** {@code rid} identifies the field only when {@code label} is blank. */
+    Outcome focus(String pkg, String label, String rid, String bounds, String actionId,
+            long timeoutMs, boolean readback) throws JSONException, InterruptedException {
+        return run("focus", pkg, label, rid, bounds, null, null, actionId, timeoutMs, readback);
+    }
+
+    /** {@code rid} identifies the field only when {@code label} is blank. */
+    Outcome setText(String pkg, String label, String rid, String bounds, String text,
+            String actionId, long timeoutMs, boolean readback)
+            throws JSONException, InterruptedException {
+        return run("set_text", pkg, label, rid, bounds, null, text, actionId, timeoutMs, readback);
     }
 
     private Outcome run(String cmd, String pkg, String label, String bounds, String direction,
             String actionId, long timeoutMs, boolean readback)
+            throws JSONException, InterruptedException {
+        return run(cmd, pkg, label, null, bounds, direction, null, actionId, timeoutMs, readback);
+    }
+
+    private Outcome run(String cmd, String pkg, String label, String rid, String bounds,
+            String direction, String text, String actionId, long timeoutMs, boolean readback)
             throws JSONException, InterruptedException {
         final Outcome cached = replay(actionId);
         if (cached != null) {
@@ -92,6 +112,40 @@ final class ActionExecutor {
                 return remember(actionId, out);
             }
             performed = snap.refs.get(decision.index).performAction(AccessibilityNodeInfo.ACTION_CLICK);
+        } else if ("focus".equals(cmd)) {
+            final ActionIdentity.Decision decision =
+                    ActionIdentity.uniqueFocusable(snap.nodes, pkg, label, rid, bounds);
+            if (!decision.ok) {
+                meta.put("error", decision.error);
+                return remember(actionId, out);
+            }
+            final AccessibilityNodeInfo target = snap.refs.get(decision.index);
+            if (!target.isEditable() && !target.isFocusable()) {
+                meta.put("error", "not_focusable");
+                return remember(actionId, out);
+            }
+            boolean focused = target.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
+            if (!focused && target.isEditable()) {
+                // Clicking an EditText may focus it. Ordinary buttons are never clicked here.
+                focused = target.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+            }
+            performed = focused;
+        } else if ("set_text".equals(cmd)) {
+            if (text == null) {
+                meta.put("error", "missing_identity");
+                return remember(actionId, out);
+            }
+            final ActionIdentity.Decision decision =
+                    ActionIdentity.uniqueEditable(snap.nodes, pkg, label, rid, bounds);
+            if (!decision.ok) {
+                meta.put("error", decision.error);
+                return remember(actionId, out);
+            }
+            final Bundle args = new Bundle();
+            args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text);
+            performed = snap.refs.get(decision.index)
+                    .performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args);
+            // Intentionally no IME_ENTER / submit. Callers must click an explicit submit control.
         } else {
             if (!"forward".equals(direction) && !"backward".equals(direction)) {
                 meta.put("error", "bad_direction");
@@ -237,6 +291,12 @@ final class ActionExecutor {
         if (node.isClickable()) {
             collectDescendantLabels(node, childLabels, 0);
         }
+        if (node.isEditable()) {
+            final String hint = str(node.getHintText()).trim();
+            if (!hint.isEmpty() && !childLabels.contains(hint)) {
+                childLabels.add(hint);
+            }
+        }
         snap.nodes.add(new ActionIdentity.Node(
                 str(node.getPackageName()),
                 str(node.getText()),
@@ -246,7 +306,10 @@ final class ActionExecutor {
                 node.isClickable(),
                 node.isEnabled(),
                 node.isScrollable(),
-                node.isPassword()));
+                node.isPassword(),
+                node.isEditable(),
+                node.isFocusable(),
+                str(node.getViewIdResourceName())));
         snap.refs.add(node);
         final int count = node.getChildCount();
         for (int i = 0; i < count; i++) {
