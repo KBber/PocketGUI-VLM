@@ -18,6 +18,8 @@ Windows 在仓库根目录运行 [`tools/start.cmd`](tools/start.cmd)，用 Pyth
 
 ## 当前进展与离线入口
 
+[项目分工与交接](log.md) · [anti 无障碍桥](logs/anti.md) · [Antigravity 模型与推理](logs/antigravity.md) · [Codex 语音与任务控制](logs/codex.md)
+
 Hybrid 将文本或语音终稿转换为结构化目标，先检查拒绝和澄清条件，再规划、执行并回读验证。默认只解析，不连接手机。以下回放无需模型或麦克风。
 
 ```powershell
