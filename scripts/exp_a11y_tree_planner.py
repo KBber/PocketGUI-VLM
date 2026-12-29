@@ -24,7 +24,7 @@ import re
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Tuple, Union, runtime_checkable
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -35,13 +35,117 @@ from llm_client import DEFAULT_BASE_URL, chat, health  # noqa: E402
 from ui_tree import Node, adb, foreground_package, parse  # noqa: E402
 
 
-PLANNER_SYSTEM_PROMPT = (
+PLANNER_SYSTEM_PROMPT_V1 = (
     "你是手机无障碍控件树多步规划助手。仅输出单步JSON动作："
     '{"action":"click","id":n} | {"action":"type","id":n,"text":"词"} | '
     '{"action":"swipe_up"} | {"action":"back"} | {"action":"done","result":"结果"}。'
     "规则：click仅选clk编号，type仅选edt编号(输入并回车)；"
     "若历史出现unchanged/error或误入无关/弹窗/直播页，用back或swipe_up脱困；"
     "目标达成或已见目标信息立即输出done。"
+)
+
+PLANNER_SYSTEM_PROMPT = (
+    "你是手机无障碍控件树多步规划助手。仅输出单步JSON动作："
+    '{"action":"click","id":n} | {"action":"type","id":n,"text":"词"} | '
+    '{"action":"swipe_up"} | {"action":"back"} | {"action":"done","result":"结果"}。'
+    "规则：click仅选clk编号，type仅选edt编号(仅输入文本，不自动回车，需另点搜索/提交)；"
+    "若历史出现unchanged/error或误入无关/浏览器/弹窗/直播页，用back或swipe_up脱困；"
+    "空树/错应用/未验证目标结果或未见已选中收藏态时严禁done，仅在确认达成后输出done。"
+)
+
+# Bridge errors where blindly tapping stale bounding-box coordinates is unsafe
+# (risk of clicking shifted ads/follow/comment/purchase buttons).
+UNSAFE_TAP_FALLBACK_ERRORS = frozenset({
+    "stale_control",
+    "ambiguous_target",
+    "target_missing",
+    "node_not_clickable",
+    "disabled_control",
+})
+
+DoneVerifier = Callable[[Dict[str, Any]], Tuple[bool, str]]
+
+
+@runtime_checkable
+class C09ExecutionAdapter(Protocol):
+    """Reserved execution/verification adapter interface for Cursor's C09 native bridge."""
+
+    def dump_active_tree(self, *, retries: int = 3) -> Optional[str]:
+        ...
+
+    def execute_action(
+        self,
+        action: Dict[str, Any],
+        elements: Sequence["IndexedElement"],
+        pkg: str,
+        width: int,
+        height: int,
+    ) -> Dict[str, Any]:
+        ...
+
+    def verify_done(self, ctx: Dict[str, Any]) -> Tuple[bool, str]:
+        ...
+
+
+@dataclass(frozen=True)
+class DonePolicy:
+    """Generic completion-verification policy (zero app-specific hardcoding)."""
+
+    expected_packages: Tuple[str, ...] = ()
+    forbidden_packages: Tuple[str, ...] = ()
+    require_saved: Optional[bool] = None  # None = auto-infer from goal text
+    require_evidence_terms: Tuple[str, ...] = ()
+    require_screen_grounding: bool = True
+    reject_unrequested_launcher_or_browser: bool = True
+
+
+_PLACEHOLDER_DONE_RESULTS = frozenset({
+    "done",
+    "ok",
+    "okay",
+    "success",
+    "completed",
+    "finished",
+    "完成",
+    "已完成",
+    "好了",
+    "成功",
+    "已操作",
+    "操作完成",
+})
+
+_SAVE_GOAL_KEYWORDS = ("收藏", "加入收藏", "书签", "bookmark", "favorite", "favourite", "save to")
+_SAVED_STATE_POSITIVE_TEXT = (
+    "已收藏",
+    "取消收藏",
+    "已选中",
+    "已加入收藏",
+    "saved",
+    "bookmarked",
+    "favorited",
+    "favourited",
+    "remove from",
+    "unsave",
+)
+_SAVE_CONTROL_KEYWORDS = ("收藏", "bookmark", "favorite", "favourite", "save", "star")
+_BROWSER_LAUNCHER_PKG_MARKERS = (
+    "browser",
+    "chrome",
+    "miui.home",
+    "launcher",
+    "quicksearchbox",
+)
+_BROWSER_LAUNCHER_GOAL_KEYWORDS = (
+    "浏览器",
+    "网页",
+    "桌面",
+    "主屏幕",
+    "主页",
+    "browser",
+    "chrome",
+    "web",
+    "home screen",
+    "launcher",
 )
 
 _CLASS_SHORT = {
@@ -164,7 +268,7 @@ def _compute_priority(
     _, y1, _, y2 = bounds
     cy = (y1 + y2) / 2.0
     in_top_nav = y1 < height * 0.16 or cy < height * 0.16
-    in_bot_nav = y2 > height * 0.86 or cy > height * 0.86
+    in_bot_nav = y2 > height * 0.78 or cy > height * 0.78
 
     # Tier 0: editable inputs anywhere, plus top/bottom stable navigation bar controls
     if editable:
@@ -235,7 +339,7 @@ def prune_ui_tree(
         seen.add(sig)
 
         in_scroll = _inside_scroll_list(n)
-        in_mid = height * 0.16 <= cy <= height * 0.86
+        in_mid = height * 0.16 <= cy <= height * 0.78
         rank = mid_scroll_counter if (in_scroll and in_mid) else 0
         if in_scroll and in_mid:
             mid_scroll_counter += 1
@@ -347,8 +451,14 @@ def build_planner_prompt(
     history: Sequence[str],
     elements: Sequence[IndexedElement],
     max_prompt_tokens: int = 500,
+    *,
+    system_prompt: str = PLANNER_SYSTEM_PROMPT,
 ) -> Tuple[str, List[IndexedElement]]:
-    """Build coordinate-free user prompt strictly bounded within `max_prompt_tokens` (including system prompt)."""
+    """Build coordinate-free user prompt strictly bounded within `max_prompt_tokens`.
+
+    Prefix ordering keeps `system_prompt` + `目标:...` completely static across steps
+    in a session so KV-cache prefix reuse (`cache_prompt=True`) can skip re-prefilling it.
+    """
     hist_str = "; ".join(history[-5:]) if history else "无"
     header = (
         f"目标:{goal}\n"
@@ -357,7 +467,7 @@ def build_planner_prompt(
         "控件:\n"
     )
     footer = "\n动作:"
-    fixed_len = len(PLANNER_SYSTEM_PROMPT) + len(header) + len(footer) + 12
+    fixed_len = len(system_prompt) + len(header) + len(footer) + 12
     kept_elems = select_budgeted_elements(elements, fixed_len, max_prompt_tokens=max_prompt_tokens)
     tree_str = "\n".join(format_element_line(el) for el in kept_elems) if kept_elems else "(空)"
     return header + tree_str + footer, kept_elems
@@ -369,13 +479,20 @@ def build_planner_messages(
     history: Sequence[str],
     elements: Sequence[IndexedElement],
     max_prompt_tokens: int = 500,
+    *,
+    system_prompt: str = PLANNER_SYSTEM_PROMPT,
 ) -> Tuple[List[Dict[str, str]], List[IndexedElement]]:
     """Canonical `[system, user]` message list shared identically between live inference and B04 SFT."""
     user_prompt, kept_elems = build_planner_prompt(
-        goal, pkg, history, elements, max_prompt_tokens=max_prompt_tokens
+        goal,
+        pkg,
+        history,
+        elements,
+        max_prompt_tokens=max_prompt_tokens,
+        system_prompt=system_prompt,
     )
     messages = [
-        {"role": "system", "content": PLANNER_SYSTEM_PROMPT},
+        {"role": "system", "content": system_prompt},
         {"role": "user", "content": user_prompt},
     ]
     return messages, kept_elems
@@ -476,8 +593,12 @@ def _find_adb_keyboard_ime() -> Optional[str]:
     return None
 
 
-def _input_text_generic(text: str, submit_enter: bool = True) -> Tuple[bool, str]:
-    """Generic text injection via ADBKeyBoard (Unicode) or ASCII input, plus Enter submit."""
+def _input_text_generic(text: str, submit_enter: bool = False) -> Tuple[bool, str]:
+    """Generic text injection via ADBKeyBoard (Unicode) or ASCII input.
+
+    Input and submission are decoupled by default (`submit_enter=False`) so typing
+    into global/app search boxes never triggers accidental Enter navigation.
+    """
     q = text.strip()
     if not q:
         return False, "empty_text"
@@ -517,12 +638,145 @@ def _input_text_generic(text: str, submit_enter: bool = True) -> Tuple[bool, str
     return False, "chinese_input_requires_adbkeyboard"
 
 
+def _bounds_center(bounds: Tuple[int, int, int, int]) -> Optional[Tuple[int, int]]:
+    x1, y1, x2, y2 = bounds
+    if x2 <= x1 or y2 <= y1:
+        return None
+    return (x1 + x2) // 2, (y1 + y2) // 2
+
+
+def _extract_grounding_tokens(text: str) -> List[str]:
+    """Extract meaningful >=2-char ASCII words and CJK bigrams for generic screen grounding."""
+    raw = str(text or "").lower()
+    stop_cjk = {"打开", "进入", "点击", "查看", "完成", "任务", "应用", "软件", "页面", "已经", "确认"}
+    tokens: List[str] = []
+    for tok in re.findall(r"[a-z0-9_.-]{2,}", raw):
+        tokens.append(tok)
+    for run in re.findall(r"[\u4e00-\u9fff]{2,}", raw):
+        if run in stop_cjk:
+            continue
+        if len(run) <= 4:
+            tokens.append(run)
+        for i in range(len(run) - 1):
+            bg = run[i : i + 2]
+            if bg not in stop_cjk:
+                tokens.append(bg)
+    return tokens
+
+
+def _collect_screen_text(elements: Sequence[IndexedElement], raw_nodes: Sequence[Node]) -> str:
+    parts: List[str] = []
+    for el in elements:
+        if el.label:
+            parts.append(el.label)
+        if el.primary_label and el.primary_label != el.label:
+            parts.append(el.primary_label)
+    for n in raw_nodes:
+        t = (n.attr.get("text") or "").strip()
+        d = (n.attr.get("content-desc") or "").strip()
+        if t:
+            parts.append(t)
+        if d:
+            parts.append(d)
+    return " ".join(parts).lower()
+
+
+def _has_verified_saved_state(elements: Sequence[IndexedElement], raw_nodes: Sequence[Node]) -> bool:
+    for el in elements:
+        lbl = f"{el.label} {el.primary_label}".lower()
+        if any(k in lbl for k in _SAVED_STATE_POSITIVE_TEXT):
+            return True
+        if any(k in lbl for k in _SAVE_CONTROL_KEYWORDS) and ("sel" in el.flags or "chkd" in el.flags):
+            return True
+    for n in raw_nodes:
+        lbl = f"{n.attr.get('text', '')} {n.attr.get('content-desc', '')}".lower()
+        if any(k in lbl for k in _SAVED_STATE_POSITIVE_TEXT):
+            return True
+        if any(k in lbl for k in _SAVE_CONTROL_KEYWORDS) and (n.flag("selected") or n.flag("checked")):
+            return True
+    return False
+
+
+def make_done_verifier(policy: Optional[DonePolicy] = None) -> DoneVerifier:
+    """Create a generic `done` verifier enforcing app, evidence, and saved-state boundaries."""
+    pol = policy or DonePolicy()
+
+    def _verify(ctx: Dict[str, Any]) -> Tuple[bool, str]:
+        elements = ctx.get("elements") or ()
+        raw_nodes = ctx.get("raw_nodes") or ()
+        pkg = str(ctx.get("pkg") or "").strip()
+        goal = str(ctx.get("goal") or "").strip()
+        result_text = str(ctx.get("result") or "").strip()
+
+        if not elements and not raw_nodes:
+            return False, "empty_tree"
+        if not result_text:
+            return False, "empty_result"
+        if result_text.lower() in _PLACEHOLDER_DONE_RESULTS:
+            return False, "missing_task_evidence:placeholder_result"
+
+        if pol.expected_packages and pkg not in pol.expected_packages:
+            return False, f"wrong_app:{pkg or 'unknown'}"
+        if pol.forbidden_packages and pkg in pol.forbidden_packages:
+            return False, f"wrong_app:{pkg}"
+
+        if pol.reject_unrequested_launcher_or_browser and pkg:
+            pkg_low = pkg.lower()
+            goal_low = goal.lower()
+            if any(m in pkg_low for m in _BROWSER_LAUNCHER_PKG_MARKERS) and not any(
+                k in goal_low for k in _BROWSER_LAUNCHER_GOAL_KEYWORDS
+            ):
+                return False, f"wrong_app:{pkg}"
+
+        need_saved = (
+            pol.require_saved
+            if pol.require_saved is not None
+            else any(k in goal.lower() for k in _SAVE_GOAL_KEYWORDS)
+        )
+        if need_saved and not _has_verified_saved_state(elements, raw_nodes):
+            return False, "save_not_verified"
+
+        screen_blob = _collect_screen_text(elements, raw_nodes)
+        if pol.require_evidence_terms:
+            if not any(term.lower() in screen_blob for term in pol.require_evidence_terms if term.strip()):
+                return False, "missing_task_evidence:required_term_absent"
+
+        if pol.require_screen_grounding:
+            if not screen_blob.strip():
+                return False, "missing_task_evidence:blank_screen"
+            res_tokens = _extract_grounding_tokens(result_text)
+            goal_tokens = _extract_grounding_tokens(goal)
+            check_tokens = res_tokens or goal_tokens
+            if check_tokens and not any(tok in screen_blob for tok in check_tokens):
+                return False, "missing_task_evidence:ungrounded_result"
+
+        return True, "ok"
+
+    return _verify
+
+
+default_done_verifier: DoneVerifier = make_done_verifier(DonePolicy())
+
+
 def execute_action(
     action: Dict[str, Any],
     elements: Sequence[IndexedElement],
     pkg: str,
+    width: int = 1080,
+    height: int = 2400,
+    *,
+    allow_safe_tap_fallback: bool = False,
 ) -> Dict[str, Any]:
-    """Execute one parsed action strictly via generic `a11y_bridge` (zero app hardcoding)."""
+    """Execute one parsed action via generic `a11y_bridge`.
+
+    Safety invariants (B04-v2):
+      - `stale_control` / `ambiguous_target` (and other unsafe bridge errors) NEVER fall
+        back to blind stale-coordinate `adb input tap`; caller must re-dump fresh UI tree.
+      - `type` strictly separates text input from submission (`submit_enter=False`) so
+        search/app boxes do not accidentally launch browsers via Enter.
+      - Safe global navigation gestures (`swipe_up` center scroll, `back` keyevent 4)
+        retain generic ADB fallback when `a11y_bridge` reports multi-scroller ambiguity.
+    """
     act = action["action"]
     if act == "done":
         return {"ok": True, "detail": f"done({action.get('result', '')})", "error": "", "result": action.get("result", "")}
@@ -530,22 +784,39 @@ def execute_action(
     if act == "back":
         res = a11y_bridge.back(package=pkg or None, readback=False)
         ok = bool(res.get("ok") and res.get("performed"))
-        err = "" if ok else str(res.get("error") or "not_performed")
+        if ok:
+            return {
+                "ok": True,
+                "error": "",
+                "detail": f"back:ok={res.get('ok')},chg={res.get('changed')},err={res.get('error')}",
+                "bridge": res,
+            }
+        adb("shell", "input", "keyevent", "4", timeout=8)
         return {
-            "ok": ok,
-            "error": err,
-            "detail": f"back:ok={res.get('ok')},chg={res.get('changed')},err={res.get('error')}",
+            "ok": True,
+            "error": "",
+            "detail": f"back:bridge_err={res.get('error')},fallback=adb_keyevent_4",
             "bridge": res,
         }
 
     if act == "swipe_up":
         res = a11y_bridge.scroll(pkg, "forward", readback=False)
         ok = bool(res.get("ok") and res.get("performed"))
-        err = "" if ok else str(res.get("error") or "not_performed")
+        if ok:
+            return {
+                "ok": True,
+                "error": "",
+                "detail": f"swipe_up:ok={res.get('ok')},chg={res.get('changed')},err={res.get('error')}",
+                "bridge": res,
+            }
+        cx = max(1, int(width * 0.5))
+        y_from = max(1, int(height * 0.78))
+        y_to = max(1, int(height * 0.24))
+        adb("shell", "input", "swipe", str(cx), str(y_from), str(cx), str(y_to), "320", timeout=10)
         return {
-            "ok": ok,
-            "error": err,
-            "detail": f"swipe_up:ok={res.get('ok')},chg={res.get('changed')},err={res.get('error')}",
+            "ok": True,
+            "error": "",
+            "detail": f"swipe_up:bridge_err={res.get('error')},fallback=adb_swipe({cx},{y_from}->{y_to})",
             "bridge": res,
         }
 
@@ -554,23 +825,69 @@ def execute_action(
     if act == "click":
         res = a11y_bridge.click(target_pkg, el.primary_label, el.bounds, readback=False)
         ok = bool(res.get("ok") and res.get("performed"))
-        err = "" if ok else str(res.get("error") or "not_performed")
+        if ok:
+            return {
+                "ok": True,
+                "error": "",
+                "detail": f"click[{el.idx} '{el.label[:16]}']:ok={res.get('ok')},chg={res.get('changed')},err={res.get('error')}",
+                "bridge": res,
+            }
+        err = str(res.get("error") or "not_performed")
+        if err in UNSAFE_TAP_FALLBACK_ERRORS or not allow_safe_tap_fallback:
+            return {
+                "ok": False,
+                "error": err,
+                "detail": f"click[{el.idx} '{el.label[:16]}']:ok=False,err={err},no_stale_tap",
+                "bridge": res,
+            }
+        center = _bounds_center(el.bounds)
+        if center is not None:
+            adb("shell", "input", "tap", str(center[0]), str(center[1]), timeout=8)
+            return {
+                "ok": True,
+                "error": "",
+                "detail": f"click[{el.idx} '{el.label[:16]}']:bridge_err={err},fallback=adb_tap({center[0]},{center[1]})",
+                "bridge": res,
+            }
         return {
-            "ok": ok,
+            "ok": False,
             "error": err,
-            "detail": f"click[{el.idx} '{el.label[:16]}']:ok={res.get('ok')},chg={res.get('changed')},err={res.get('error')}",
+            "detail": f"click[{el.idx} '{el.label[:16]}']:ok={res.get('ok')},chg={res.get('changed')},err={err}",
             "bridge": res,
         }
 
     if act == "type":
         res = a11y_bridge.click(target_pkg, el.primary_label, el.bounds, readback=False)
+        foc_ok = bool(res.get("ok") and res.get("performed"))
+        foc_err = "" if foc_ok else str(res.get("error") or "not_performed")
+        foc_mode = "bridge"
+        if not foc_ok:
+            if foc_err in UNSAFE_TAP_FALLBACK_ERRORS or not allow_safe_tap_fallback:
+                return {
+                    "ok": False,
+                    "error": foc_err,
+                    "detail": f"type[{el.idx} '{action['text']}']:foc=False,err={foc_err},no_stale_tap",
+                    "bridge": res,
+                }
+            center = _bounds_center(el.bounds)
+            if center is not None:
+                adb("shell", "input", "tap", str(center[0]), str(center[1]), timeout=8)
+                foc_ok = True
+                foc_mode = f"adb_tap({center[0]},{center[1]})"
+        if not foc_ok:
+            return {
+                "ok": False,
+                "error": foc_err or "focus_failed",
+                "detail": f"type[{el.idx} '{action['text']}']:foc=False,err={foc_err}",
+                "bridge": res,
+            }
         time.sleep(0.4)
-        ok_in, mode = _input_text_generic(action["text"], submit_enter=True)
+        ok_in, mode = _input_text_generic(action["text"], submit_enter=False)
         err = "" if ok_in else mode
         return {
             "ok": bool(ok_in),
             "error": err,
-            "detail": f"type[{el.idx} '{action['text']}']:foc={res.get('ok')},in={ok_in}({mode})",
+            "detail": f"type[{el.idx} '{action['text']}']:foc={foc_ok}({foc_mode}),in={ok_in}({mode})",
             "bridge": res,
         }
 
@@ -585,13 +902,20 @@ def run_task_loop(
     max_nodes: int = 48,
     max_prompt_tokens: int = 500,
     use_grammar: bool = True,
+    cache_prompt: bool = False,
     width: int = 1080,
     height: int = 2400,
     max_tokens: int = 64,
     timeout: float = 60.0,
     settle_s: float = 1.6,
+    done_verifier: Optional[DoneVerifier] = default_done_verifier,
+    c09_adapter: Optional[C09ExecutionAdapter] = None,
 ) -> Dict[str, Any]:
-    """Run generic A11y numbered tree planner for up to `max_steps` steps."""
+    """Run generic A11y numbered tree planner for up to `max_steps` steps.
+
+    If `c09_adapter` (Cursor C09 native execution/verification interface) is supplied,
+    tree dumping, action execution, and `done` readback verification delegate to it.
+    """
     t_start = time.perf_counter()
     history: List[str] = []
     steps_log: List[Dict[str, Any]] = []
@@ -599,15 +923,25 @@ def run_task_loop(
     status = "max_steps_exceeded"
     final_result = ""
 
+    def _dump_xml(retries: int) -> Optional[str]:
+        if c09_adapter is not None:
+            return c09_adapter.dump_active_tree(retries=retries)
+        return a11y_bridge.dump_xml(retries=retries, windows="active", fresh=True)
+
     for step in range(1, max_steps + 1):
-        xml = a11y_bridge.dump_xml(retries=3, windows="active", fresh=True)
-        raw_nodes = parse(xml or "")
+        raw_nodes: List[Node] = []
+        for _attempt in range(3):
+            xml = _dump_xml(retries=3)
+            raw_nodes = parse(xml or "")
+            if raw_nodes:
+                break
+            time.sleep(1.5)
         pkg = foreground_package(raw_nodes) or ""
         pruned_all = prune_ui_tree(raw_nodes, width, height, max_nodes=max_nodes)
         messages, elements = build_planner_messages(
             goal, pkg, history, pruned_all, max_prompt_tokens=max_prompt_tokens
         )
-        sig_before = tree_signature(elements, pkg)
+        sig_before = tree_signature(pruned_all, pkg)
         full_text = messages[0]["content"] + "\n" + messages[1]["content"]
         est_tok = estimate_tokens(full_text)
         grammar = build_action_grammar(elements) if use_grammar else None
@@ -622,7 +956,7 @@ def run_task_loop(
                 grammar=grammar,
                 max_tokens=max_tokens,
                 temperature=0.0,
-                cache_prompt=False,
+                cache_prompt=cache_prompt,
                 base_url=base_url,
                 timeout=timeout,
             )
@@ -640,6 +974,7 @@ def run_task_loop(
         root_cause = "ok"
         state_diff = "error"
         sig_after = sig_before
+        done_verified: Optional[bool] = None
 
         if not parsed["ok"]:
             root_cause = str(parsed["error"])
@@ -650,20 +985,47 @@ def run_task_loop(
             repeat_cnt = seen_state_actions.get((sig_before, act_key), 0) + 1
             seen_state_actions[(sig_before, act_key)] = repeat_cnt
 
-            try:
-                exec_res = execute_action(act, elements, pkg)
-            except Exception as exc:
-                exec_res = {"ok": False, "error": type(exc).__name__, "detail": f"exec_exception:{type(exc).__name__}:{exc}"}
-
             target_label = elements[act["id"]].label if act["action"] in ("click", "type") else ""
             if act["action"] == "done":
-                status = "done"
-                final_result = str(act.get("result", ""))
-                state_diff = "changed"
-                history.append(format_history_entry(step, act, "changed"))
+                done_ctx = {
+                    "goal": goal,
+                    "result": str(act.get("result", "")),
+                    "pkg": pkg,
+                    "elements": elements,
+                    "raw_nodes": raw_nodes,
+                    "history": list(history),
+                    "step": step,
+                }
+                if done_verifier is not None:
+                    verified_ok, verify_reason = done_verifier(done_ctx)
+                else:
+                    verified_ok, verify_reason = True, "verifier_disabled"
+                if verified_ok and c09_adapter is not None and hasattr(c09_adapter, "verify_done"):
+                    verified_ok, verify_reason = c09_adapter.verify_done(done_ctx)
+                done_verified = bool(verified_ok)
+                if verified_ok:
+                    exec_res = {"ok": True, "error": "", "detail": f"done({act.get('result', '')}):verified={verify_reason}"}
+                    status = "done"
+                    final_result = str(act.get("result", ""))
+                    state_diff = "changed"
+                    history.append(format_history_entry(step, act, "changed"))
+                else:
+                    err_tag = f"done_rejected:{verify_reason}"
+                    exec_res = {"ok": False, "error": err_tag, "detail": f"done_rejected({verify_reason})"}
+                    state_diff = "error"
+                    root_cause = err_tag
+                    history.append(format_history_entry(step, act, "error", error=err_tag))
             else:
+                try:
+                    if c09_adapter is not None:
+                        exec_res = c09_adapter.execute_action(act, elements, pkg, width, height)
+                    else:
+                        exec_res = execute_action(act, elements, pkg, width=width, height=height)
+                except Exception as exc:
+                    exec_res = {"ok": False, "error": type(exc).__name__, "detail": f"exec_exception:{type(exc).__name__}:{exc}"}
+
                 time.sleep(settle_s)
-                after_nodes = parse(a11y_bridge.dump_xml(retries=2, windows="active", fresh=True) or "")
+                after_nodes = parse(_dump_xml(retries=2) or "")
                 after_pkg = foreground_package(after_nodes) or ""
                 after_elems = prune_ui_tree(after_nodes, width, height, max_nodes=max_nodes)
                 sig_after = tree_signature(after_elems, after_pkg)
@@ -699,6 +1061,7 @@ def run_task_loop(
             "prompt_chars": len(full_text),
             "est_tokens": est_tok,
             "actual_prompt_tokens": timings.get("prompt_n"),
+            "cache_tokens": timings.get("cache_n"),
             "actual_decode_tokens": timings.get("predicted_n"),
             "wall_ms": wall_ms,
             "prompt_ms": round(float(timings["prompt_ms"]), 1) if isinstance(timings.get("prompt_ms"), (int, float)) else None,
@@ -708,6 +1071,7 @@ def run_task_loop(
             "parsed_action": parsed["action"],
             "exec_ok": exec_res["ok"],
             "exec_detail": exec_res["detail"],
+            "done_verified": done_verified,
             "state_diff": state_diff,
             "ui_changed": sig_after != sig_before,
             "root_cause": root_cause,
@@ -716,7 +1080,7 @@ def run_task_loop(
         print(
             f"[Step {step:2d}/{max_steps}] pkg={pkg} nodes={len(raw_nodes)}->{len(elements)} "
             f"(clk={step_rec['clk_count']},edt={step_rec['edt_count']}) "
-            f"tok~{est_tok}(real={timings.get('prompt_n')}) {wall_ms:.0f}ms | "
+            f"tok~{est_tok}(real={timings.get('prompt_n')},cache={timings.get('cache_n')}) {wall_ms:.0f}ms | "
             f"raw={raw_out.strip()[:70]!r} | diff={state_diff} | cause={root_cause}",
             flush=True,
         )
@@ -732,6 +1096,8 @@ def run_task_loop(
         "max_steps": max_steps,
         "max_prompt_tokens": max_prompt_tokens,
         "use_grammar": use_grammar,
+        "cache_prompt": cache_prompt,
+        "execution_backend": "c09_adapter" if c09_adapter is not None else "a11y_bridge",
         "total_ms": total_ms,
         "steps": steps_log,
     }
@@ -745,6 +1111,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--max-nodes", type=int, default=48, help="Max pruned UI elements before token budgeting")
     p.add_argument("--max-prompt-tokens", type=int, default=500, help="Token budget ceiling for system+user prompt")
     p.add_argument("--no-grammar", action="store_true", help="Disable GBNF action grammar")
+    p.add_argument("--cache-prompt", action="store_true", help="Enable KV prefix caching in llama-server (default: off)")
     p.add_argument("--width", type=int, default=1080)
     p.add_argument("--height", type=int, default=2400)
     p.add_argument("--max-tokens", type=int, default=64)
@@ -782,6 +1149,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         max_nodes=args.max_nodes,
         max_prompt_tokens=args.max_prompt_tokens,
         use_grammar=not args.no_grammar,
+        cache_prompt=args.cache_prompt,
         width=args.width,
         height=args.height,
         max_tokens=args.max_tokens,

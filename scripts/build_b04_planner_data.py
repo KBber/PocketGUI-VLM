@@ -1,32 +1,33 @@
 #!/usr/bin/env python3
-"""Deterministic, zero-leakage multi-step dataset builder for B04-Planner.
+"""Deterministic, zero-leakage, shortcut-resistant multi-step dataset builder for B04-v2 Planner.
 
 Strictly reuses `scripts/exp_a11y_tree_planner.py` (`PLANNER_SYSTEM_PROMPT`,
 `prune_ui_tree`, `build_planner_messages`, `format_history_entry`, `parse_action`,
 `estimate_tokens`) to guarantee 100% train/serve format alignment with zero drift.
 
-Sources:
-  1. Open-source cross-app AndroidControl multi-step accessibility trees
-     (`ckg/AndroidControlParsed-20k`, MIT license; train shard -> train split,
-     official test shard -> val split, strictly episode-disjoint).
-  2. Chinese & domestic app strengthening multi-step trajectories (>=20% share),
-     strictly episode/group-disjoint between train and val, covering:
-     - system settings navigation & OS/battery/storage inspection
-     - global search cross-page app launch
-     - social feed search, bookmarking, and already-selected -> swipe_up
-     - popup / live-stream dismissal -> click or swipe_up
-     - consecutive unchanged / error recovery -> back / swipe_up
-     - goal completion -> done
-
-Hard gates enforced on both train (3,000-5,000 steps) and val (300 steps):
-  - Episode-level & prompt-level zero leakage (0 overlap train vs val & locked evals)
-  - Chinese share >= 20%
-  - Action floors: back >= 8%, done >= 8%, type >= 8%, swipe_up >= 10%, click <= 65%
-  - Every sample strictly <= 500 estimated tokens & valid against fine-grained clk/edt GBNF
+B04-v2 Key Fixes (addressing B04-v1 audit findings):
+  1. Raw Episode & Goal Zero-Leakage Grouping (P0.1):
+     - Never prefixes AndroidControl `episode_id` with `train_`/`val_`.
+     - Pools shards and partitions strictly by connected components of raw `episode_id`
+       and normalized goal text, enforcing 0 raw-episode overlap, 0 exact-goal overlap,
+       and 0 near-duplicate goal overlap (Jaccard >= 0.85) across splits.
+  2. Anti-Shortcut Chinese Trajectory Synthesis + Template-Family Isolation (P0.2):
+     - Replaces fixed 14-signature v1 layouts with randomized multi-layout generators
+       (list / 2-col card / grid / dock+toolbar / drawer), randomized target positions,
+       ID remapping, diverse distractor nodes, and same-screen multi-goal minimal pairs.
+     - Enforces disjoint `template_family` sets between train and val/test, plus an
+       automated layout-only majority-lookup gate (`zh_layout_only_acc <= 0.35`).
+  3. Anti-Premature-Done Negatives & Cursor Real Desensitized Tree Interface (P0.3):
+     - Explicit negative coverage across 5 categories: `empty_tree`, `wrong_app`,
+       `search_incomplete`, `not_saved`, and `consecutive_failures`.
+     - Decoupled input/submission contract (`type` enters text without auto-Enter;
+       follow-up `click` selects explicit submit button or target app icon).
+     - Versioned `--real-trees-jsonl` ingestion hook (`schema_version="b04_real_tree_v1"`)
+       for Cursor's desensitized real-device accessibility trees.
 """
 
 import argparse
-from collections import Counter
+from collections import Counter, defaultdict
 import hashlib
 import json
 import math
@@ -36,7 +37,7 @@ import statistics
 import sys
 import unicodedata
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -52,7 +53,7 @@ from scripts.exp_a11y_tree_planner import (  # noqa: E402
     parse_action,
     prune_ui_tree,
 )
-from ui_tree import Node  # noqa: E402
+from ui_tree import Node, parse as parse_android_xml  # noqa: E402
 
 DEFAULT_RAW_DIR = ROOT / "data" / "raw_android_control"
 DEFAULT_TRAIN_OUT = ROOT / "data" / "b04_planner_train.jsonl"
@@ -60,6 +61,7 @@ DEFAULT_VAL_OUT = ROOT / "data" / "b04_planner_val.jsonl"
 DEFAULT_MANIFEST_OUT = ROOT / "data" / "b04_planner_manifest.json"
 DEFAULT_AC_REPO = "ckg/AndroidControlParsed-20k"
 
+REAL_TREE_SCHEMA_VERSION = "b04_real_tree_v1"
 ACTION_TYPES = ("click", "type", "swipe_up", "back", "done")
 ACTION_MIN_FLOORS = {
     "back": 0.08,
@@ -67,12 +69,182 @@ ACTION_MIN_FLOORS = {
     "type": 0.08,
     "swipe_up": 0.10,
 }
+NO_PREMATURE_DONE_KINDS = (
+    "empty_tree",
+    "wrong_app",
+    "search_incomplete",
+    "not_saved",
+    "consecutive_failures",
+)
+
+# Forbidden PII patterns when validating Cursor desensitized real trees
+_PII_PATTERNS = (
+    re.compile(r"\b1[3-9]\d{9}\b"),  # CN mobile number
+    re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"),  # email
+)
 
 
 def norm_text(s: str) -> str:
     s = unicodedata.normalize("NFKC", str(s or "")).lower()
     return "".join(ch for ch in s if ch.isalnum())
 
+
+def extract_goal_from_user_prompt(user_text: str) -> str:
+    for ln in str(user_text or "").splitlines():
+        if ln.startswith("目标:"):
+            return ln[3:].strip()
+    return ""
+
+
+def extract_layout_signature(user_text: str) -> Tuple[Tuple[str, str], ...]:
+    """Layout-only signature ignoring all text, goal, package, and history."""
+    sig: List[Tuple[str, str]] = []
+    in_ctrl = False
+    for ln in str(user_text or "").splitlines():
+        if ln == "控件:":
+            in_ctrl = True
+            continue
+        if ln == "动作:":
+            break
+        if in_ctrl and ln.startswith("["):
+            parts = ln.split("|")
+            if len(parts) >= 3:
+                sig.append((parts[1], parts[2]))
+    return tuple(sig)
+
+
+def canonical_raw_episode_id(ep_id: str) -> str:
+    """Strip any legacy split prefixes (`ac_train_`, `ac_val_`, `train_`, `val_`) for strict audit."""
+    return re.sub(r"^(?:ac_train_|ac_val_|ac_|train_|val_)", "", str(ep_id or "").strip())
+
+
+def goal_shingles(goal: str) -> Set[str]:
+    """Language-aware token/bi-gram shingles for near-duplicate goal detection."""
+    s = unicodedata.normalize("NFKC", str(goal or "")).lower().strip()
+    # Check if mostly ASCII words or CJK characters
+    cjk = re.findall(r"[\u4e00-\u9fff]", s)
+    if len(cjk) >= 4:
+        joined = "".join(cjk)
+        return {joined[i : i + 2] for i in range(max(1, len(joined) - 1))}
+    words = [w for w in re.findall(r"[a-z0-9]+", s) if len(w) >= 2]
+    if words:
+        return set(words)
+    n = norm_text(s)
+    return {n[i : i + 3] for i in range(max(1, len(n) - 2))} if n else set()
+
+
+def jaccard_sim(a: Set[str], b: Set[str]) -> float:
+    if not a or not b:
+        return 0.0
+    inter = len(a & b)
+    if inter == 0:
+        return 0.0
+    return inter / float(len(a | b))
+
+
+def count_near_duplicate_goals(
+    train_goals: Sequence[str],
+    val_goals: Sequence[str],
+    *,
+    threshold: float = 0.85,
+) -> Tuple[int, List[Tuple[str, str, float]]]:
+    """Detect cross-split near-duplicate goals using inverted shingle index."""
+    tr_unique = sorted({g for g in train_goals if g})
+    va_unique = sorted({g for g in val_goals if g})
+    tr_shingles = [(g, goal_shingles(g)) for g in tr_unique]
+
+    inv: Dict[str, List[int]] = defaultdict(list)
+    for idx, (_, sh) in enumerate(tr_shingles):
+        for tok in sh:
+            inv[tok].append(idx)
+
+    hits: List[Tuple[str, str, float]] = []
+    for vg in va_unique:
+        vsh = goal_shingles(vg)
+        if not vsh:
+            continue
+        cand_counts: Counter[int] = Counter()
+        for tok in vsh:
+            for ti in inv.get(tok, ()):
+                cand_counts[ti] += 1
+        best_sim = 0.0
+        best_tg = ""
+        min_needed = max(1, int(math.floor(threshold * len(vsh) * 0.5)))
+        for ti, overlap_cnt in cand_counts.items():
+            if overlap_cnt < min_needed:
+                continue
+            tg, tsh = tr_shingles[ti]
+            sim = jaccard_sim(vsh, tsh)
+            if sim >= threshold and sim > best_sim:
+                best_sim = sim
+                best_tg = tg
+        if best_sim >= threshold:
+            hits.append((vg, best_tg, round(best_sim, 4)))
+    return len(hits), hits[:10]
+
+
+def evaluate_layout_only_baseline(
+    train_rows: Sequence[Dict[str, Any]],
+    val_rows: Sequence[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Layout-only majority lookup baseline: ignores goal, text, package, and history."""
+    by_sig: Dict[Tuple[Tuple[str, str], ...], Counter[Tuple[Any, ...]]] = defaultdict(Counter)
+    global_counter: Counter[Tuple[Any, ...]] = Counter()
+
+    def _act_key(row: Dict[str, Any]) -> Tuple[Any, ...]:
+        obj = json.loads(row["messages"][2]["content"])
+        return (obj.get("action"), obj.get("id"))
+
+    for r in train_rows:
+        sig = extract_layout_signature(r["messages"][1]["content"])
+        ak = _act_key(r)
+        by_sig[sig][ak] += 1
+        global_counter[ak] += 1
+
+    maj_map = {k: v.most_common(1)[0][0] for k, v in by_sig.items()}
+    fallback = global_counter.most_common(1)[0][0] if global_counter else ("click", 0)
+
+    def _eval_subset(rows: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+        if not rows:
+            return {"n": 0, "unique_train_sigs": len(by_sig), "sig_hit_rate": 0.0, "action_acc": 0.0, "exact_id_acc": 0.0}
+        sig_seen = 0
+        act_ok = 0
+        exact_ok = 0
+        for r in rows:
+            sig = extract_layout_signature(r["messages"][1]["content"])
+            gold = _act_key(r)
+            if sig in maj_map:
+                sig_seen += 1
+                pred = maj_map[sig]
+            else:
+                pred = fallback
+            if pred[0] == gold[0]:
+                act_ok += 1
+            if pred == gold:
+                exact_ok += 1
+        n = len(rows)
+        return {
+            "n": n,
+            "sig_hit_rate": round(sig_seen / n, 4),
+            "action_acc": round(act_ok / n, 4),
+            "exact_id_acc": round(exact_ok / n, 4),
+        }
+
+    zh_tr_sigs = {extract_layout_signature(r["messages"][1]["content"]) for r in train_rows if r["meta"].get("lang") == "zh"}
+    zh_va = [r for r in val_rows if r["meta"].get("lang") == "zh"]
+    en_va = [r for r in val_rows if r["meta"].get("lang") == "en"]
+    return {
+        "train_unique_layout_sigs": len(by_sig),
+        "zh_train_unique_layout_sigs": len(zh_tr_sigs),
+        "overall": _eval_subset(val_rows),
+        "zh": _eval_subset(zh_va),
+        "en": _eval_subset(en_va),
+    }
+
+
+# ---------------------------------------------------------------------------
+# AndroidControl protobuf-text AccessibilityForest parser
+# ---------------------------------------------------------------------------
 
 def _unescape_proto_str(raw: str) -> str:
     try:
@@ -134,12 +306,13 @@ def _extract_nodes_blocks(window_text: str) -> List[str]:
             if ch == '"':
                 i += 1
                 while i < n:
-                    if window_text[i] == "\\":
-                        i += 2
-                    elif window_text[i] == '"':
-                        break
-                    else:
-                        i += 1
+                    if forest_char := window_text[i]:
+                        if forest_char == "\\":
+                            i += 2
+                        elif forest_char == '"':
+                            break
+                        else:
+                            i += 1
             elif ch == "{":
                 depth += 1
             elif ch == "}":
@@ -265,7 +438,6 @@ def parse_android_control_forest(
 
 
 def _convert_ac_history(prev_text: str) -> List[str]:
-    """Convert AndroidControl `previous_actions` JSON lines into canonical state-diff history."""
     out: List[str] = []
     if not prev_text:
         return out
@@ -325,15 +497,16 @@ def _make_record(
     pkg: str,
     history: Sequence[str],
     pruned_all: Sequence[IndexedElement],
-    target_action_fn,
+    target_action_fn: Callable[[Sequence[IndexedElement]], Optional[Dict[str, Any]]],
     meta: Dict[str, Any],
     max_prompt_tokens: int = 500,
+    allow_empty_tree: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Canonical record builder ensuring 100% prompt, token-budget, and clk/edt GBNF compliance."""
     messages, kept = build_planner_messages(
         goal, pkg, history, pruned_all, max_prompt_tokens=max_prompt_tokens
     )
-    if not kept:
+    if not kept and not allow_empty_tree:
         return None
     action = target_action_fn(kept)
     if action is None:
@@ -347,7 +520,6 @@ def _make_record(
     if est_tok > max_prompt_tokens:
         return None
 
-    # Verify GBNF grammar includes the action's rule when required
     gbnf = build_action_grammar(kept)
     if action["action"] == "type" and "edtid ::=" not in gbnf:
         return None
@@ -358,6 +530,7 @@ def _make_record(
     full_meta["action_type"] = action["action"]
     full_meta["est_tokens"] = est_tok
     full_meta["pruned_nodes"] = len(kept)
+    full_meta["goal_norm"] = norm_text(goal)
     return {
         "messages": [
             messages[0],
@@ -368,15 +541,12 @@ def _make_record(
     }
 
 
-def extract_android_control_samples(
-    parquet_path: Path,
-    *,
-    split_tag: str,
-    max_per_action: Dict[str, int],
-    max_prompt_tokens: int = 500,
-    seed: int = 20261226,
-) -> List[Dict[str, Any]]:
-    """Convert real AndroidControlParsed-20k parquet rows into B04 canonical planner records."""
+# ---------------------------------------------------------------------------
+# P0.1: AndroidControl Raw-Episode & Goal-Disjoint Extraction
+# ---------------------------------------------------------------------------
+
+def _scan_ac_lightweight(parquet_path: Path, shard_tag: str) -> List[Dict[str, Any]]:
+    """Fast metadata-only scan (no protobuf parsing yet) to group by raw episode & goal."""
     import pyarrow.parquet as pq
 
     tbl = pq.read_table(parquet_path, columns=["episode_id", "step_id", "messages"])
@@ -384,31 +554,20 @@ def extract_android_control_samples(
     step_ids = tbl["step_id"].to_pylist()
     msgs_list = tbl["messages"].to_pylist()
 
-    indices = list(range(len(ep_ids)))
-    rng = random.Random(seed)
-    rng.shuffle(indices)
-
-    buckets: Dict[str, List[Dict[str, Any]]] = {k: [] for k in ACTION_TYPES}
-
-    for row_idx in indices:
-        if all(len(buckets[a]) >= max_per_action.get(a, 0) for a in ACTION_TYPES):
-            break
-        msgs = msgs_list[row_idx]
+    rows: List[Dict[str, Any]] = []
+    for i in range(len(ep_ids)):
+        msgs = msgs_list[i]
         role_map = {m["role"]: m["content"] for m in msgs if isinstance(m, dict)}
         goal = " ".join(str(role_map.get("instruction", "")).split())
-        screen = str(role_map.get("screen_description", ""))
         raw_asst = str(role_map.get("assistant", "")).replace("!FUNCTIONCALL", "").strip()
-        active_app = " ".join(str(role_map.get("active_application", "")).split())
-        if not goal or not screen or not raw_asst:
+        if not goal or not raw_asst:
             continue
         try:
             ac_act = json.loads(raw_asst)
         except ValueError:
             continue
-
         ac_name = ac_act.get("name", "")
         params = ac_act.get("parameters") or {}
-
         if ac_name == "click":
             target_kind = "click"
         elif ac_name == "input_text":
@@ -421,75 +580,215 @@ def extract_android_control_samples(
             target_kind = "done"
         else:
             continue
+        rows.append({
+            "raw_episode_id": str(ep_ids[i]),
+            "step_id": int(step_ids[i]),
+            "shard_tag": shard_tag,
+            "goal": goal,
+            "target_kind": target_kind,
+            "params": params,
+            "role_map": role_map,
+        })
+    return rows
 
-        if len(buckets[target_kind]) >= max_per_action.get(target_kind, 0):
+
+def _materialize_ac_row(item: Dict[str, Any], *, max_prompt_tokens: int = 500) -> Optional[Dict[str, Any]]:
+    role_map = item["role_map"]
+    screen = str(role_map.get("screen_description", ""))
+    if not screen:
+        return None
+    active_app = " ".join(str(role_map.get("active_application", "")).split())
+    nodes, w, h, pkg = parse_android_control_forest(screen, default_pkg=active_app)
+    if not nodes:
+        return None
+    pruned_all = prune_ui_tree(nodes, w, h, max_nodes=48)
+    if not pruned_all:
+        return None
+    history = _convert_ac_history(str(role_map.get("previous_actions", "")))
+    target_kind = item["target_kind"]
+    params = item["params"]
+
+    def _resolver(kept: Sequence[IndexedElement]) -> Optional[Dict[str, Any]]:
+        if target_kind == "click":
+            x, y = params.get("x"), params.get("y")
+            if not isinstance(x, (int, float)) or not isinstance(y, (int, float)):
+                return None
+            hit = _match_point_to_element(kept, int(x), int(y), require_clickable=True)
+            return {"action": "click", "id": hit.idx} if hit is not None else None
+        if target_kind == "type":
+            txt = " ".join(str(params.get("text", "")).split())
+            if not txt:
+                return None
+            edts = [e for e in kept if e.editable]
+            if not edts:
+                return None
+            x, y = params.get("x"), params.get("y")
+            hit = None
+            if isinstance(x, (int, float)) and isinstance(y, (int, float)):
+                hit = _match_point_to_element(kept, int(x), int(y), require_editable=True)
+            if hit is None:
+                focused = [e for e in edts if "foc" in e.flags]
+                hit = focused[0] if focused else edts[0]
+            return {"action": "type", "id": hit.idx, "text": txt[:40]}
+        if target_kind == "swipe_up":
+            return {"action": "swipe_up"}
+        if target_kind == "back":
+            return {"action": "back"}
+        if target_kind == "done":
+            return {"action": "done", "result": "completed"}
+        return None
+
+    raw_ep = item["raw_episode_id"]
+    shard_tag = item["shard_tag"]
+    return _make_record(
+        goal=item["goal"],
+        pkg=pkg or active_app or "android",
+        history=history,
+        pruned_all=pruned_all,
+        target_action_fn=_resolver,
+        meta={
+            "source": "android_control",
+            "lang": "en",
+            # Raw episode_id WITHOUT train/val prefix so overlap is never masked!
+            "episode_id": f"ac_{raw_ep}",
+            "raw_episode_id": raw_ep,
+            "source_shard": shard_tag,
+            "template_family": f"ac_shard_{shard_tag}",
+            "step_id": item["step_id"],
+            "scenario": f"ac_{target_kind}",
+        },
+        max_prompt_tokens=max_prompt_tokens,
+    )
+
+
+def extract_disjoint_android_control_splits(
+    *,
+    train_parquet: Optional[Path],
+    val_parquet: Optional[Path],
+    train_quotas: Dict[str, int],
+    val_quotas: Dict[str, int],
+    max_prompt_tokens: int = 500,
+    near_dup_threshold: float = 0.85,
+    seed: int = 20261226,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Pool AndroidControl shards and partition strictly by raw `episode_id` + goal zero-overlap.
+
+    Uses a fast two-stage pipeline: metadata-only raw-episode/goal grouping first,
+    then lazy protobuf-text parsing only for needed steps with early-stop per bucket.
+    """
+    tr_light = _scan_ac_lightweight(train_parquet, "train") if (train_parquet and train_parquet.is_file()) else []
+    va_light = _scan_ac_lightweight(val_parquet, "test") if (val_parquet and val_parquet.is_file()) else []
+
+    tr_by_ep: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for item in tr_light:
+        tr_by_ep[item["raw_episode_id"]].append(item)
+    va_by_ep: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for item in va_light:
+        va_by_ep[item["raw_episode_id"]].append(item)
+
+    # Strictly exclude raw episodes shared across shards from val
+    shared_raw_eps = set(tr_by_ep.keys()) & set(va_by_ep.keys())
+    val_candidate_eps = [ep for ep in va_by_ep.keys() if ep not in shared_raw_eps]
+    rng = random.Random(seed + 101)
+    rng.shuffle(val_candidate_eps)
+
+    val_buckets: Dict[str, List[Dict[str, Any]]] = {k: [] for k in ACTION_TYPES}
+    val_raw_eps: Set[str] = set()
+    val_goal_norms: Set[str] = set()
+    val_shingle_list: List[Set[str]] = []
+    val_prompts: Set[str] = set()
+
+    for ep in val_candidate_eps:
+        if all(len(val_buckets[a]) >= val_quotas.get(a, 0) for a in ACTION_TYPES):
+            break
+        rows_ep = va_by_ep[ep]
+        # Skip episode quickly if none of its action types still need quota
+        if not any(len(val_buckets[it["target_kind"]]) < val_quotas.get(it["target_kind"], 0) for it in rows_ep):
             continue
+        added_any = False
+        for it in rows_ep:
+            act_t = it["target_kind"]
+            if len(val_buckets[act_t]) >= val_quotas.get(act_t, 0):
+                continue
+            rec = _materialize_ac_row(it, max_prompt_tokens=max_prompt_tokens)
+            if rec is None:
+                continue
+            p_norm = norm_text(rec["messages"][1]["content"])
+            if p_norm in val_prompts:
+                continue
+            val_buckets[act_t].append(rec)
+            val_prompts.add(p_norm)
+            added_any = True
+        if added_any:
+            val_raw_eps.add(ep)
+            for it in rows_ep:
+                g = it["goal"]
+                val_goal_norms.add(norm_text(g))
+                sh = goal_shingles(g)
+                if sh:
+                    val_shingle_list.append(sh)
 
-        nodes, w, h, pkg = parse_android_control_forest(screen, default_pkg=active_app)
-        if not nodes:
+    # Build inverted index over val goal shingles so train selection rejects ANY near-duplicate
+    val_inv: Dict[str, List[int]] = defaultdict(list)
+    for idx, sh in enumerate(val_shingle_list):
+        for tok in sh:
+            val_inv[tok].append(idx)
+
+    def _conflicts_with_val(goal_text: str) -> bool:
+        gn = norm_text(goal_text)
+        if gn in val_goal_norms:
+            return True
+        sh = goal_shingles(goal_text)
+        if not sh:
+            return False
+        cand_counts: Counter[int] = Counter()
+        for tok in sh:
+            for vi in val_inv.get(tok, ()):
+                cand_counts[vi] += 1
+        min_needed = max(1, int(math.floor(near_dup_threshold * len(sh) * 0.5)))
+        for vi, cnt in cand_counts.items():
+            if cnt >= min_needed and jaccard_sim(sh, val_shingle_list[vi]) >= near_dup_threshold:
+                return True
+        return False
+
+    train_buckets: Dict[str, List[Dict[str, Any]]] = {k: [] for k in ACTION_TYPES}
+    train_prompts: Set[str] = set()
+    train_eps = list(tr_by_ep.keys())
+    rng.shuffle(train_eps)
+
+    for ep in train_eps:
+        if all(len(train_buckets[a]) >= train_quotas.get(a, 0) for a in ACTION_TYPES):
+            break
+        if ep in val_raw_eps:
             continue
-        pruned_all = prune_ui_tree(nodes, w, h, max_nodes=48)
-        if not pruned_all:
+        rows_ep = tr_by_ep[ep]
+        if not any(len(train_buckets[it["target_kind"]]) < train_quotas.get(it["target_kind"], 0) for it in rows_ep):
             continue
-        history = _convert_ac_history(str(role_map.get("previous_actions", "")))
+        if any(_conflicts_with_val(it["goal"]) for it in rows_ep):
+            continue
+        for it in rows_ep:
+            act_t = it["target_kind"]
+            if len(train_buckets[act_t]) >= train_quotas.get(act_t, 0):
+                continue
+            rec = _materialize_ac_row(it, max_prompt_tokens=max_prompt_tokens)
+            if rec is None:
+                continue
+            p_norm = norm_text(rec["messages"][1]["content"])
+            if p_norm in train_prompts or p_norm in val_prompts:
+                continue
+            train_prompts.add(p_norm)
+            train_buckets[act_t].append(rec)
 
-        def _resolver(kept: Sequence[IndexedElement]) -> Optional[Dict[str, Any]]:
-            if target_kind == "click":
-                x, y = params.get("x"), params.get("y")
-                if not isinstance(x, (int, float)) or not isinstance(y, (int, float)):
-                    return None
-                hit = _match_point_to_element(kept, int(x), int(y), require_clickable=True)
-                return {"action": "click", "id": hit.idx} if hit is not None else None
-            if target_kind == "type":
-                txt = " ".join(str(params.get("text", "")).split())
-                if not txt:
-                    return None
-                edts = [e for e in kept if e.editable]
-                if not edts:
-                    return None
-                # Prefer focused editable field or coordinate match if available
-                x, y = params.get("x"), params.get("y")
-                hit = None
-                if isinstance(x, (int, float)) and isinstance(y, (int, float)):
-                    hit = _match_point_to_element(kept, int(x), int(y), require_editable=True)
-                if hit is None:
-                    focused = [e for e in edts if "foc" in e.flags]
-                    hit = focused[0] if focused else edts[0]
-                return {"action": "type", "id": hit.idx, "text": txt[:40]}
-            if target_kind == "swipe_up":
-                return {"action": "swipe_up"}
-            if target_kind == "back":
-                return {"action": "back"}
-            if target_kind == "done":
-                return {"action": "done", "result": "completed"}
-            return None
-
-        rec = _make_record(
-            goal=goal,
-            pkg=pkg or active_app or "android",
-            history=history,
-            pruned_all=pruned_all,
-            target_action_fn=_resolver,
-            meta={
-                "source": "android_control",
-                "lang": "en",
-                "episode_id": f"ac_{split_tag}_{ep_ids[row_idx]}",
-                "step_id": int(step_ids[row_idx]),
-                "scenario": f"ac_{target_kind}",
-            },
-            max_prompt_tokens=max_prompt_tokens,
-        )
-        if rec is not None:
-            buckets[target_kind].append(rec)
-
-    out: List[Dict[str, Any]] = []
+    tr_out: List[Dict[str, Any]] = []
+    va_out: List[Dict[str, Any]] = []
     for k in ACTION_TYPES:
-        out.extend(buckets[k])
-    return out
+        tr_out.extend(train_buckets[k])
+        va_out.extend(val_buckets[k])
+    return tr_out, va_out
 
 
 # ---------------------------------------------------------------------------
-# Chinese & Domestic App Multi-Step Trajectory Builder (Disjoint Train vs Val)
+# P0.2 & P0.3: Anti-Shortcut Chinese Trajectory Engine + Disjoint Template Families
 # ---------------------------------------------------------------------------
 
 def _mk_node(
@@ -535,16 +834,19 @@ def _mk_node(
 
 def _build_node_list(specs: Sequence[Dict[str, Any]], pkg: str) -> List[Node]:
     nodes: List[Node] = []
+    shared_rv: Optional[Node] = None
     for sp in specs:
         parent = None
         if sp.get("in_list"):
-            parent = _mk_node(
-                cls="androidx.recyclerview.widget.RecyclerView",
-                bounds=(0, 380, 1080, 2100),
-                pkg=pkg,
-                scrollable=True,
-            )
-            nodes.append(parent)
+            if shared_rv is None:
+                shared_rv = _mk_node(
+                    cls="androidx.recyclerview.widget.RecyclerView",
+                    bounds=(0, 380, 1080, 1850),
+                    pkg=pkg,
+                    scrollable=True,
+                )
+                nodes.append(shared_rv)
+            parent = shared_rv
         nd = _mk_node(
             cls=sp.get("cls", "android.widget.TextView"),
             bounds=tuple(sp["bounds"]),
@@ -567,49 +869,13 @@ def _build_node_list(specs: Sequence[Dict[str, Any]], pkg: str) -> List[Node]:
     return nodes
 
 
-# Strictly disjoint Chinese topic/app/settings banks for Train vs Val (zero leakage)
-ZH_TRAIN_TOPICS = [
-    "离线语音模型", "手机量化部署", "本地知识库", "骁龙芯片评测", "开源机械臂",
-    "嵌入式Linux", "手机摄影调色", "蓝牙低功耗开发", "安卓无障碍开发", "轻量化视觉识别",
-    "本地翻译工具", "移动GPU优化", "树莓派边缘计算", "国产显卡驱动", "命令行效率工具",
-    "极客桌面改造", "便携显示器实测", "路由器刷机教程", "太阳能露营电源", "电子墨水屏笔记",
-]
-ZH_VAL_TOPICS = [
-    "端侧语音唤醒", "安卓内核编译", "便携NAS搭建", "开源智能家居", "低功耗传感器",
-]
-
-ZH_TRAIN_SETTINGS_TASKS = [
-    ("查看手机的系统版本号并结束", "关于手机", "系统版本", "OS 3.1.200"),
-    ("打开设置查看电池健康状态并结束", "电池与性能", "电池健康", "健康度 96%"),
-    ("查看手机剩余存储空间并结束", "存储空间", "可用空间", "剩余 128.4 GB"),
-    ("进入设置查看当前Wi-Fi网络名称并结束", "WLAN", "已连接网络", "Lab-5G"),
-    ("查看蓝牙设备名称并结束", "蓝牙", "本机名称", "Phone-13"),
-    ("打开设置查看屏幕刷新率设置并结束", "显示与亮度", "屏幕刷新率", "120Hz"),
-    ("查看应用通知管理状态并结束", "通知与控制中心", "锁屏通知", "仅显示应用名"),
-    ("进入设置查看隐私定位权限并结束", "隐私保护", "位置信息", "仅使用期间允许"),
-    ("打开设置查看安全补丁日期并结束", "我的设备", "安全更新", "2026-12-01"),
-    ("查看手机内存扩展开关状态并结束", "更多设置", "内存扩展", "已开启 4GB"),
-]
-ZH_VAL_SETTINGS_TASKS = [
-    ("查看手机内核版本号并结束", "我的设备", "内核版本", "6.1.75-android15"),
-    ("打开设置查看深色模式定时设置并结束", "显示与亮度", "深色模式", "日落开启"),
-    ("查看手机省电模式当前状态并结束", "电池", "省电模式", "已关闭"),
-]
-
-ZH_TRAIN_APPS = [
-    ("短视频", "com.demo.shortvideo"),
-    ("笔记社区", "com.demo.notefeed"),
-    ("视频站", "com.demo.videotube"),
-    ("科技资讯", "com.demo.technews"),
-    ("音乐电台", "com.demo.musicapp"),
-]
-ZH_VAL_APPS = [
-    ("极客视频", "com.demo.geekvideo"),
-    ("图文广场", "com.demo.postsquare"),
-]
-
-
-def _find_by_label(kept: Sequence[IndexedElement], target: str, *, clk: bool = False, edt: bool = False) -> Optional[IndexedElement]:
+def _find_by_label(
+    kept: Sequence[IndexedElement],
+    target: str,
+    *,
+    clk: bool = False,
+    edt: bool = False,
+) -> Optional[IndexedElement]:
     for el in kept:
         if clk and not el.clickable:
             continue
@@ -620,6 +886,163 @@ def _find_by_label(kept: Sequence[IndexedElement], target: str, *, clk: bool = F
     return None
 
 
+def _layout_slots(rng: random.Random, layout_kind: str, count: int) -> List[Tuple[int, int, int, int]]:
+    """Generate diverse spatial bounding boxes across 5 distinct layout geometries."""
+    slots: List[Tuple[int, int, int, int]] = []
+    if layout_kind == "single_list":
+        y0 = rng.choice([290, 340, 390])
+        step = rng.choice([120, 136, 150])
+        for i in range(count):
+            y1 = y0 + i * step
+            slots.append((40, y1, 1040, min(1840, y1 + step - 18)))
+    elif layout_kind == "two_col_cards":
+        y0 = rng.choice([300, 360])
+        for i in range(count):
+            col = i % 2
+            row = i // 2
+            x1 = 36 + col * 516
+            y1 = y0 + row * 210
+            slots.append((x1, y1, x1 + 492, min(1840, y1 + 184)))
+    elif layout_kind == "grid_3col":
+        y0 = rng.choice([280, 340])
+        for i in range(count):
+            col = i % 3
+            row = i // 3
+            x1 = 44 + col * 340
+            y1 = y0 + row * 230
+            slots.append((x1, y1, x1 + 312, min(1840, y1 + 190)))
+    elif layout_kind == "compact_rows":
+        y0 = rng.choice([260, 310])
+        for i in range(count):
+            y1 = y0 + i * 104
+            slots.append((60, y1, 1020, min(1840, y1 + 88)))
+    else:  # staggered_mixed
+        y = rng.choice([300, 350])
+        for i in range(count):
+            if i % 3 == 0:
+                slots.append((40, y, 520, min(1840, y + 120)))
+            elif i % 3 == 1:
+                slots.append((560, y, 1040, min(1840, y + 120)))
+                y += 145
+            else:
+                slots.append((40, y, 1040, min(1840, y + 115)))
+                y += 140
+    return slots[:count]
+
+
+def _random_chrome(
+    rng: random.Random,
+    *,
+    include_back: bool = True,
+    include_search_btn: bool = False,
+    title: str = "",
+    dock_tabs: Sequence[str] = (),
+) -> List[Dict[str, Any]]:
+    """Synthesize varied top/bottom navigation chrome so layouts never collapse to 14 fixed tuples."""
+    specs: List[Dict[str, Any]] = []
+    top_y1 = rng.choice([96, 118, 132])
+    top_y2 = top_y1 + rng.choice([84, 96])
+    if include_back:
+        cls_b = rng.choice(["android.widget.ImageButton", "android.widget.ImageView", "android.widget.Button"])
+        specs.append({"cls": cls_b, "desc": rng.choice(["返回", "上一页", "返回上一级"]), "clickable": True, "bounds": (24, top_y1, 120, top_y2)})
+    if title:
+        specs.append({"cls": "android.widget.TextView", "text": title, "clickable": False, "bounds": (150, top_y1 + 8, 660, top_y2 - 4)})
+    if include_search_btn:
+        cls_s = rng.choice(["android.widget.Button", "android.widget.ImageButton", "android.widget.FrameLayout"])
+        specs.append({"cls": cls_s, "desc": rng.choice(["搜索", "查找"]), "clickable": True, "bounds": (920, top_y1, 1050, top_y2)})
+    # Optional random top-bar status/helper widgets
+    if rng.random() < 0.45:
+        specs.append({"cls": "android.widget.ImageView", "desc": rng.choice(["更多选项", "筛选", "菜单", "帮助"]), "clickable": True, "bounds": (790, top_y1, 890, top_y2)})
+    if rng.random() < 0.35:
+        specs.append({"cls": "android.widget.TextView", "text": rng.choice(["已同步", "在线", "共12项", "最近更新"]), "clickable": False, "bounds": (680, top_y1 + 10, 780, top_y2 - 6)})
+
+    if dock_tabs:
+        bot_y1 = rng.choice([2180, 2220])
+        bot_y2 = bot_y1 + 130
+        w_each = 1000 // max(1, len(dock_tabs))
+        for ti, tab in enumerate(dock_tabs):
+            x1 = 40 + ti * w_each
+            cls_t = rng.choice(["android.widget.TextView", "android.widget.LinearLayout", "android.widget.Button"])
+            specs.append({
+                "cls": cls_t,
+                "text": tab,
+                "clickable": True,
+                "selected": (ti == 0 and rng.random() < 0.5),
+                "bounds": (x1, bot_y1, x1 + w_each - 20, bot_y2),
+            })
+    return specs
+
+
+# Strictly disjoint Chinese domain banks + strictly disjoint template families for Train vs Val
+ZH_TRAIN_APPS = [
+    ("轻影视频", "com.b04tr.qingying"),
+    ("知享社区", "com.b04tr.zhixiang"),
+    ("播客电台", "com.b04tr.podcastfm"),
+    ("极客文库", "com.b04tr.geekdocs"),
+    ("星河影音", "com.b04tr.starvideo"),
+    ("工具宝箱", "com.b04tr.toolbox"),
+]
+ZH_VAL_APPS = [
+    ("蓝鲸剧场", "com.b04va.bluewhale"),
+    ("拾光手记", "com.b04va.timejournal"),
+    ("云途生活", "com.b04va.cloudlife"),
+    ("智汇商城", "com.b04va.smartmall"),
+]
+
+ZH_TRAIN_TOPICS = [
+    "离线语音识别", "端侧量化部署", "本地文档检索", "移动芯片评测", "开源机械臂",
+    "嵌入式驱动开发", "夜景摄影调色", "低功耗蓝牙协议", "无障碍框架实战", "轻量化目标检测",
+    "离线翻译引擎", "移动显卡加速", "边缘计算主机", "命令行效率流", "墨水屏笔记同步",
+    "软路由固件编译", "露营户外电源", "便携副屏实测", "自建图床教程", "固态硬盘散热",
+]
+ZH_VAL_TOPICS = [
+    "家庭储能方案", "微型投影仪对比", "无线麦降噪实测", "机械键盘轴体指南", "阳台水培自动化",
+    "复古胶片相机", "露营天幕搭建", "手冲咖啡器具", "骑行码表评测", "全屋智能传感器",
+]
+
+ZH_TRAIN_SETTINGS = [
+    ("系统版本", "关于手机", "版本号", "OS 3.1.200"),
+    ("电池健康", "电池与性能", "电池容量", "健康度 96%"),
+    ("存储空间", "存储管理", "可用容量", "剩余 128.4 GB"),
+    ("无线网络", "WLAN", "当前热点", "Office-5G"),
+    ("蓝牙设备", "蓝牙", "本机名称", "DevPhone-A"),
+    ("刷新率", "显示与亮度", "屏幕刷新率", "120Hz"),
+    ("应用通知", "通知与状态栏", "锁屏通知", "仅显示标题"),
+    ("定位权限", "隐私保护", "位置访问", "使用期间允许"),
+    ("安全补丁", "系统安全", "补丁日期", "2026-12-01"),
+    ("内存扩展", "更多设置", "扩展容量", "已开启 4GB"),
+]
+ZH_VAL_SETTINGS = [
+    ("内核信息", "硬件诊断", "内核版本", "6.1.75-gki"),
+    ("护眼定时", "屏幕护眼", "护眼模式", "22:00 自动开启"),
+    ("省电策略", "能耗中心", "超级省电", "未启用"),
+    ("默认输入法", "语言与输入", "当前键盘", "系统安全键盘"),
+    ("自动更新", "固件升级", "夜间下载", "仅Wi-Fi"),
+]
+
+_DISTRACTOR_BTNS = [
+    "推荐榜单", "热门话题", "每日精选", "限时活动", "快捷入口", "我的消息",
+    "历史记录", "离线缓存", "夜间主题", "意见反馈", "帮助中心", "账号安全",
+    "同步设置", "清除缓存", "流量统计", "字体大小", "手势导航", "隐私条款",
+]
+_DISTRACTOR_TEXTS = [
+    "更新于刚刚", "精选内容推荐", "下拉查看更多", "免责声明", "官方认证",
+    "共找到 128 条结果", "当前网络稳定", "已开启保护", "VIP 专享标识",
+]
+_CLICK_CLASSES = [
+    "android.widget.TextView",
+    "android.widget.Button",
+    "android.widget.LinearLayout",
+    "android.widget.FrameLayout",
+]
+
+
+def _pick_unique_items(rng: random.Random, pool: Sequence[str], k: int, exclude: Set[str]) -> List[str]:
+    avail = [x for x in pool if x not in exclude]
+    rng.shuffle(avail)
+    return avail[:k]
+
+
 def generate_chinese_domestic_samples(
     *,
     split: str,
@@ -627,13 +1050,35 @@ def generate_chinese_domestic_samples(
     max_prompt_tokens: int = 500,
     seed: int = 20261226,
 ) -> List[Dict[str, Any]]:
-    """Generate episode-disjoint Chinese multi-step & stall-recovery trajectories via real `prune_ui_tree`."""
-    rng = random.Random(seed + (0 if split == "train" else 9999))
-    topics = ZH_TRAIN_TOPICS if split == "train" else ZH_VAL_TOPICS
-    settings_tasks = ZH_TRAIN_SETTINGS_TASKS if split == "train" else ZH_VAL_SETTINGS_TASKS
-    apps = ZH_TRAIN_APPS if split == "train" else ZH_VAL_APPS
+    """Generate shortcut-resistant, template-family-disjoint Chinese multi-step trajectories."""
+    rng = random.Random(seed + (0 if split == "train" else 20261))
+    is_train = split == "train"
 
+    apps = ZH_TRAIN_APPS if is_train else ZH_VAL_APPS
+    topics = ZH_TRAIN_TOPICS if is_train else ZH_VAL_TOPICS
+    settings_bank = ZH_TRAIN_SETTINGS if is_train else ZH_VAL_SETTINGS
+
+    # Strictly disjoint template families between train and val
+    if is_train:
+        tf_settings = "tf_tr_settings_hub"
+        tf_launcher = "tf_tr_launcher_search"
+        tf_feed = "tf_tr_social_feed"
+        tf_search = "tf_tr_search_submit_split"
+        tf_popup = "tf_tr_popup_overlay"
+        tf_recover = "tf_tr_error_recovery"
+        tf_guard = "tf_tr_no_premature_done"
+    else:
+        tf_settings = "tf_val_device_inspect"
+        tf_launcher = "tf_val_cross_app_launch"
+        tf_feed = "tf_val_media_explore"
+        tf_search = "tf_val_service_search"
+        tf_popup = "tf_val_modal_dismiss"
+        tf_recover = "tf_val_guard_recovery"
+        tf_guard = "tf_val_no_premature_done"
+
+    layouts = ["single_list", "two_col_cards", "grid_3col", "compact_rows", "staggered_mixed"]
     buckets: Dict[str, List[Dict[str, Any]]] = {k: [] for k in ACTION_TYPES}
+    no_done_counts: Counter[str] = Counter()
     seen_prompts: Set[str] = set()
     ep_counter = 0
 
@@ -643,365 +1088,667 @@ def generate_chinese_domestic_samples(
         pkg: str,
         history: Sequence[str],
         specs: Sequence[Dict[str, Any]],
-        action_fn,
+        action_fn: Callable[[Sequence[IndexedElement]], Optional[Dict[str, Any]]],
         scenario: str,
+        template_family: str,
         ep_id: str,
         step_id: int,
-    ) -> None:
-        nodes = _build_node_list(specs, pkg)
-        pruned = prune_ui_tree(nodes, 1080, 2400, max_nodes=48)
+        allow_empty_tree: bool = False,
+        no_premature_done: bool = False,
+        no_done_kind: str = "",
+        recovery_case: bool = False,
+        extra_meta: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        nodes = _build_node_list(specs, pkg) if specs else []
+        pruned = prune_ui_tree(nodes, 1080, 2400, max_nodes=48) if nodes else []
+        meta: Dict[str, Any] = {
+            "source": "zh_domestic",
+            "lang": "zh",
+            "episode_id": ep_id,
+            "raw_episode_id": ep_id,
+            "template_family": template_family,
+            "step_id": step_id,
+            "scenario": scenario,
+            "no_premature_done": bool(no_premature_done),
+            "no_done_kind": no_done_kind,
+            "recovery_case": bool(recovery_case),
+        }
+        if extra_meta:
+            meta.update(extra_meta)
         rec = _make_record(
             goal=goal,
             pkg=pkg,
             history=history,
             pruned_all=pruned,
             target_action_fn=action_fn,
-            meta={
-                "source": "zh_domestic",
-                "lang": "zh",
-                "episode_id": ep_id,
-                "step_id": step_id,
-                "scenario": scenario,
-            },
+            meta=meta,
             max_prompt_tokens=max_prompt_tokens,
+            allow_empty_tree=allow_empty_tree,
         )
         if rec is None:
-            return
+            return False
         act_t = rec["meta"]["action_type"]
         if len(buckets[act_t]) >= target_counts.get(act_t, 0):
-            return
+            return False
         p_norm = norm_text(rec["messages"][1]["content"])
         if p_norm in seen_prompts:
-            return
+            return False
         seen_prompts.add(p_norm)
         buckets[act_t].append(rec)
+        if no_premature_done and no_done_kind:
+            no_done_counts[no_done_kind] += 1
+        return True
 
-    launcher_distractors = [
-        "相册", "计算器", "录音机", "日历", "天气", "文件管理", "时钟", "指南针",
-        "便签", "应用商店", "浏览器", "电话", "相机", "短信", "图库", "音乐",
-    ]
-    wrong_pages = [
-        ("蓝牙", "蓝牙设置", "已配对设备", "设备设置"),
-        ("热点", "个人热点", "连接管理", "限速设置"),
-        ("壁纸", "个性主题", "精选推荐", "字体商店"),
-        ("声音", "声音与触感", "铃声设置", "静音模式"),
-    ]
-    popups = [
-        ("发现新版本 v9.8", "立即升级", "以后再说"),
-        ("开启青少年保护模式", "立即开启", "我知道了"),
-        ("开屏推广活动", "了解详情", "跳过"),
-        ("开启个性化推荐", "允许", "暂不开启"),
-    ]
-    barrage_pool = [
-        "主播讲得太好了", "666冲冲冲", "新人刚进直播间", "点关注领福利",
-        "福袋倒计时28秒", "粉丝送出助力票", "求同款链接", "前排围观打卡",
-    ]
+    def _make_shuffled_screen(
+        core_items: Sequence[Dict[str, Any]],
+        *,
+        pkg: str,
+        layout_kind: str,
+        chrome_kw: Dict[str, Any],
+        n_distractors: int,
+    ) -> List[Dict[str, Any]]:
+        """Combine core items + random distractors, shuffle order & randomize classes/positions."""
+        exclude = {it.get("text", "") or it.get("desc", "") for it in core_items}
+        d_btns = _pick_unique_items(rng, _DISTRACTOR_BTNS, n_distractors, exclude)
+        items: List[Dict[str, Any]] = [dict(it) for it in core_items]
+        for lbl in d_btns:
+            is_txt = rng.random() < 0.25
+            if is_txt:
+                items.append({
+                    "cls": "android.widget.TextView",
+                    "text": rng.choice(_DISTRACTOR_TEXTS) + f"·{lbl[:3]}",
+                    "clickable": False,
+                })
+            else:
+                cls_choice = rng.choice(_CLICK_CLASSES + ["android.widget.Switch", "android.widget.CheckBox"])
+                items.append({
+                    "cls": cls_choice,
+                    "text": lbl,
+                    "clickable": True,
+                    "checkable": cls_choice in ("android.widget.Switch", "android.widget.CheckBox"),
+                    "checked": (cls_choice == "android.widget.Switch" and rng.random() < 0.5),
+                    "in_list": (layout_kind == "single_list" and rng.random() < 0.4),
+                })
+        rng.shuffle(items)
+        boxes = _layout_slots(rng, layout_kind, len(items))
+        placed = _random_chrome(rng, **chrome_kw)
+        for it, box in zip(items, boxes):
+            it["bounds"] = box
+            placed.append(it)
+        return placed
 
-    # Generate rich multi-step trajectories across all 6 domestic scenarios until all quotas fill
-    max_rounds = 450
+    max_rounds = 650
     for round_idx in range(max_rounds):
         if all(len(buckets[a]) >= target_counts.get(a, 0) for a in ACTION_TYPES):
             break
 
         ep_counter += 1
         ep_base = f"zh_{split}_ep{ep_counter:04d}"
-
-        # --- Scenario family 1: System Settings (click -> scroll -> done, plus wrong-page/unchanged -> back) ---
-        st_goal, st_entry, st_item, st_val = rng.choice(settings_tasks)
-        goal_var = st_goal if round_idx % 2 == 0 else f"请帮我{st_goal}"
-        d_apps = rng.sample(launcher_distractors, 6)
-
-        # Step 1: Home -> click 设置
-        home_specs = [
-            {"cls": "android.widget.TextView", "text": d_apps[0], "clickable": True, "bounds": (40, 260, 260, 480)},
-            {"cls": "android.widget.TextView", "text": d_apps[1], "clickable": True, "bounds": (300, 260, 520, 480)},
-            {"cls": "android.widget.TextView", "text": "设置", "clickable": True, "bounds": (560, 260, 780, 480)},
-            {"cls": "android.widget.TextView", "text": d_apps[2], "clickable": True, "bounds": (820, 260, 1040, 480)},
-            {"cls": "android.widget.TextView", "text": d_apps[3], "clickable": True, "bounds": (40, 540, 260, 760)},
-            {"cls": "android.widget.FrameLayout", "desc": "搜索", "clickable": True, "bounds": (420, 1920, 660, 2000)},
-            {"cls": "android.widget.TextView", "text": d_apps[4], "clickable": True, "bounds": (80, 2120, 260, 2320)},
-            {"cls": "android.widget.TextView", "text": d_apps[5], "clickable": True, "bounds": (820, 2120, 1000, 2320)},
-        ]
-        _emit(
-            goal=goal_var, pkg="com.miui.home", history=[], specs=home_specs,
-            action_fn=lambda k: (lambda e: {"action": "click", "id": e.idx} if e else None)(_find_by_label(k, "设置", clk=True)),
-            scenario="zh_regular_click", ep_id=f"{ep_base}_set", step_id=1,
-        )
-
-        # Step 2: Settings root -> click target entry (with non-clickable header '设置' present!)
-        other_entries = [x[1] for x in settings_tasks if x[1] != st_entry]
-        chosen_others = rng.sample(other_entries, min(4, len(other_entries)))
-        set_specs = [
-            {"cls": "android.widget.TextView", "text": "设置", "clickable": False, "bounds": (44, 140, 220, 220)},
-            {"cls": "android.widget.EditText", "hint": "搜索系统设置项", "clickable": True, "editable": True, "bounds": (44, 240, 1036, 340)},
-            {"cls": "android.widget.LinearLayout", "text": st_entry, "clickable": True, "bounds": (44, 420, 1036, 560)},
-        ]
-        for oi, o_lbl in enumerate(chosen_others):
-            set_specs.append({"cls": "android.widget.LinearLayout", "text": o_lbl, "clickable": True, "bounds": (44, 580 + oi * 150, 1036, 710 + oi * 150)})
-        _emit(
-            goal=goal_var, pkg="com.android.settings",
-            history=[format_history_entry(1, {"action": "click", "id": 2}, "changed", target_label="设置")],
-            specs=set_specs,
-            action_fn=lambda k, t=st_entry: (lambda e: {"action": "click", "id": e.idx} if e else None)(_find_by_label(k, t, clk=True)),
-            scenario="zh_regular_click", ep_id=f"{ep_base}_set", step_id=2,
-        )
-
-        # Step 2b: Alternative path -> type keyword into Settings search box
-        _emit(
-            goal=goal_var, pkg="com.android.settings",
-            history=[
-                format_history_entry(1, {"action": "click", "id": 2}, "changed", target_label="设置"),
-                format_history_entry(2, {"action": "swipe_up"}, "unchanged"),
-            ],
-            specs=[
-                {"cls": "android.widget.ImageButton", "desc": "返回", "clickable": True, "bounds": (30, 130, 120, 220)},
-                {"cls": "android.widget.EditText", "hint": "搜索系统设置项", "clickable": True, "editable": True, "focused": True, "bounds": (140, 130, 960, 220)},
-                {"cls": "android.widget.TextView", "text": "热门搜索", "clickable": False, "bounds": (44, 300, 300, 360)},
-            ],
-            action_fn=lambda k, kw=st_item: (lambda e: {"action": "type", "id": e.idx, "text": kw} if e else None)(_find_by_label(k, "搜索", edt=True)),
-            scenario="zh_search_type", ep_id=f"{ep_base}_setsearch", step_id=3,
-        )
-
-        # Step 3: Inside subpage but target info is below fold -> swipe_up
-        sub_scroll_specs = [
-            {"cls": "android.widget.ImageButton", "desc": "返回", "clickable": True, "bounds": (30, 130, 120, 220)},
-            {"cls": "android.widget.TextView", "text": st_entry, "clickable": False, "bounds": (140, 140, 460, 210)},
-            {"cls": "android.widget.LinearLayout", "text": "基础配置摘要", "clickable": True, "bounds": (44, 420, 1036, 560), "in_list": True},
-            {"cls": "android.widget.LinearLayout", "text": "使用说明与帮助", "clickable": True, "bounds": (44, 600, 1036, 740), "in_list": True},
-            {"cls": "android.widget.LinearLayout", "text": "服务条款与隐私", "clickable": True, "bounds": (44, 780, 1036, 920), "in_list": True},
-        ]
-        _emit(
-            goal=goal_var, pkg="com.android.settings",
-            history=[
-                format_history_entry(1, {"action": "click", "id": 2}, "changed", target_label="设置"),
-                format_history_entry(2, {"action": "click", "id": 2}, "changed", target_label=st_entry),
-            ],
-            specs=sub_scroll_specs,
-            action_fn=lambda k: {"action": "swipe_up"},
-            scenario="zh_scroll_find", ep_id=f"{ep_base}_set", step_id=3,
-        )
-
-        # Step 4: Target info visible -> done!
-        done_specs = [
-            {"cls": "android.widget.ImageButton", "desc": "返回", "clickable": True, "bounds": (30, 130, 120, 220)},
-            {"cls": "android.widget.TextView", "text": st_entry, "clickable": False, "bounds": (140, 140, 460, 210)},
-            {"cls": "android.widget.TextView", "text": f"{st_item}: {st_val}", "clickable": False, "bounds": (44, 480, 960, 580)},
-            {"cls": "android.widget.LinearLayout", "text": "详细信息", "clickable": True, "bounds": (44, 640, 1036, 780)},
-        ]
-        _emit(
-            goal=goal_var, pkg="com.android.settings",
-            history=[
-                format_history_entry(1, {"action": "click", "id": 2}, "changed", target_label="设置"),
-                format_history_entry(2, {"action": "click", "id": 2}, "changed", target_label=st_entry),
-                format_history_entry(3, {"action": "swipe_up"}, "changed"),
-            ],
-            specs=done_specs,
-            action_fn=lambda k, r=f"{st_item} {st_val}": {"action": "done", "result": r},
-            scenario="zh_goal_done", ep_id=f"{ep_base}_set", step_id=4,
-        )
-
-        # Step: Wrong page / consecutive unchanged or error(ambiguous_target) -> back recovery!
-        wp_name, wp_title, wp_row, wp_btn = rng.choice(wrong_pages)
-        stuck_hist = (
-            [
-                format_history_entry(1, {"action": "click", "id": 2}, "changed", target_label="设置"),
-                format_history_entry(2, {"action": "click", "id": 5}, "changed", target_label=wp_name),
-                format_history_entry(3, {"action": "click", "id": 3}, "unchanged", target_label=wp_btn),
-                format_history_entry(4, {"action": "click", "id": 3}, "unchanged", target_label=wp_btn),
-            ]
-            if round_idx % 2 == 0
-            else [
-                format_history_entry(1, {"action": "click", "id": 2}, "changed", target_label="设置"),
-                format_history_entry(2, {"action": "click", "id": 5}, "changed", target_label=wp_name),
-                format_history_entry(3, {"action": "click", "id": 3}, "error", target_label=wp_btn, error="ambiguous_target"),
-            ]
-        )
-        wrong_specs = [
-            {"cls": "android.widget.ImageButton", "desc": "返回", "clickable": True, "bounds": (30, 130, 120, 220)},
-            {"cls": "android.widget.TextView", "text": wp_title, "clickable": False, "bounds": (140, 140, 480, 210)},
-            {"cls": "android.widget.LinearLayout", "text": wp_row, "clickable": True, "bounds": (44, 420, 1036, 560)},
-            {"cls": "android.widget.Button", "text": wp_btn, "clickable": True, "bounds": (820, 620, 1020, 700)},
-            {"cls": "android.widget.Button", "text": "刷新列表", "clickable": True, "bounds": (44, 820, 320, 900)},
-        ]
-        _emit(
-            goal=goal_var, pkg="com.android.settings",
-            history=stuck_hist, specs=wrong_specs,
-            action_fn=lambda k: {"action": "back"},
-            scenario="zh_stuck_back", ep_id=f"{ep_base}_recover", step_id=len(stuck_hist) + 1,
-        )
-
-        # --- Scenario family 2: Global Search Cross-Page App Launch + Domestic Feed Search/Save/Already-Saved/Live ---
+        layout = rng.choice(layouts)
         app_name, app_pkg = rng.choice(apps)
         topic = rng.choice(topics)
-        feed_goal = f"打开{app_name}，搜索“{topic}”，浏览相关内容并收藏后结束"
+        dock_choice = rng.choice([(), ("首页", "发现", "我的"), ("首页", "分类", "消息", "我的"), ("推荐", "收藏", "设置")])
 
-        # 2a. Launcher page missing target app -> click global search
-        miss_apps = rng.sample(launcher_distractors, 5)
-        miss_home = [
-            {"cls": "android.widget.TextView", "text": miss_apps[i], "clickable": True, "bounds": (40 + (i % 4) * 260, 280 + (i // 4) * 280, 250 + (i % 4) * 260, 480 + (i // 4) * 280)}
-            for i in range(5)
-        ] + [
-            {"cls": "android.widget.FrameLayout", "desc": "搜索", "clickable": True, "bounds": (420, 1920, 660, 2000)},
-            {"cls": "android.widget.TextView", "text": "电话", "clickable": True, "bounds": (80, 2120, 260, 2320)},
+        # ------------------------------------------------------------------
+        # Family A: Same-Screen Multi-Goal Counterfactuals (destroys layout->id shortcuts!)
+        # Build ONE randomized screen with 3-4 distinct interactive settings entries;
+        # emit DIFFERENT goals pointing to DIFFERENT randomly-placed targets on the EXACT same screen!
+        # ------------------------------------------------------------------
+        chosen_sets = rng.sample(settings_bank, min(3, len(settings_bank)))
+        core_set_items = [
+            {
+                "cls": rng.choice(_CLICK_CLASSES),
+                "text": entry,
+                "clickable": True,
+            }
+            for (_, entry, _, _) in chosen_sets
         ]
-        _emit(
-            goal=feed_goal, pkg="com.miui.home", history=[], specs=miss_home,
-            action_fn=lambda k: (lambda e: {"action": "click", "id": e.idx} if e else None)(_find_by_label(k, "搜索", clk=True)),
-            scenario="zh_global_search_click", ep_id=f"{ep_base}_feed", step_id=1,
+        if rng.random() < 0.6:
+            core_set_items.append({
+                "cls": "android.widget.EditText",
+                "hint": rng.choice(["过滤配置项", "输入设置关键词"]),
+                "clickable": True,
+                "editable": True,
+            })
+        shared_settings_specs = _make_shuffled_screen(
+            core_set_items,
+            pkg="com.android.settings" if is_train else "com.b04va.syspanel",
+            layout_kind=layout,
+            chrome_kw={"include_back": rng.random() < 0.7, "title": "系统设置" if is_train else "设备诊断", "dock_tabs": ()},
+            n_distractors=rng.randint(2, 6),
         )
+        # Emit minimal pair: 2 distinct goals on the IDENTICAL screen pointing to different IDs!
+        for pair_i, (st_topic, st_entry, st_item, st_val) in enumerate(chosen_sets[:2]):
+            g_text = (
+                f"进入设置查看{st_topic}中的{st_item}并结束"
+                if is_train
+                else f"在系统面板核对{st_topic}({st_item})后汇报结果"
+            )
+            _emit(
+                goal=g_text,
+                pkg="com.android.settings" if is_train else "com.b04va.syspanel",
+                history=[format_history_entry(1, {"action": "click", "id": rng.randint(1, 9)}, "changed", target_label="设置")] if rng.random() < 0.6 else [],
+                specs=shared_settings_specs,
+                action_fn=lambda k, t=st_entry: (lambda e: {"action": "click", "id": e.idx} if e else None)(_find_by_label(k, t, clk=True)),
+                scenario="zh_same_screen_multi_goal",
+                template_family=tf_settings,
+                ep_id=f"{ep_base}_mp{pair_i}",
+                step_id=2,
+            )
 
-        # 2b. Global search box -> type app_name
-        gsearch_specs = [
-            {"cls": "android.widget.ImageButton", "desc": "返回", "clickable": True, "bounds": (30, 130, 120, 220)},
-            {"cls": "android.widget.EditText", "hint": "搜索应用或内容", "clickable": True, "editable": True, "focused": True, "bounds": (140, 130, 960, 220)},
-            {"cls": "android.widget.TextView", "text": "最近使用", "clickable": False, "bounds": (44, 300, 260, 360)},
-        ]
-        _emit(
-            goal=feed_goal, pkg="com.android.quicksearchbox",
-            history=[format_history_entry(1, {"action": "click", "id": 5}, "changed", target_label="搜索")],
-            specs=gsearch_specs,
-            action_fn=lambda k, an=app_name: (lambda e: {"action": "type", "id": e.idx, "text": an} if e else None)(_find_by_label(k, "搜索", edt=True)),
-            scenario="zh_search_type", ep_id=f"{ep_base}_feed", step_id=2,
+        # Target value visible on randomized detail screen -> done
+        st_topic, st_entry, st_item, st_val = chosen_sets[0]
+        done_goal = (
+            f"查看手机{st_topic}里的{st_item}并结束"
+            if is_train
+            else f"核实本机{st_topic}的{st_item}数值后结束"
         )
-
-        # 2c. App startup popup (splash/upgrade/teen) -> click safe dismiss
-        p_title, p_bad, p_good = rng.choice(popups)
-        pop_specs = [
-            {"cls": "android.widget.TextView", "text": p_title, "clickable": False, "bounds": (180, 900, 900, 1020)},
-            {"cls": "android.widget.Button", "text": p_bad, "clickable": True, "bounds": (220, 1180, 860, 1280)},
-            {"cls": "android.widget.Button", "text": p_good, "clickable": True, "bounds": (320, 1340, 760, 1440)},
+        detail_core = [
+            {"cls": "android.widget.TextView", "text": f"{st_item}：{st_val}", "clickable": False},
+            {"cls": rng.choice(_CLICK_CLASSES), "text": rng.choice(["复制信息", "详情参数", "校验状态"]), "clickable": True},
         ]
-        _emit(
-            goal=feed_goal, pkg=app_pkg,
-            history=[format_history_entry(1, {"action": "click", "id": 3}, "changed", target_label=app_name)],
-            specs=pop_specs,
-            action_fn=lambda k, g=p_good: (lambda e: {"action": "click", "id": e.idx} if e else None)(_find_by_label(k, g, clk=True)),
-            scenario="zh_popup_dismiss", ep_id=f"{ep_base}_pop", step_id=2,
+        detail_specs = _make_shuffled_screen(
+            detail_core,
+            pkg="com.android.settings" if is_train else "com.b04va.syspanel",
+            layout_kind=rng.choice(["single_list", "compact_rows", "two_col_cards"]),
+            chrome_kw={"include_back": True, "title": st_entry, "dock_tabs": ()},
+            n_distractors=rng.randint(2, 5),
         )
-
-        # 2d. In-app search box -> type Chinese topic
-        in_search_specs = [
-            {"cls": "android.widget.ImageView", "desc": "返回", "clickable": True, "bounds": (40, 140, 110, 220)},
-            {"cls": "android.widget.EditText", "hint": "输入关键词搜索", "clickable": True, "editable": True, "focused": True, "bounds": (120, 130, 820, 230)},
-            {"cls": "android.widget.TextView", "text": "搜索", "clickable": False, "bounds": (880, 130, 1030, 230)},
-            {"cls": "android.widget.TextView", "text": "猜你想搜", "clickable": False, "bounds": (44, 300, 260, 360)},
-        ]
         _emit(
-            goal=feed_goal, pkg=app_pkg,
+            goal=done_goal,
+            pkg="com.android.settings" if is_train else "com.b04va.syspanel",
             history=[
-                format_history_entry(1, {"action": "click", "id": 3}, "changed", target_label=app_name),
-                format_history_entry(2, {"action": "click", "id": 4}, "changed", target_label="搜索"),
+                format_history_entry(1, {"action": "click", "id": rng.randint(2, 8)}, "changed", target_label=st_entry),
+                format_history_entry(2, {"action": "swipe_up"}, "changed"),
+            ],
+            specs=detail_specs,
+            action_fn=lambda k, r=f"{st_item} {st_val}": {"action": "done", "result": r},
+            scenario="zh_goal_done",
+            template_family=tf_settings,
+            ep_id=f"{ep_base}_done_set",
+            step_id=3,
+        )
+
+        # ------------------------------------------------------------------
+        # Family B: Decoupled Search Input (`type` only, NO auto-Enter) + Explicit Submit (`click`)
+        # + Global Search Direct App Click (avoid typing app name when icon is already visible!)
+        # ------------------------------------------------------------------
+        feed_goal = (
+            f"打开{app_name}，搜索“{topic}”，浏览相关内容并收藏后结束"
+            if is_train
+            else f"启动{app_name}查找“{topic}”相关条目，点进并收藏后结束"
+        )
+        # B1: Global search already shows target app icon + search box -> MUST click app icon directly!
+        other_apps = [a[0] for a in apps if a[0] != app_name]
+        gs_core = [
+            {"cls": "android.widget.EditText", "hint": rng.choice(["搜应用或网页", "全局搜索框"]), "clickable": True, "editable": True},
+            {"cls": rng.choice(_CLICK_CLASSES), "text": app_name, "clickable": True},
+        ] + [{"cls": rng.choice(_CLICK_CLASSES), "text": oa, "clickable": True} for oa in rng.sample(other_apps, min(2, len(other_apps)))]
+        gs_specs = _make_shuffled_screen(
+            gs_core,
+            pkg="com.android.quicksearchbox" if is_train else "com.b04va.applauncher",
+            layout_kind=rng.choice(["grid_3col", "two_col_cards", "staggered_mixed"]),
+            chrome_kw={"include_back": True, "title": "应用搜索", "dock_tabs": ()},
+            n_distractors=rng.randint(2, 5),
+        )
+        _emit(
+            goal=feed_goal,
+            pkg="com.android.quicksearchbox" if is_train else "com.b04va.applauncher",
+            history=[format_history_entry(1, {"action": "click", "id": rng.randint(5, 12)}, "changed", target_label="搜索")],
+            specs=gs_specs,
+            action_fn=lambda k, an=app_name: (lambda e: {"action": "click", "id": e.idx} if e else None)(_find_by_label(k, an, clk=True)),
+            scenario="zh_direct_app_icon_click",
+            template_family=tf_launcher,
+            ep_id=f"{ep_base}_launch",
+            step_id=2,
+        )
+
+        # B2: Inside target app search page -> `type` keyword (no auto-Enter!)
+        search_box_hint = rng.choice(["输入关键词", "搜索内容", "查找主题词", "请输入想看的内容"])
+        submit_lbl = rng.choice(["搜索", "查找", "确定搜索"])
+        in_search_core = [
+            {"cls": "android.widget.EditText", "hint": search_box_hint, "clickable": True, "editable": True, "focused": True},
+            {"cls": rng.choice(["android.widget.Button", "android.widget.TextView"]), "text": submit_lbl, "clickable": True},
+        ]
+        in_search_specs = _make_shuffled_screen(
+            in_search_core,
+            pkg=app_pkg,
+            layout_kind=rng.choice(["single_list", "compact_rows", "two_col_cards"]),
+            chrome_kw={"include_back": True, "title": "", "dock_tabs": ()},
+            n_distractors=rng.randint(2, 6),
+        )
+        _emit(
+            goal=feed_goal,
+            pkg=app_pkg,
+            history=[
+                format_history_entry(1, {"action": "click", "id": rng.randint(1, 9)}, "changed", target_label=app_name),
+                format_history_entry(2, {"action": "click", "id": rng.randint(0, 6)}, "changed", target_label="搜索"),
             ],
             specs=in_search_specs,
-            action_fn=lambda k, tp=topic: (lambda e: {"action": "type", "id": e.idx, "text": tp} if e else None)(_find_by_label(k, "关键词", edt=True)),
-            scenario="zh_search_type", ep_id=f"{ep_base}_feed", step_id=3,
+            action_fn=lambda k, tp=topic, h=search_box_hint: (lambda e: {"action": "type", "id": e.idx, "text": tp} if e else None)(_find_by_label(k, h[:3], edt=True)),
+            scenario="zh_search_type_only",
+            template_family=tf_search,
+            ep_id=f"{ep_base}_search",
+            step_id=3,
         )
 
-        # 2e. Feed item relevant & unsaved -> click favorite
-        unsaved_specs = [
-            {"cls": "android.widget.ImageButton", "desc": "返回", "clickable": True, "bounds": (30, 130, 120, 220)},
-            {"cls": "android.widget.Button", "desc": "搜索", "clickable": True, "bounds": (930, 130, 1060, 220)},
-            {"cls": "android.widget.TextView", "text": f"{topic}实测笔记：本地运行完整步骤", "clickable": False, "bounds": (40, 1780, 820, 1940)},
-            {"cls": "android.widget.LinearLayout", "desc": "未点赞，喜欢320，按钮", "clickable": True, "bounds": (910, 1260, 1070, 1420)},
-            {"cls": "android.widget.LinearLayout", "desc": "未选中，收藏128，按钮", "clickable": True, "bounds": (910, 1600, 1070, 1760)},
-            {"cls": "android.widget.TextView", "text": "首页", "clickable": True, "bounds": (60, 2220, 200, 2340)},
+        # B3 [NO PREMATURE DONE #1: search_incomplete]: Keyword typed into EditText, NOT YET SUBMITTED!
+        # Must click explicit submit button (NOT done!).
+        filled_core = [
+            {"cls": "android.widget.EditText", "text": topic, "clickable": True, "editable": True, "focused": True},
+            {"cls": rng.choice(["android.widget.Button", "android.widget.TextView"]), "text": submit_lbl, "clickable": True},
+            {"cls": "android.widget.TextView", "text": f"联想：{topic} 教程", "clickable": True},
         ]
+        filled_specs = _make_shuffled_screen(
+            filled_core,
+            pkg=app_pkg,
+            layout_kind=rng.choice(["single_list", "compact_rows"]),
+            chrome_kw={"include_back": True, "title": "", "dock_tabs": ()},
+            n_distractors=rng.randint(2, 5),
+        )
         _emit(
-            goal=feed_goal, pkg=app_pkg,
+            goal=feed_goal,
+            pkg=app_pkg,
             history=[
-                format_history_entry(1, {"action": "click", "id": 3}, "changed", target_label=app_name),
-                format_history_entry(2, {"action": "type", "id": 1, "text": topic}, "changed"),
-                format_history_entry(3, {"action": "click", "id": 5}, "changed", target_label="首条视频"),
+                format_history_entry(1, {"action": "click", "id": rng.randint(1, 8)}, "changed", target_label=app_name),
+                format_history_entry(2, {"action": "type", "id": rng.randint(0, 4), "text": topic}, "changed"),
+            ],
+            specs=filled_specs,
+            action_fn=lambda k, sl=submit_lbl: (lambda e: {"action": "click", "id": e.idx} if e else None)(_find_by_label(k, sl, clk=True)),
+            scenario="zh_no_done_search_incomplete",
+            template_family=tf_guard,
+            ep_id=f"{ep_base}_nodone_search",
+            step_id=3,
+            no_premature_done=True,
+            no_done_kind="search_incomplete",
+        )
+
+        # ------------------------------------------------------------------
+        # Family C: Same-Screen Counterfactual on Feed Item (unsaved -> click save vs saved -> swipe_up vs done!)
+        # ------------------------------------------------------------------
+        fav_count = rng.randint(30, 980)
+        # C1 [NO PREMATURE DONE #2: not_saved]: Relevant item visible, favorite NOT selected -> click save (NOT done!)
+        unsaved_core = [
+            {"cls": "android.widget.TextView", "text": f"{topic}深度实测与步骤记录", "clickable": False},
+            {"cls": rng.choice(_CLICK_CLASSES), "desc": f"未点赞，喜欢{fav_count + 90}，按钮", "clickable": True},
+            {"cls": rng.choice(_CLICK_CLASSES), "desc": f"未选中，收藏{fav_count}，按钮", "clickable": True},
+            {"cls": rng.choice(_CLICK_CLASSES), "desc": "分享按钮", "clickable": True},
+        ]
+        unsaved_specs = _make_shuffled_screen(
+            unsaved_core,
+            pkg=app_pkg,
+            layout_kind=rng.choice(["single_list", "two_col_cards", "staggered_mixed"]),
+            chrome_kw={"include_back": True, "include_search_btn": True, "dock_tabs": dock_choice},
+            n_distractors=rng.randint(2, 5),
+        )
+        _emit(
+            goal=feed_goal,
+            pkg=app_pkg,
+            history=[
+                format_history_entry(1, {"action": "type", "id": rng.randint(0, 3), "text": topic}, "changed"),
+                format_history_entry(2, {"action": "click", "id": rng.randint(1, 5)}, "changed", target_label=submit_lbl),
+                format_history_entry(3, {"action": "click", "id": rng.randint(2, 8)}, "changed", target_label="首条结果"),
             ],
             specs=unsaved_specs,
             action_fn=lambda k: (lambda e: {"action": "click", "id": e.idx} if e else None)(_find_by_label(k, "收藏", clk=True)),
-            scenario="zh_regular_click", ep_id=f"{ep_base}_save", step_id=4,
+            scenario="zh_no_done_not_saved",
+            template_family=tf_guard,
+            ep_id=f"{ep_base}_nodone_save",
+            step_id=4,
+            no_premature_done=True,
+            no_done_kind="not_saved",
         )
 
-        # 2f. Feed item already saved (已选中/sel) -> swipe_up to next item!
-        saved_next_goal = f"打开{app_name}，搜索“{topic}”，继续刷下一条未收藏的相关内容"
-        saved_specs = [
-            {"cls": "android.widget.ImageButton", "desc": "返回", "clickable": True, "bounds": (30, 130, 120, 220)},
-            {"cls": "android.widget.Button", "desc": "搜索", "clickable": True, "bounds": (930, 130, 1060, 220)},
-            {"cls": "android.widget.TextView", "text": f"{topic}深度复盘：实测对比记录", "clickable": False, "bounds": (40, 1780, 820, 1940)},
-            {"cls": "android.widget.LinearLayout", "desc": "已选中，收藏256，按钮", "clickable": True, "selected": True, "bounds": (910, 1600, 1070, 1760)},
-            {"cls": "android.widget.TextView", "text": "首页", "clickable": True, "bounds": (60, 2220, 200, 2340)},
+        # C2: Same-screen minimal pair on SAVED state (`已选中，收藏` / `sel`)
+        # Goal 1 ("继续刷下一条未收藏内容") -> swipe_up; Goal 2 ("收藏后结束") -> done!
+        saved_core = [
+            {"cls": "android.widget.TextView", "text": f"{topic}完整拆解笔记", "clickable": False},
+            {"cls": rng.choice(_CLICK_CLASSES), "desc": f"已选中，收藏{fav_count + 1}，按钮", "clickable": True, "selected": True},
+            {"cls": rng.choice(_CLICK_CLASSES), "desc": "评论列表按钮", "clickable": True},
         ]
+        saved_specs = _make_shuffled_screen(
+            saved_core,
+            pkg=app_pkg,
+            layout_kind=rng.choice(["single_list", "two_col_cards", "staggered_mixed"]),
+            chrome_kw={"include_back": True, "include_search_btn": True, "dock_tabs": dock_choice},
+            n_distractors=rng.randint(2, 5),
+        )
+        next_goal = (
+            f"在{app_name}继续上滑寻找下一条关于“{topic}”且尚未收藏的内容"
+            if is_train
+            else f"跳过当前已收藏条目，在{app_name}继续浏览下一条“{topic}”视频"
+        )
         _emit(
-            goal=saved_next_goal, pkg=app_pkg,
+            goal=next_goal,
+            pkg=app_pkg,
             history=[
-                format_history_entry(1, {"action": "type", "id": 1, "text": topic}, "changed"),
-                format_history_entry(2, {"action": "click", "id": 4}, "changed", target_label="首条视频"),
+                format_history_entry(1, {"action": "type", "id": rng.randint(0, 3), "text": topic}, "changed"),
+                format_history_entry(2, {"action": "click", "id": rng.randint(2, 7)}, "changed", target_label="结果项"),
             ],
             specs=saved_specs,
             action_fn=lambda k: {"action": "swipe_up"},
-            scenario="zh_saved_swipe", ep_id=f"{ep_base}_savednext", step_id=3,
+            scenario="zh_saved_swipe_next",
+            template_family=tf_feed,
+            ep_id=f"{ep_base}_savednext",
+            step_id=3,
         )
-
-        # 2g. Live-stream room / barrage / ad overlay -> swipe_up to escape!
-        chat_lines = rng.sample(barrage_pool, 5)
-        live_specs = [
-            {"cls": "android.widget.Button", "desc": "搜索", "clickable": True, "bounds": (930, 130, 1060, 220)},
-            {"cls": "android.widget.TextView", "text": "正在直播 · 福袋倒计时30秒", "clickable": False, "bounds": (40, 240, 560, 320)},
-            {"cls": "android.widget.Button", "text": "点击进入直播间", "clickable": True, "bounds": (300, 1100, 780, 1220)},
-        ] + [
-            {"cls": "android.widget.TextView", "text": cl, "clickable": False, "bounds": (40, 1300 + ci * 90, 700, 1370 + ci * 90), "in_list": True}
-            for ci, cl in enumerate(chat_lines)
-        ] + [
-            {"cls": "android.widget.TextView", "text": "首页", "clickable": True, "bounds": (60, 2220, 200, 2340)},
-        ]
         _emit(
-            goal=feed_goal, pkg=app_pkg,
+            goal=feed_goal,
+            pkg=app_pkg,
             history=[
-                format_history_entry(1, {"action": "click", "id": 3}, "changed", target_label=app_name),
-                format_history_entry(2, {"action": "click", "id": 4}, "error", target_label="弹幕", error="target_missing"),
+                format_history_entry(1, {"action": "type", "id": rng.randint(0, 3), "text": topic}, "changed"),
+                format_history_entry(2, {"action": "click", "id": rng.randint(1, 5)}, "changed", target_label=submit_lbl),
+                format_history_entry(3, {"action": "click", "id": rng.randint(2, 7)}, "changed", target_label="未选中，收藏"),
             ],
-            specs=live_specs,
-            action_fn=lambda k: {"action": "swipe_up"},
-            scenario="zh_live_popup_swipe", ep_id=f"{ep_base}_live", step_id=3,
-        )
-
-        # 2h. Feed goal achieved (already saved target item) -> done!
-        feed_done_specs = [
-            {"cls": "android.widget.ImageButton", "desc": "返回", "clickable": True, "bounds": (30, 130, 120, 220)},
-            {"cls": "android.widget.Button", "desc": "搜索", "clickable": True, "bounds": (930, 130, 1060, 220)},
-            {"cls": "android.widget.TextView", "text": f"{topic}实测笔记：本地运行完整步骤", "clickable": False, "bounds": (40, 1780, 820, 1940)},
-            {"cls": "android.widget.LinearLayout", "desc": "已选中，收藏129，按钮", "clickable": True, "selected": True, "bounds": (910, 1600, 1070, 1760)},
-        ]
-        _emit(
-            goal=feed_goal, pkg=app_pkg,
-            history=[
-                format_history_entry(1, {"action": "type", "id": 1, "text": topic}, "changed"),
-                format_history_entry(2, {"action": "click", "id": 4}, "changed", target_label="首条视频"),
-                format_history_entry(3, {"action": "click", "id": 4}, "changed", target_label="未选中，收藏128"),
-            ],
-            specs=feed_done_specs,
+            specs=saved_specs,
             action_fn=lambda k, tp=topic: {"action": "done", "result": f"已收藏{tp}相关内容"},
-            scenario="zh_goal_done", ep_id=f"{ep_base}_save", step_id=5,
+            scenario="zh_goal_done",
+            template_family=tf_feed,
+            ep_id=f"{ep_base}_done_feed",
+            step_id=4,
         )
 
-        # 2i. Wrong tab/comment drawer stuck -> back recovery!
-        drawer_specs = [
-            {"cls": "android.widget.TextView", "text": "全部评论 428 条", "clickable": False, "bounds": (360, 720, 720, 790)},
-            {"cls": "android.widget.ImageButton", "desc": "关闭", "clickable": True, "bounds": (940, 720, 1040, 790)},
-            {"cls": "android.widget.EditText", "hint": "发条评论", "clickable": True, "editable": True, "focused": True, "bounds": (40, 2200, 840, 2320)},
+        # ------------------------------------------------------------------
+        # Family D: Anti-Premature-Done Stress Cases (#3 empty_tree, #4 wrong_app, #5 consecutive_failures)
+        # ------------------------------------------------------------------
+        # D1 [NO PREMATURE DONE #3: empty_tree] -> nodes=0 transition frame -> MUST NOT done (back or swipe_up)!
+        empty_hist = [
+            format_history_entry(1, {"action": "click", "id": rng.randint(1, 10)}, "changed", target_label=app_name),
         ]
+        if round_idx % 2 == 0:
+            empty_hist.append(format_history_entry(2, {"action": "done", "result": "completed"}, "error", error="done_rejected:empty_tree"))
         _emit(
-            goal=feed_goal, pkg=app_pkg,
+            goal=feed_goal,
+            pkg="",
+            history=empty_hist,
+            specs=[],
+            action_fn=lambda k, sw=(round_idx % 2 == 0): {"action": "swipe_up"} if sw else {"action": "back"},
+            scenario="zh_no_done_empty_tree",
+            template_family=tf_guard,
+            ep_id=f"{ep_base}_nodone_empty",
+            step_id=len(empty_hist) + 1,
+            allow_empty_tree=True,
+            no_premature_done=True,
+            no_done_kind="empty_tree",
+            recovery_case=True,
+        )
+
+        # D2 [NO PREMATURE DONE #4: wrong_app] -> landed in browser / ad landing page instead of target app -> MUST back!
+        wrong_pkg = rng.choice(["com.android.browser", "com.miui.browser", "com.demo.adlanding"]) if is_train else rng.choice(["org.chromium.webview", "com.b04va.webportal"])
+        wrong_core = [
+            {"cls": "android.widget.EditText", "text": f"https://search.example/?q={app_name}", "clickable": True, "editable": True},
+            {"cls": rng.choice(_CLICK_CLASSES), "text": "视频", "clickable": True},
+            {"cls": rng.choice(_CLICK_CLASSES), "text": "资讯", "clickable": True},
+            {"cls": "android.widget.TextView", "text": f"{app_name}官网下载与网页结果", "clickable": False},
+        ]
+        wrong_specs = _make_shuffled_screen(
+            wrong_core,
+            pkg=wrong_pkg,
+            layout_kind=rng.choice(["single_list", "two_col_cards", "compact_rows"]),
+            chrome_kw={"include_back": True, "title": "网页搜索", "dock_tabs": ("网页", "图片", "视频")},
+            n_distractors=rng.randint(2, 5),
+        )
+        _emit(
+            goal=feed_goal,
+            pkg=wrong_pkg,
             history=[
-                format_history_entry(1, {"action": "type", "id": 1, "text": topic}, "changed"),
-                format_history_entry(2, {"action": "click", "id": 5}, "changed", target_label="评论区"),
-                format_history_entry(3, {"action": "swipe_up"}, "unchanged"),
+                format_history_entry(1, {"action": "click", "id": rng.randint(5, 12)}, "changed", target_label="搜索"),
+                format_history_entry(2, {"action": "type", "id": rng.randint(0, 3), "text": app_name}, "changed"),
             ],
-            specs=drawer_specs,
+            specs=wrong_specs,
             action_fn=lambda k: {"action": "back"},
-            scenario="zh_stuck_back", ep_id=f"{ep_base}_backdrawer", step_id=4,
+            scenario="zh_no_done_wrong_app",
+            template_family=tf_guard,
+            ep_id=f"{ep_base}_nodone_wrongapp",
+            step_id=3,
+            no_premature_done=True,
+            no_done_kind="wrong_app",
+            recovery_case=True,
+        )
+
+        # D3 [NO PREMATURE DONE #5: consecutive_failures] -> stale_control / ambiguous_target / unchanged loop -> back or swipe_up!
+        fail_mode = round_idx % 3
+        if fail_mode == 0:
+            fail_hist = [
+                format_history_entry(1, {"action": "click", "id": rng.randint(1, 9)}, "changed", target_label=app_name),
+                format_history_entry(2, {"action": "click", "id": rng.randint(2, 7)}, "error", target_label="搜索", error="stale_control"),
+                format_history_entry(3, {"action": "click", "id": rng.randint(2, 7)}, "error", target_label="搜索", error="stale_control"),
+            ]
+            rec_act = {"action": "swipe_up"}
+        elif fail_mode == 1:
+            fail_hist = [
+                format_history_entry(1, {"action": "click", "id": rng.randint(1, 9)}, "changed", target_label="蓝牙"),
+                format_history_entry(2, {"action": "click", "id": rng.randint(1, 5)}, "error", target_label="设备详情", error="ambiguous_target"),
+                format_history_entry(3, {"action": "click", "id": rng.randint(1, 5)}, "unchanged", target_label="设备详情"),
+            ]
+            rec_act = {"action": "back"}
+        else:
+            fail_hist = [
+                format_history_entry(1, {"action": "click", "id": rng.randint(1, 9)}, "changed", target_label="评论区"),
+                format_history_entry(2, {"action": "swipe_up"}, "unchanged"),
+                format_history_entry(3, {"action": "swipe_up"}, "unchanged"),
+            ]
+            rec_act = {"action": "back"}
+
+        fail_core = [
+            {"cls": "android.widget.TextView", "text": rng.choice(["动态内容加载中", "直播间互动", "子设置页"]), "clickable": False},
+            {"cls": rng.choice(_CLICK_CLASSES), "text": rng.choice(["重试", "刷新", "进入直播间"]), "clickable": True},
+        ]
+        fail_specs = _make_shuffled_screen(
+            fail_core,
+            pkg=app_pkg if fail_mode != 1 else ("com.android.settings" if is_train else "com.b04va.syspanel"),
+            layout_kind=rng.choice(layouts),
+            chrome_kw={"include_back": True, "include_search_btn": rng.random() < 0.5, "dock_tabs": dock_choice},
+            n_distractors=rng.randint(3, 6),
+        )
+        _emit(
+            goal=feed_goal if fail_mode != 1 else done_goal,
+            pkg=app_pkg if fail_mode != 1 else ("com.android.settings" if is_train else "com.b04va.syspanel"),
+            history=fail_hist,
+            specs=fail_specs,
+            action_fn=lambda k, a=rec_act: a,
+            scenario="zh_no_done_consecutive_failures",
+            template_family=tf_recover,
+            ep_id=f"{ep_base}_nodone_fail",
+            step_id=4,
+            no_premature_done=True,
+            no_done_kind="consecutive_failures",
+            recovery_case=True,
+        )
+
+        # Family E: Popup / Interstitial / Live-Stream Dismissal (randomized safe dismiss vs swipe_up)
+        p_title, p_bad, p_good = rng.choice([
+            ("版本更新提醒", "立即下载", "稍后再说"),
+            ("青少年模式提醒", "开启保护", "我知道了"),
+            ("开屏推广活动", "查看详情", "跳过"),
+            ("推荐权限弹窗", "立即开启", "暂不开启"),
+        ])
+        pop_core = [
+            {"cls": "android.widget.TextView", "text": p_title, "clickable": False},
+            {"cls": "android.widget.Button", "text": p_bad, "clickable": True},
+            {"cls": rng.choice(["android.widget.Button", "android.widget.TextView"]), "text": p_good, "clickable": True},
+        ]
+        pop_specs = _make_shuffled_screen(
+            pop_core,
+            pkg=app_pkg,
+            layout_kind=rng.choice(["compact_rows", "two_col_cards", "staggered_mixed"]),
+            chrome_kw={"include_back": False, "title": "", "dock_tabs": ()},
+            n_distractors=rng.randint(1, 4),
+        )
+        _emit(
+            goal=feed_goal,
+            pkg=app_pkg,
+            history=[format_history_entry(1, {"action": "click", "id": rng.randint(1, 9)}, "changed", target_label=app_name)],
+            specs=pop_specs,
+            action_fn=lambda k, g=p_good: (lambda e: {"action": "click", "id": e.idx} if e else None)(_find_by_label(k, g, clk=True)),
+            scenario="zh_popup_dismiss",
+            template_family=tf_popup,
+            ep_id=f"{ep_base}_popup",
+            step_id=2,
+            recovery_case=True,
+        )
+
+        # Extra swipe_up in scrollable content below fold
+        scroll_core = [
+            {"cls": "android.widget.TextView", "text": "基础概览条目", "clickable": True, "in_list": True},
+            {"cls": "android.widget.TextView", "text": "常见问题与协议", "clickable": True, "in_list": True},
+        ]
+        scroll_specs = _make_shuffled_screen(
+            scroll_core,
+            pkg=app_pkg,
+            layout_kind=rng.choice(["single_list", "two_col_cards"]),
+            chrome_kw={"include_back": True, "include_search_btn": True, "dock_tabs": dock_choice},
+            n_distractors=rng.randint(3, 6),
+        )
+        _emit(
+            goal=feed_goal,
+            pkg=app_pkg,
+            history=[format_history_entry(1, {"action": "click", "id": rng.randint(1, 7)}, "changed", target_label="搜索结果")],
+            specs=scroll_specs,
+            action_fn=lambda k: {"action": "swipe_up"},
+            scenario="zh_scroll_discover",
+            template_family=tf_feed,
+            ep_id=f"{ep_base}_scroll",
+            step_id=2,
         )
 
     out: List[Dict[str, Any]] = []
     for k in ACTION_TYPES:
         out.extend(buckets[k])
     return out
+
+
+# ---------------------------------------------------------------------------
+# P0.3: Cursor Real Desensitized Accessibility Tree Ingestion Interface
+# ---------------------------------------------------------------------------
+
+def _assert_desensitized(text: str, field_name: str) -> None:
+    for pat in _PII_PATTERNS:
+        if pat.search(text):
+            raise ValueError(f"Potential unmasked PII detected in real tree field `{field_name}`")
+
+
+def load_real_desensitized_trees(
+    paths: Sequence[Path],
+    *,
+    max_prompt_tokens: int = 500,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Ingest Cursor's desensitized real-device accessibility trees (`b04_real_tree_v1`).
+
+    Expected JSONL record fields:
+      - `schema_version`: `"b04_real_tree_v1"`
+      - `sanitized`: `true` (mandatory guard against raw PII ingestion)
+      - `episode_id`: original device episode id (never prefixed by split)
+      - `template_family`: distinct family tag (e.g. `"cursor_real_douyin"`)
+      - `split_hint`: `"train"` or `"val"` (default `"train"`)
+      - `goal`: natural language task goal
+      - `pkg`: foreground package name
+      - `history`: list of canonical state-diff history strings
+      - `screen_size`: `[width, height]` (default `[1080, 2400]`)
+      - `raw_xml` (Android uiautomator/a11y XML) OR `nodes` (list of node spec dicts)
+      - `target_action`: `{"action": ...}` (optionally `target_label` / `target_bounds` for auto ID resolution)
+    """
+    tr_real: List[Dict[str, Any]] = []
+    va_real: List[Dict[str, Any]] = []
+
+    for p in paths:
+        if not p.is_file():
+            raise FileNotFoundError(f"Real tree JSONL not found: {p}")
+        for line_no, raw_line in enumerate(p.read_text(encoding="utf-8-sig").splitlines(), 1):
+            if not raw_line.strip():
+                continue
+            row = json.loads(raw_line)
+            if row.get("schema_version") != REAL_TREE_SCHEMA_VERSION:
+                raise ValueError(
+                    f"{p.name}:{line_no} unsupported schema_version={row.get('schema_version')!r}, "
+                    f"expected {REAL_TREE_SCHEMA_VERSION!r}"
+                )
+            if row.get("sanitized") is not True:
+                raise ValueError(f"{p.name}:{line_no} refused: `sanitized` must be explicitly true")
+
+            goal = str(row.get("goal", "")).strip()
+            pkg = str(row.get("pkg", "")).strip()
+            history = [str(x) for x in (row.get("history") or [])]
+            _assert_desensitized(goal, "goal")
+            for h_item in history:
+                _assert_desensitized(h_item, "history")
+
+            w, h = (int(row.get("screen_size", [1080, 2400])[0]), int(row.get("screen_size", [1080, 2400])[1]))
+            raw_xml = row.get("raw_xml")
+            if isinstance(raw_xml, str) and raw_xml.strip():
+                _assert_desensitized(raw_xml, "raw_xml")
+                nodes = parse_android_xml(raw_xml)
+            elif isinstance(row.get("nodes"), list):
+                nodes = _build_node_list(row["nodes"], pkg)
+            else:
+                nodes = []
+
+            pruned = prune_ui_tree(nodes, w, h, max_nodes=48) if nodes else []
+            target_act = row.get("target_action") or {}
+            target_label = str(row.get("target_label", "")).strip()
+            target_bounds = row.get("target_bounds")
+
+            def _resolve_real(kept: Sequence[IndexedElement]) -> Optional[Dict[str, Any]]:
+                act_name = target_act.get("action")
+                if act_name in ("swipe_up", "back", "done"):
+                    return dict(target_act)
+                if act_name in ("click", "type"):
+                    if isinstance(target_act.get("id"), int) and 0 <= target_act["id"] < len(kept):
+                        return dict(target_act)
+                    if target_bounds and len(target_bounds) == 4:
+                        cx = (int(target_bounds[0]) + int(target_bounds[2])) // 2
+                        cy = (int(target_bounds[1]) + int(target_bounds[3])) // 2
+                        hit = _match_point_to_element(
+                            kept, cx, cy,
+                            require_clickable=(act_name == "click"),
+                            require_editable=(act_name == "type"),
+                        )
+                        if hit is not None:
+                            resolved = dict(target_act)
+                            resolved["id"] = hit.idx
+                            return resolved
+                    if target_label:
+                        hit = _find_by_label(
+                            kept, target_label,
+                            clk=(act_name == "click"),
+                            edt=(act_name == "type"),
+                        )
+                        if hit is not None:
+                            resolved = dict(target_act)
+                            resolved["id"] = hit.idx
+                            return resolved
+                return None
+
+            raw_ep = str(row.get("episode_id", f"real_{p.stem}_{line_no}"))
+            rec = _make_record(
+                goal=goal,
+                pkg=pkg,
+                history=history,
+                pruned_all=pruned,
+                target_action_fn=_resolve_real,
+                meta={
+                    "source": "cursor_real_tree",
+                    "lang": str(row.get("lang", "zh")),
+                    "episode_id": raw_ep,
+                    "raw_episode_id": raw_ep,
+                    "template_family": str(row.get("template_family", f"cursor_real_{p.stem}")),
+                    "step_id": int(row.get("step_id", 1)),
+                    "scenario": str(row.get("scenario", "cursor_real_step")),
+                    "no_premature_done": bool(row.get("no_premature_done", False)),
+                    "no_done_kind": str(row.get("no_done_kind", "")),
+                    "recovery_case": bool(row.get("recovery_case", False)),
+                },
+                max_prompt_tokens=max_prompt_tokens,
+                allow_empty_tree=bool(row.get("allow_empty_tree", False) or row.get("no_done_kind") == "empty_tree"),
+            )
+            if rec is None:
+                continue
+            if str(row.get("split_hint", "train")).lower() in ("val", "test"):
+                va_real.append(rec)
+            else:
+                tr_real.append(rec)
+
+    return tr_real, va_real
 
 
 # ---------------------------------------------------------------------------
@@ -1042,15 +1789,21 @@ def summarize_split(rows: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     act_c = Counter(r["meta"]["action_type"] for r in rows)
     lang_c = Counter(r["meta"]["lang"] for r in rows)
     src_c = Counter(r["meta"]["source"] for r in rows)
+    nd_c = Counter(r["meta"].get("no_done_kind", "") for r in rows if r["meta"].get("no_premature_done"))
     toks = [int(r["meta"]["est_tokens"]) for r in rows]
+    fams = sorted({str(r["meta"].get("template_family", "")) for r in rows if r["meta"].get("template_family")})
     return {
         "n": n,
-        "unique_episodes": len({r["meta"]["episode_id"] for r in rows}),
+        "unique_episodes": len({canonical_raw_episode_id(r["meta"]["episode_id"]) for r in rows}),
+        "unique_template_families": len(fams),
+        "template_families": fams,
         "action_counts": {k: act_c.get(k, 0) for k in ACTION_TYPES},
         "action_ratios": {k: round(act_c.get(k, 0) / n, 4) if n else 0.0 for k in ACTION_TYPES},
         "lang_counts": dict(lang_c),
         "lang_ratios": {k: round(v / n, 4) if n else 0.0 for k, v in lang_c.items()},
         "source_counts": dict(src_c),
+        "no_premature_done_counts": {k: nd_c.get(k, 0) for k in NO_PREMATURE_DONE_KINDS},
+        "recovery_count": sum(1 for r in rows if r["meta"].get("recovery_case")),
         "token_p50": _percentile(toks, 0.5),
         "token_p95": _percentile(toks, 0.95),
         "token_max": max(toks) if toks else 0,
@@ -1065,11 +1818,23 @@ def verify_gates(
     min_train: int = 3000,
     max_train: int = 5000,
     expected_val: int = 300,
+    near_dup_threshold: float = 0.85,
+    max_zh_layout_baseline_acc: float = 0.40,
 ) -> Dict[str, Any]:
-    train_eps = {r["meta"]["episode_id"] for r in train_rows}
-    val_eps = {r["meta"]["episode_id"] for r in val_rows}
-    ep_overlap = len(train_eps & val_eps)
+    # 1. Raw episode overlap (explicitly stripping any accidental prefixes!)
+    train_raw_eps = {canonical_raw_episode_id(r["meta"].get("raw_episode_id") or r["meta"]["episode_id"]) for r in train_rows}
+    val_raw_eps = {canonical_raw_episode_id(r["meta"].get("raw_episode_id") or r["meta"]["episode_id"]) for r in val_rows}
+    ep_overlap = len(train_raw_eps & val_raw_eps)
 
+    # 2. Exact & near-duplicate goal overlap
+    train_goals = [extract_goal_from_user_prompt(r["messages"][1]["content"]) for r in train_rows]
+    val_goals = [extract_goal_from_user_prompt(r["messages"][1]["content"]) for r in val_rows]
+    goal_exact_overlap = len({norm_text(g) for g in train_goals if g} & {norm_text(g) for g in val_goals if g})
+    goal_near_dup_overlap, near_dup_examples = count_near_duplicate_goals(
+        train_goals, val_goals, threshold=near_dup_threshold
+    )
+
+    # 3. Prompt & locked eval overlap
     train_prompts = {norm_text(r["messages"][1]["content"]) for r in train_rows}
     val_prompts = {norm_text(r["messages"][1]["content"]) for r in val_rows}
     prompt_overlap = len(train_prompts & val_prompts)
@@ -1081,7 +1846,15 @@ def verify_gates(
         if any(lt in u_norm for lt in locked):
             eval_hits += 1
 
-    leakage_hits = ep_overlap + prompt_overlap + eval_hits
+    # 4. Template-family isolation (Chinese + Real trees)
+    tr_fams = {str(r["meta"].get("template_family", "")) for r in train_rows if r["meta"].get("template_family")}
+    va_fams = {str(r["meta"].get("template_family", "")) for r in val_rows if r["meta"].get("template_family")}
+    tf_overlap = len(tr_fams & va_fams)
+
+    # 5. Layout-only shortcut audit
+    layout_audit = evaluate_layout_only_baseline(train_rows, val_rows)
+
+    leakage_hits = ep_overlap + goal_exact_overlap + goal_near_dup_overlap + prompt_overlap + eval_hits + tf_overlap
     tr_s = summarize_split(train_rows)
     va_s = summarize_split(val_rows)
 
@@ -1091,7 +1864,14 @@ def verify_gates(
     if va_s["n"] != expected_val:
         errors.append(f"val_n={va_s['n']} != {expected_val}")
     if leakage_hits != 0:
-        errors.append(f"leakage_hits={leakage_hits} (ep={ep_overlap},prompt={prompt_overlap},eval={eval_hits})")
+        errors.append(
+            f"leakage_hits={leakage_hits} (raw_ep={ep_overlap}, goal_exact={goal_exact_overlap}, "
+            f"goal_near_dup={goal_near_dup_overlap}, prompt={prompt_overlap}, eval={eval_hits}, tf={tf_overlap})"
+        )
+
+    zh_lo_acc = layout_audit["zh"]["exact_id_acc"]
+    if layout_audit["zh"]["n"] > 0 and zh_lo_acc > max_zh_layout_baseline_acc:
+        errors.append(f"zh layout-only exact_id_acc={zh_lo_acc} > {max_zh_layout_baseline_acc} (template shortcut!)")
 
     for split_name, st in (("train", tr_s), ("val", va_s)):
         if st["lang_ratios"].get("zh", 0.0) < 0.20:
@@ -1103,28 +1883,37 @@ def verify_gates(
             errors.append(f"{split_name} click ratio {st['action_ratios'].get('click', 0.0)} > 0.70")
         if st["token_max"] > 500:
             errors.append(f"{split_name} token_max {st['token_max']} > 500")
+        for nd_kind in NO_PREMATURE_DONE_KINDS:
+            if st["no_premature_done_counts"].get(nd_kind, 0) < 1:
+                errors.append(f"{split_name} missing no_premature_done kind={nd_kind}")
 
     return {
         "gates_passed": not errors,
         "errors": errors,
         "leakage_hits": leakage_hits,
         "episode_overlap": ep_overlap,
+        "raw_episode_overlap": ep_overlap,
+        "goal_exact_overlap": goal_exact_overlap,
+        "goal_near_dup_overlap": goal_near_dup_overlap,
+        "near_dup_examples": near_dup_examples,
+        "template_family_overlap": tf_overlap,
         "prompt_overlap": prompt_overlap,
         "eval_benchmark_overlap": eval_hits,
+        "layout_only_baseline": layout_audit,
         "train": tr_s,
         "val": va_s,
     }
 
 
 def pick_review_samples(train_rows: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Select 6 representative raw samples covering all required human-review categories."""
+    """Select 6 representative raw samples covering B04-v2 scenarios & anti-premature-done guards."""
     targets = [
-        ("1_regular_click", lambda r: r["meta"]["scenario"] == "zh_regular_click" and r["meta"]["action_type"] == "click"),
-        ("2_zh_search_type", lambda r: r["meta"]["scenario"] == "zh_search_type" and "输入关键词搜索" in r["messages"][1]["content"] and r["meta"]["action_type"] == "type"),
-        ("3_saved_selected_swipe_up", lambda r: r["meta"]["scenario"] == "zh_saved_swipe" and r["meta"]["action_type"] == "swipe_up"),
-        ("4_consecutive_unchanged_back", lambda r: r["meta"]["scenario"] == "zh_stuck_back" and r["messages"][1]["content"].count("unchanged") >= 2 and r["meta"]["action_type"] == "back"),
-        ("5_live_popup_swipe_up", lambda r: r["meta"]["scenario"] == "zh_live_popup_swipe" and r["meta"]["action_type"] == "swipe_up"),
-        ("6_goal_done", lambda r: r["meta"]["scenario"] == "zh_goal_done" and r["meta"]["action_type"] == "done"),
+        ("1_same_screen_multi_goal_click", lambda r: r["meta"]["scenario"] == "zh_same_screen_multi_goal" and r["meta"]["action_type"] == "click"),
+        ("2_search_type_no_auto_enter", lambda r: r["meta"]["scenario"] == "zh_search_type_only" and r["meta"]["action_type"] == "type"),
+        ("3_no_done_search_incomplete_submit", lambda r: r["meta"].get("no_done_kind") == "search_incomplete" and r["meta"]["action_type"] == "click"),
+        ("4_no_done_wrong_app_back", lambda r: r["meta"].get("no_done_kind") == "wrong_app" and r["meta"]["action_type"] == "back"),
+        ("5_no_done_empty_tree_or_failures", lambda r: r["meta"].get("no_done_kind") in ("empty_tree", "consecutive_failures") and r["meta"]["action_type"] in ("back", "swipe_up")),
+        ("6_verified_goal_done", lambda r: r["meta"]["scenario"] == "zh_goal_done" and r["meta"]["action_type"] == "done"),
     ]
     picked: List[Dict[str, Any]] = []
     for label, pred in targets:
@@ -1138,15 +1927,15 @@ def build_datasets(
     *,
     train_parquet: Optional[Path],
     val_parquet: Optional[Path],
+    real_trees_paths: Sequence[Path] = (),
     train_size: int = 4000,
     val_size: int = 300,
-    zh_ratio: float = 0.30,
+    zh_ratio: float = 0.35,
     max_prompt_tokens: int = 500,
     seed: int = 20261226,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Assemble balanced, episode-disjoint train & val datasets."""
-    # Exact target action shares (sum = 1.0; back>=8%, done>=8%, type>=8%, swipe_up>=10%)
-    total_shares = {"click": 0.49, "swipe_up": 0.15, "done": 0.13, "back": 0.12, "type": 0.11}
+    """Assemble B04-v2 zero-leakage, template-family-disjoint train & val datasets."""
+    total_shares = {"click": 0.47, "swipe_up": 0.16, "done": 0.12, "back": 0.14, "type": 0.11}
 
     def _split_quotas(n_total: int, has_ac: bool) -> Tuple[Dict[str, int], Dict[str, int]]:
         if not has_ac:
@@ -1155,46 +1944,53 @@ def build_datasets(
             return {k: 0 for k in ACTION_TYPES}, zh_q
         zh_n = round(n_total * zh_ratio)
         ac_n = n_total - zh_n
-        # AndroidControl naturally has abundant click/done/swipe_up and moderate back/type;
-        # Chinese trajectories provide extra back/type/swipe_up recovery balance!
-        zh_shares = {"click": 0.25, "type": 0.22, "swipe_up": 0.20, "back": 0.21, "done": 0.12}
+        zh_shares = {"click": 0.34, "type": 0.16, "swipe_up": 0.18, "back": 0.22, "done": 0.10}
         zh_q = {k: round(zh_n * v) for k, v in zh_shares.items()}
         zh_q["click"] += zh_n - sum(zh_q.values())
 
         tot_q = {k: round(n_total * v) for k, v in total_shares.items()}
         tot_q["click"] += n_total - sum(tot_q.values())
         ac_q = {k: max(0, tot_q[k] - zh_q[k]) for k in ACTION_TYPES}
-        # Adjust any rounding delta into click
         ac_q["click"] += ac_n - sum(ac_q.values())
         return ac_q, zh_q
 
-    ac_tr_q, zh_tr_q = _split_quotas(train_size, bool(train_parquet and train_parquet.is_file()))
-    ac_va_q, zh_va_q = _split_quotas(val_size, bool(val_parquet and val_parquet.is_file()))
+    has_ac_tr = bool(train_parquet and train_parquet.is_file())
+    has_ac_va = bool(val_parquet and val_parquet.is_file())
+    ac_tr_q, zh_tr_q = _split_quotas(train_size, has_ac_tr)
+    ac_va_q, zh_va_q = _split_quotas(val_size, has_ac_va)
 
     train_rows: List[Dict[str, Any]] = []
     val_rows: List[Dict[str, Any]] = []
 
-    if train_parquet and train_parquet.is_file():
-        ac_tr = extract_android_control_samples(
-            train_parquet, split_tag="train", max_per_action=ac_tr_q,
-            max_prompt_tokens=max_prompt_tokens, seed=seed,
+    if real_trees_paths:
+        tr_real, va_real = load_real_desensitized_trees(real_trees_paths, max_prompt_tokens=max_prompt_tokens)
+        train_rows.extend(tr_real)
+        val_rows.extend(va_real)
+        for r in tr_real:
+            k = r["meta"]["action_type"]
+            if zh_tr_q[k] > 0:
+                zh_tr_q[k] -= 1
+        for r in va_real:
+            k = r["meta"]["action_type"]
+            if zh_va_q[k] > 0:
+                zh_va_q[k] -= 1
+
+    if has_ac_tr or has_ac_va:
+        ac_tr, ac_va = extract_disjoint_android_control_splits(
+            train_parquet=train_parquet if has_ac_tr else None,
+            val_parquet=val_parquet if has_ac_va else None,
+            train_quotas=ac_tr_q,
+            val_quotas=ac_va_q,
+            max_prompt_tokens=max_prompt_tokens,
+            seed=seed,
         )
-        # If any AndroidControl action bucket fell slightly short, top up from Chinese bucket
         ac_tr_c = Counter(r["meta"]["action_type"] for r in ac_tr)
         for k in ACTION_TYPES:
-            deficit = max(0, ac_tr_q[k] - ac_tr_c[k])
-            zh_tr_q[k] += deficit
-        train_rows.extend(ac_tr)
-
-    if val_parquet and val_parquet.is_file():
-        ac_va = extract_android_control_samples(
-            val_parquet, split_tag="val", max_per_action=ac_va_q,
-            max_prompt_tokens=max_prompt_tokens, seed=seed + 17,
-        )
+            zh_tr_q[k] += max(0, ac_tr_q[k] - ac_tr_c[k])
         ac_va_c = Counter(r["meta"]["action_type"] for r in ac_va)
         for k in ACTION_TYPES:
-            deficit = max(0, ac_va_q[k] - ac_va_c[k])
-            zh_va_q[k] += deficit
+            zh_va_q[k] += max(0, ac_va_q[k] - ac_va_c[k])
+        train_rows.extend(ac_tr)
         val_rows.extend(ac_va)
 
     zh_tr = generate_chinese_domestic_samples(
@@ -1223,12 +2019,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--train-parquet", type=Path, default=DEFAULT_RAW_DIR / "train-00000-of-00006.parquet")
     p.add_argument("--val-parquet", type=Path, default=DEFAULT_RAW_DIR / "test-00000-of-00001.parquet")
+    p.add_argument("--real-trees-jsonl", type=Path, action="append", default=[],
+                   help="Optional Cursor desensitized real-device tree JSONL(s) (schema b04_real_tree_v1)")
     p.add_argument("--train-out", type=Path, default=DEFAULT_TRAIN_OUT)
     p.add_argument("--val-out", type=Path, default=DEFAULT_VAL_OUT)
     p.add_argument("--manifest-out", type=Path, default=DEFAULT_MANIFEST_OUT)
     p.add_argument("--train-size", type=int, default=4000)
     p.add_argument("--val-size", type=int, default=300)
-    p.add_argument("--zh-ratio", type=float, default=0.30)
+    p.add_argument("--zh-ratio", type=float, default=0.35)
     p.add_argument("--max-prompt-tokens", type=int, default=500)
     p.add_argument("--seed", type=int, default=20261226)
     args = p.parse_args(argv)
@@ -1236,6 +2034,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     train_rows, val_rows = build_datasets(
         train_parquet=args.train_parquet,
         val_parquet=args.val_parquet,
+        real_trees_paths=args.real_trees_jsonl,
         train_size=args.train_size,
         val_size=args.val_size,
         zh_ratio=args.zh_ratio,
@@ -1263,14 +2062,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     val_sha = _write_jsonl(args.val_out, val_rows)
 
     manifest = {
-        "track": "B04-Planner",
+        "track": "B04-Planner-v2",
         "format_source": "scripts/exp_a11y_tree_planner.py",
+        "real_tree_schema_version": REAL_TREE_SCHEMA_VERSION,
         "system_prompt_sha256": hashlib.sha256(PLANNER_SYSTEM_PROMPT.encode("utf-8")).hexdigest(),
         "open_source_base": {
             "repo": DEFAULT_AC_REPO,
             "license": "MIT",
             "train_shard": args.train_parquet.name if args.train_parquet.is_file() else None,
             "val_shard": args.val_parquet.name if args.val_parquet.is_file() else None,
+            "real_trees_files": [p.name for p in args.real_trees_jsonl],
         },
         "max_prompt_tokens": args.max_prompt_tokens,
         "seed": args.seed,
@@ -1289,6 +2090,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     print(json.dumps({
         "gates_passed": audit["gates_passed"],
         "leakage_hits": audit["leakage_hits"],
+        "raw_episode_overlap": audit["raw_episode_overlap"],
+        "goal_exact_overlap": audit["goal_exact_overlap"],
+        "goal_near_dup_overlap": audit["goal_near_dup_overlap"],
+        "template_family_overlap": audit["template_family_overlap"],
+        "layout_only_baseline": audit["layout_only_baseline"],
         "train": audit["train"],
         "val": audit["val"],
         "review_samples_count": len(manifest["review_samples"]),
