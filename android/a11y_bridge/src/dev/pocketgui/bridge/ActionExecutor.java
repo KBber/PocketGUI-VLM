@@ -61,6 +61,12 @@ final class ActionExecutor {
         return run("set_text", pkg, label, rid, bounds, null, text, actionId, timeoutMs, readback);
     }
 
+    /** Explicit native ACTION_IME_ENTER on a unique editable node. Never implied by set_text. */
+    Outcome imeEnter(String pkg, String label, String rid, String bounds, String actionId,
+            long timeoutMs, boolean readback) throws JSONException, InterruptedException {
+        return run("ime_enter", pkg, label, rid, bounds, null, null, actionId, timeoutMs, readback);
+    }
+
     private Outcome run(String cmd, String pkg, String label, String bounds, String direction,
             String actionId, long timeoutMs, boolean readback)
             throws JSONException, InterruptedException {
@@ -145,7 +151,17 @@ final class ActionExecutor {
             args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text);
             performed = snap.refs.get(decision.index)
                     .performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args);
-            // Intentionally no IME_ENTER / submit. Callers must click an explicit submit control.
+            // Intentionally no IME_ENTER / submit. Callers must click an explicit submit control
+            // or issue an explicit ime_enter command.
+        } else if ("ime_enter".equals(cmd)) {
+            final ActionIdentity.Decision decision =
+                    ActionIdentity.uniqueEditable(snap.nodes, pkg, label, rid, bounds);
+            if (!decision.ok) {
+                meta.put("error", decision.error);
+                return remember(actionId, out);
+            }
+            performed = snap.refs.get(decision.index).performAction(
+                    AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.getId());
         } else {
             if (!"forward".equals(direction) && !"backward".equals(direction)) {
                 meta.put("error", "bad_direction");

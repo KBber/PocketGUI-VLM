@@ -361,6 +361,22 @@ def set_text(package: str, label: str, bounds: Union[str, Sequence[int]], text: 
     )
 
 
+def ime_enter(package: str, label: str, bounds: Union[str, Sequence[int]], *,
+              rid: str = "", action_id: Optional[str] = None, timeout: float = 2.0, readback: bool = True,
+              retries: int = 2) -> Dict:
+    """Explicit native ACTION_IME_ENTER on the unique editable node.
+
+    Requires bridge v0.3.1 (API 30+). Never implied by :func:`set_text` and never falls back to
+    ``adb shell input``. ``rid`` works as in :func:`focus`.
+    """
+    return _action(
+        "ime_enter", timeout=timeout + (4.0 if readback else 1.0), retries=retries,
+        pkg=package, label=label, bounds=_bounds_text(bounds), **_rid_args(label, rid),
+        action_id=action_id or new_action_id(), timeout_ms=int(timeout * 1000),
+        readback=int(readback),
+    )
+
+
 def dump_xml(retries: int = 3, windows: str = "active", fresh: bool = True, timeout: float = 6.0) -> Optional[str]:
     """Current UI tree as uiautomator-compatible XML, or None.
 

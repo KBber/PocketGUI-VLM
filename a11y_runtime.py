@@ -1,6 +1,7 @@
 """Reliable action runtime: relocate, verify, recover. Never blind-taps old coordinates."""
 
 from dataclasses import replace
+import re
 import time
 from typing import Callable, Dict, List, Optional, Sequence
 
@@ -35,7 +36,9 @@ from a11y_verify import (
 )
 from ui_tree import Node, foreground_package, parse
 
-NON_IDEMPOTENT = frozenset({"favorite", "unfavorite", "submit", "set_text"})
+NON_IDEMPOTENT = frozenset({"favorite", "unfavorite", "submit", "set_text", "ime_enter"})
+# Short non-editable field-label prefix kept by apps like Xiaohongshu ("搜索, " -> "搜索, 端侧大模型").
+_INPUT_PREFIX_RE = re.compile(r"^[\u4e00-\u9fffA-Za-z]{1,8}[,，:：]\s*$")
 MAX_DUMPS = 3
 NO_PROGRESS_LIMIT = 3
 DumpFn = Callable[[], Optional[str]]
@@ -383,6 +386,20 @@ def _receipt_lost(receipt: Dict) -> bool:
     return classified.get("kind") == "lost"
 
 
+def _input_text_matches(before_text: str, typed_text: str, live_text: str) -> bool:
+    """Match exact typed text, or preserve an app's short punctuation-delimited label prefix."""
+    if live_text == typed_text:
+        return True
+    if (
+        typed_text
+        and before_text
+        and _INPUT_PREFIX_RE.fullmatch(before_text)
+        and live_text == before_text + typed_text
+    ):
+        return True
+    return False
+
+
 def execute_input(
     field: Node,
     nodes: Sequence[Node],
@@ -407,6 +424,7 @@ def execute_input(
             recovery="need_fresh_tree" if tree_kind in ("empty_tree", "loading") else "wrong_app",
         )
     by_rid: Dict[str, str] = {}
+    before_text = field.attr.get("text") or ""
     try:
         try:
             pkg, label, bounds = resolve_editable_for_node(
@@ -458,16 +476,23 @@ def execute_input(
     after_pkg = foreground_package(after) if after else ""
     verified = False
     live = None
-    post_identity = replace(identity, text=text)
-    try:
-        live = relocate(post_identity, after, expected_pkg=pkg or expected_pkg, require_editable=True)
-    except RelocateError:
-        live = None
+    expected_texts = [text]
+    if text and before_text and _INPUT_PREFIX_RE.fullmatch(before_text):
+        expected_texts.append((before_text + text).strip())
+    for cand_text in expected_texts:
+        try:
+            live = relocate(
+                replace(identity, text=cand_text), after,
+                expected_pkg=pkg or expected_pkg, require_editable=True,
+            )
+            break
+        except RelocateError:
+            live = None
     if (
         classify_tree(after, expected_pkg) == "ready"
         and after_pkg == (expected_pkg or pkg)
         and live is not None
-        and (live.attr.get("text") or "") == text
+        and _input_text_matches(before_text, text, live.attr.get("text") or "")
     ):
         verified = True
     result = empty_result(
@@ -487,6 +512,86 @@ def execute_input(
         result["verified"] = False
         result["recovery"] = "call_execute_click_for_submit"
     return result
+
+
+def execute_ime_enter(
+    field: Node,
+    nodes: Sequence[Node],
+    width: int,
+    height: int,
+    *,
+    expected_pkg: str = "",
+    dump_fn: Optional[DumpFn] = None,
+    gate: Optional[GateFn] = None,
+) -> Dict:
+    """Explicit native ACTION_IME_ENTER on an editable field (bridge v0.3.1+).
+
+    Never implied by execute_input and never falls back to adb shell input.
+    """
+    t0 = time.perf_counter()
+    dump_fn = dump_fn or (lambda: a11y_bridge.dump_xml(retries=1))
+    before = list(nodes)
+    tree_kind = classify_tree(before, expected_pkg)
+    if tree_kind != "ready":
+        return empty_result(
+            error=tree_kind, elapsed_ms=_ms(t0),
+            evidence=readback_evidence(before, expected_pkg),
+            recovery="need_fresh_tree" if tree_kind in ("empty_tree", "loading") else "wrong_app",
+        )
+    by_rid: Dict[str, str] = {}
+    try:
+        try:
+            pkg, label, bounds = resolve_editable_for_node(
+                field, before, width, height, expected_pkg=expected_pkg,
+            )
+        except A11yActionRejected as exc:
+            if exc.reason != "missing_identity":
+                raise
+            pkg, rid, bounds = resolve_blank_editable_rid(
+                field, before, width, height, expected_pkg=expected_pkg,
+            )
+            label, by_rid = "", {"rid": rid}
+    except A11yActionRejected as exc:
+        return empty_result(error=exc.reason, elapsed_ms=_ms(t0), receipt=None)
+    denied = _denied(gate, t0)
+    if denied is not None:
+        return denied
+    receipt = a11y_bridge.ime_enter(pkg, label, bounds, readback=False, **by_rid)
+    classified = classify_receipt(receipt)
+    if not receipt.get("ok"):
+        lost = classified.get("kind") == "lost"
+        after = _nodes_from_dump(dump_fn) if lost else before
+        return empty_result(
+            error=receipt.get("error") or "ime_enter_failed",
+            performed=None if lost else bool(receipt.get("performed")),
+            receipt=classified, elapsed_ms=_ms(t0),
+            retryable=False,
+            recovery="readback_only" if lost else None,
+            after=readback_evidence(after, expected_pkg, before_nodes=before) if lost else None,
+            evidence=readback_evidence(after, expected_pkg, before_nodes=before) if lost else None,
+        )
+    after = _nodes_from_dump(dump_fn)
+    diff = state_diff(before, after, expected_pkg)
+    after_kind = classify_tree(after, expected_pkg)
+    kinds = set(diff.get("kinds") or ())
+    verified = (
+        after_kind == "ready"
+        and "noise_only" not in kinds
+        and (action_verified(diff, expect="page") or "content_changed" in kinds)
+    )
+    return empty_result(
+        performed=bool(receipt.get("performed")),
+        verified=verified,
+        target={"package": pkg, "label": label, "bounds": list(bounds), "action": "ime_enter", **by_rid},
+        before=readback_evidence(before, expected_pkg),
+        after=readback_evidence(after, expected_pkg, before_nodes=before),
+        state_diff=diff,
+        retryable=False,
+        elapsed_ms=_ms(t0),
+        evidence=readback_evidence(after, expected_pkg, before_nodes=before),
+        recovery=None if verified else "no_progress",
+        receipt=classified,
+    )
 
 
 def _clickable_parent(node: Node) -> Optional[Node]:

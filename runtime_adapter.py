@@ -74,6 +74,53 @@ _BLOCKED_FIELD_IDS = {
 }
 _BOOKMARK_WORD = re.compile(r"收藏|\b(?:bookmark|favou?rite|save|star)(?:d|ed|red)?\b", re.IGNORECASE)
 _BOOKMARK_NAVIGATION = re.compile(r"我的收藏|收藏(?:夹|列表|内容)|(?:my )?(?:bookmarks|favou?rites)", re.IGNORECASE)
+_SUBMIT_LABELS = frozenset({"搜索", "查询", "提交", "search", "submit"})
+
+
+def _is_editable_node(node: Node) -> bool:
+    return node.flag("editable") or "EditText" in (node.attr.get("class") or "")
+
+
+def _has_submit_label(nodes: Sequence[Node], pkg: str, *, clickable: bool) -> bool:
+    for n in nodes:
+        if n.attr.get("package") != pkg or not n.flag("enabled") or _is_editable_node(n):
+            continue
+        if n.flag("clickable") != clickable:
+            continue
+        if any(lbl.strip().lower() in _SUBMIT_LABELS for lbl in _control_labels(n)):
+            return True
+    return False
+
+
+def _search_ime_enter_field(live: Node, fresh: Sequence[Node], pkg: str) -> Optional[Node]:
+    """Return the unique focused non-blocked search EditText when native IME_ENTER is safe.
+
+    Used only when no clickable submit button exists on screen (e.g. Douyin's non-clickable
+    '搜索' TextView) and a click targets either the same-text suggestion row (ambiguous with
+    the EditText) or the already-focused search box while a passive '搜索' label is visible.
+    Never triggers for comment/message/password fields and never runs during `type`.
+    """
+    if _has_submit_label(fresh, pkg, clickable=True):
+        return None
+    fields = [
+        n for n in fresh
+        if n.attr.get("package") == pkg
+        and n.flag("enabled")
+        and not n.flag("password")
+        and _is_editable_node(n)
+        and n.flag("focused")
+        and (n.attr.get("text") or "").strip()
+        and classify_input(n) == "type"
+    ]
+    if len(fields) != 1:
+        return None
+    field = fields[0]
+    query = (field.attr.get("text") or "").strip()
+    if live is field:
+        return field if _has_submit_label(fresh, pkg, clickable=False) else None
+    if not _is_editable_node(live) and query in _control_labels(live):
+        return field
+    return None
 
 
 def _control_labels(node: Node) -> List[str]:
@@ -401,10 +448,30 @@ class A11yRuntimeAdapter:
             key = (favorite_identity_key(live), tuple(live.labels()), page_signature(fresh))
             if key in self._uncertain:
                 return self._refuse(kind, "outcome_unknown")
+            if _is_editable_node(live):
+                direct_field = _search_ime_enter_field(live, fresh, pkg)
+                if direct_field is not None:
+                    enter_res = a11y_runtime.execute_ime_enter(
+                        direct_field, fresh, width, height, expected_pkg=pkg,
+                        dump_fn=self._settled_dump, gate=self._gate("ime_enter"),
+                    )
+                    if enter_res["performed"] is None:
+                        self._uncertain.add(key)
+                    return self._finish("ime_enter", enter_res)
         result = a11y_runtime.execute_click(
             live, fresh, width, height, expected_pkg=pkg, kind=kind,
             dump_fn=self._settled_dump, gate=self._gate(kind),
         )
+        if kind == "click" and result["performed"] is False and result["error"] == "ambiguous_target":
+            field = _search_ime_enter_field(live, fresh, pkg)
+            if field is not None:
+                enter_res = a11y_runtime.execute_ime_enter(
+                    field, fresh, width, height, expected_pkg=pkg,
+                    dump_fn=self._settled_dump, gate=self._gate("ime_enter"),
+                )
+                if enter_res["performed"] is None:
+                    self._uncertain.add(key)
+                return self._finish("ime_enter", enter_res)
         if kind == "favorite":
             if result["verified"]:
                 self._bookmark_unresolved = False

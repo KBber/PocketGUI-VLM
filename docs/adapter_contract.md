@@ -1,6 +1,6 @@
 # ExecutionAdapter ↔ a11y_runtime contract (v1)
 
-> **Status:** implemented in `runtime_adapter.py` and tested offline against a fake bridge. Not yet run on a phone. Bridge APK `v0.3.0` is required: `v0.2.1` has no `focus` or `set_text`. Fields with no label also need the build with `rid` support.
+> **Status:** implemented in `runtime_adapter.py` and tested offline against a fake bridge; Session A smoke checks passed on Xiaomi 13 (`v0.3.0`). Bridge APK `v0.3.0` adds `focus`/`set_text` (and `rid` fallback); `v0.3.1` adds explicit native `ime_enter` (`ACTION_IME_ENTER`) for search boxes whose submit label is non-clickable (e.g. Douyin).
 
 ## Principles
 
@@ -30,7 +30,8 @@
 | :--- | :--- | :--- |
 | `click` | `execute_click(kind="click")` | Needs one unique match in the fresh tree |
 | `click` on a bookmark control | `execute_click(kind="favorite")` | One-way: a saved item is never un-saved |
-| `type` | `execute_input` | Never submits. Success needs the exact text read back. |
+| `type` | `execute_input` | Never submits. Success needs exact readback (or app's short label prefix + text, e.g. `"搜索, "`). |
+| `click` on Douyin-style search submit collision | `execute_ime_enter` | Only when no clickable submit button exists and the unique focused non-blocked search EditText collides with the clicked suggestion or is clicked while a passive submit label is visible (bridge `v0.3.1+`). |
 | `swipe_up` | `execute_scroll` | Unclear container → `ambiguous_target`, no swipe |
 | `back` | `execute_back` | Not sent on the home screen |
 | `done` | `verify_done` | Needs evidence from a fresh tree |
