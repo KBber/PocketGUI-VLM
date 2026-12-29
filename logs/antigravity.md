@@ -434,3 +434,27 @@
   - `stable` vs `unstable` 前缀（500 + `cache_on`）：`stable` 命中 `225.9` tok（重算 `114.8` tok，`27.6 ms`）；`unstable` 仅命中 `184.9` tok（重算 `155.8` tok，多算 35.7% Prefill token）。
   - `350` 精简 Prompt + `cache_on`：`prompt_n=33.5`、`cache_n=198.4`（85.6% 命中，**`1.64×` Prefill 加速**，目标保留率 `100.0%`）；`250` 精简 Prompt 目标保留率降至 `75.0%`（`1.50×` 加速）。注：未用精简系统 Prompt 训练的 v2 权重在 350/250 下 decode token 略偏长，因此**当前即插即用最优配置为 `500 完整 Prompt + stable 前缀 + cache_prompt=on`**；若要启用 `350` 精简 Prompt，需在下一轮训练中对齐系统 Prompt。
 - **4. 产物存档与实例释放**：经用户授权，已将 `pocketgui-planner-v2-3b-q4_0.gguf`（`1,738.41 MiB`，SHA-256 `f8c8826c9e7f29ec3f7ecc4fd3ad264682547756e681c8247ae13980de616cf7`）、`b04_planner_v2_meta.json`、`SHA256SUMS.txt` 及 `eval/` 对照与消融报告备份至 HF `asas2026/PocketGUI-VLM-3B-GGUF` 的 `b04_v2/` 目录（校验 SHA-256 一致），并已释放 Colab L4 实例 `runtimes/r-8a6ea2dd-f7b6-4403-ac1a-ced3246fee1c`。
+
+### 2026-12-29 21:30 +08:00｜Antigravity｜Session B 小米 13 Adreno 740 OpenCL 实机 Prefill 消融、B04-v2 端到端交替实跑与剪枝深挖｜延迟达标、零误完成、定位 3 项端到端根因（手机已清场）
+
+- **口径与溯源（`main@5f2ae33`，原始日志留本地忽略目录 `eval_logs/session_b_20261229/`）**：
+  - 设备：小米 13（`fuxi` / `1080×2400` / Android 16 / `OS3.0.310.0.WMCCNXM`），桥 `v0.3.1`（`versionCode=12`, `pid=18932`）；`llama.cpp` `2af3213` OpenCL（`--no-mmproj -ngl 99 -t 4 -c 2048 -np 1 --port 18084`），机内 `pocketgui-planner-v2-3b-q4_0.gguf` SHA-256 `f8c8826c...` 核验一致；本机零模型运行，经 `--adb-forwarded-phone` 门禁放行。
+  - 清场核验：温度达 `45.8°C` 触发 `thermal_stop` 自动中止后续轮次并清场（`llama-server` 残留 `0`、ADB 转发清空、无障碍关闭、原输入法不变、回桌面 `com.miui.home`，收尾电量 `83%`）。
+- **1. Stage 3 · 小米 13 Adreno 740 OpenCL Prefill & `cache_prompt` 消融（`--prompt-mode v2 --budgets 500 350 --sessions 1 --steps-per-session 5`，峰值 `VmHWM=704.2 MB`，温升 `40.2°C → 41.3°C`）**：
+
+| 配置 | `prompt_n` 均值 | `cache_n` 均值 | Prefill P50 (ms) | Decode P50 (ms) | Wall P50 / P90 (ms) | Prefill 占比 | 动作准确率 | `on/off` 一致性 |
+| :--- | ---: | ---: | ---: | ---: | :---: | ---: | ---: | :---: |
+| `500_cache_off_stable` | `335.4` | `0.0` | `10,955.8` | `663.1` | `11,636.7 / 11,912.4` | `93.52%` | `60.0%` | — |
+| **`500_cache_on_stable`** | **`137.8`** | **`197.6`** | **`5,219.3`** | `678.8` | **`5,921.4 / 6,217.6`** | `87.13%` | `60.0%` | **`100.0%`** |
+| `500_cache_on_unstable` | `157.4` | `178.0` | `5,519.6` | `668.5` | `6,301.4 / 6,999.9` | `86.25%` | `80.0%` | — |
+| `350_cache_off_stable`（精简 Prompt） | `234.0` | `0.0` | `7,721.0` | `825.4` | `8,735.9 / 10,390.9` | `89.34%` | `20.0%` | — |
+| `350_cache_on_stable`（同屏高命中） | `1.0` | `233.0` | `182.9` | `808.6` | `1,055.8 / 1,375.5` | `16.63%` | `20.0%` | `100.0%` |
+
+  - 结论：`500 + stable + cache_prompt=on` 在真机实现 **`2.10×`** Prefill 提速，单步 Wall P50 从 `11.64 s` 压降至 **`5.92 s`** 且输出一致性 **`100%`**；`350` 精简 Prompt 因 v2 权重未对齐训练导致准确率骤降至 `20%`，确证必须在 B04-v3 训练时统一对齐。
+- **2. Stage 4 · B04-v2 端到端交替实跑（`--runtime-adapter --enable-llm-execution --telemetry --steps-jsonl`，峰值 `VmHWM=742.6 MB`）**：
+  - **延迟与安全**：`v2-cache-on`（26 步）单步 Wall P50 **`7.02 s`** / P95 `9.41 s`（Prefill P50 **`5.73 s`**）vs `v2-cache-off`（16 步）Wall P50 **`12.87 s`** / P95 `13.95 s`（Prefill P50 **`12.22 s`**），多步实机提速 **`1.83×`**；全程 **`False Done = 0/42`**、**`stale_control = 0`**、**`log_withheld = 0`**。
+  - **完成率**：任务 1（设置查 OS 版本）`v2-cache-on` `0/2`（8 步 `84.5 s / 58.8 s`）、`v2-cache-off` `0/2`（8 步 `124.6 s / 125.0 s`）；任务 2（抖音搜「端侧大模型」收藏）`v2-cache-on` `0/1`（10 步 `152.4 s`，结束后 `45.8°C` 触发 `t2-off-r01` 温控止损）。
+- **3. 离线剪枝与模型根因深挖（零手机接触）**：
+  1. **长 System Prompt + 500 预算把关键目标裁出窗口**：`v2` System Prompt 占 `231 tok`（vs `compact` 仅 `62 tok`），小米 13 桌面 `19` 节点仅留 `15` 个（`设置` 在 `p=3` 末尾被裁掉，顶部天气组件独吃 `5` 节点/`78 tok`）；历史到 4 步时，设置/抖音仅剩 `8–10` 节点；抖音因底栏 `p=0` 阈值放宽至 `0.78H` 叠加重复标签（如 `"经验，按钮/经验"` 占 `16–22 tok`），导致整屏 `25` 个 `p=0` 挤掉视频正文与收藏按钮。
+  2. **B04-v2 过度发 `back`（24/42 步 = `57%`）**：桌面不见 `设置`/`抖音` 时未点 `[10] 搜索`，而是连续 3 步发 `back`（均被 `back_on_home` 安全拦截，第 4 步由 C09 `relaunch` 救起）。
+  3. **B04-v3 Go / No-Go 结论**：端侧 OpenCL 速度与安全层已达标，但当前 B04-v2 权重不上线；待完成 [docs/session_b_findings_and_plan.md](../docs/session_b_findings_and_plan.md) 中的工程修复（账号 ID 脱敏、`relaunch` 竞态、竖向滚动过滤、抖音非可编辑联想行消歧、剪枝去重压缩与底栏阈值收回）并补足复洗真实树 + 反桌面 `back` 样本后，再在确认的 Colab L4 上统一对齐 `compact` 前缀训练 B04-v3。

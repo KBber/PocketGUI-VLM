@@ -1,5 +1,21 @@
 # anti · 无障碍桥工作日志
 
+## 2026-12-29 · Session B 小米 13 桥 v0.3.1 实测、无 LLM 边界压测、首批真实树与根因深挖
+
+- **基线与清场（`main@5f2ae33`，获授权执行，原始/脱敏日志留本地忽略目录 `eval_logs/session_b_20261229/`）**：
+  - 设备：小米 13（`fuxi` / `1080×2400` / Android 16 SDK 36 / `OS3.0.310.0.WMCCNXM`），安装桥 APK `v0.3.1`（`versionCode=12`，SHA-256 `4a473736...`，`pid=18932` 全程零重启）；`--enable-llm-execution` 默认关闭拒启通过；`device_telemetry()` 5 项读数全部非空。
+  - 清场与安全红线：全程 0 次越权/被禁点击、0 次收藏双击、0 次 `stale_control` 失败；Stage 4 达 `45.8°C` 自动触发 `thermal_stop` 中止并清场（`llama-server` 已停、ADB 转发清空、无障碍关闭 `accessibility_enabled=0`、输入法未变、回桌面 `com.miui.home`，收尾电量 `83%`）。
+- **Stage 0（`v0.3.1` 实机修复复测）**：
+  - ✅ 小红书搜索框 `"搜索, "` 前缀回读实机通过（`execute_input("端侧大模型")` → `performed=true, verified=true`）。
+  - 🔍 抖音 `41.6.0` 原生 `ACTION_IME_ENTER` 派发成功（`dispatched=yes, performed=true`），但抖音定制 `EditText` 未触发搜索跳页（停留原页 `106` 节点）。离线复盘真实树确认：紧贴搜索框下方的首条联想行 `ViewGroup`（`clickable=true, editable=false`）才是抖音唯一原生可点击提交控件，原失败仅因 `ActionIdentity.uniqueClick` 将 `EditText` 与非可编辑控件混在同一可点击池导致 `ambiguous_target`。
+- **Stage 1（无 LLM 高危边界 ×5 压测）**：
+  - **9 项 5/5 全过**：桌面防 `back`（`back_on_home` 零派发）、冷启动空树有限等待、误跳浏览器 `wrong_app → back → relaunch` 恢复、设置无标签搜索框唯一 `rid="android:id/input"` 写入不提交、缺失 `rid` 拒写、小红书共享混淆 `rid` 拒写、小红书裸收藏 `favorite_unknown` 零点击、抖音实机 `关注`/`评论` `blocked_action` 零点击、注入 `14.76–14.95 s` 延迟后 `stale_control` 唯一重定位。
+  - **多滚动容器 5/5 安全零盲滑**（抖音首页 `2` 次 `action_rejected`、`3` 次 `ambiguous_target`）。离线复盘真实树定位根因：`resolve_main_scroll` 先取严格最内层 `inner`，未先排除顶部 `121 px` 高的 `HorizontalScrollView` 频道条，导致频道条落在主 `ViewPager`（`desc="视频"`）内部时被错选触发 `action_rejected`，或露出 3 像素时引发 `ambiguous_target`。
+- **Stage 2（首批真实脱敏树采集与人工抽检）**：
+  - 经 `tools/a11y_tree_kit.py` 采回 `15` 屏 `b04_real_tree_v1`（`11` `train` + `4` 独立会话 `heldout`，按 App + Session 隔离），自动 PII 审计 `0` 命中、`replay` `15/15` 通过。
+  - **人工抽检拦截脱敏缺口**：系统设置首页存在无前缀的 10 位数字账号 ID（账号提示文案位于相邻兄弟节点）以及桌面天气区县名，未被现有正则清除。该批数据严格留存在本地忽略目录禁止外传，须先补强 `a11y_sanitize.py` 再复洗。
+- **额外捕获运行时缺陷**：`runtime_adapter._recover("relaunch")` 在传入 `--allow-package com.miui.home` 时，因桌面在 `allowed` 集合内未严格等到 `foreground_package == target_package`，在 Stage 4 引发 `5` 次 `package_mismatch`。完整分阶段改造清单见 [docs/session_b_findings_and_plan.md](../docs/session_b_findings_and_plan.md)。
+
 ## 2026-12-29 · Session A 小米 13 桥 v0.3.0 实机冒烟与 Session B 前置修复（桥 v0.3.1）
 
 - **Session A 实机冒烟（无 LLM，获授权执行，`main@4b301c0`）**：
