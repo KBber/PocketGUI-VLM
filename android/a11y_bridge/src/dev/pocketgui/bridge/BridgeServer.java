@@ -384,6 +384,12 @@ final class BridgeServer implements Runnable {
                             num(args, "timeout_ms", 2000, 50, MAX_ACTION_TIMEOUT_MS),
                             !"0".equals(args.get("readback"))), reply);
                     break;
+                case "ime_enter":
+                    act(svc.imeEnter(args.get("pkg"), args.get("label"), args.get("rid"),
+                            args.get("bounds"), args.get("action_id"),
+                            num(args, "timeout_ms", 2000, 50, MAX_ACTION_TIMEOUT_MS),
+                            !"0".equals(args.get("readback"))), reply);
+                    break;
                 case "wait_event": {
                     final long since = num(args, "since", -1, -1, Long.MAX_VALUE);
                     final long timeout = num(args, "timeout_ms", 1000, 0, MAX_WAIT_MS);

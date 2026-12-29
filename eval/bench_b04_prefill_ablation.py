@@ -21,11 +21,14 @@ Supports `--offline-only` for pure static budget/retention analysis with zero LL
 import argparse
 import json
 import math
+import re
 import statistics
+import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from urllib.parse import urlparse
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -422,6 +425,49 @@ def run_live_prefill_ablation(
     }
 
 
+def verify_adb_forwarded_phone(
+    base_url: str,
+    *,
+    platform: str = sys.platform,
+    adb_fn: Optional[Callable[..., bytes]] = None,
+    tasklist_fn: Optional[Callable[[], str]] = None,
+) -> Dict[str, Any]:
+    """Confirm `base_url` is an ADB-forwarded Android phone server, never a local Windows llama-server."""
+    parsed = urlparse(base_url)
+    host = (parsed.hostname or "").lower()
+    port = parsed.port
+    if host not in ("127.0.0.1", "localhost") or port is None:
+        raise SystemExit(f"--adb-forwarded-phone requires loopback URL with port, got: {base_url}")
+
+    if platform == "win32":
+        if tasklist_fn is None:
+            out = subprocess.run(
+                ["tasklist", "/FI", "IMAGENAME eq llama-server.exe", "/NH"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5,
+            ).stdout
+        else:
+            out = tasklist_fn()
+        if "llama-server.exe" in (out or "").lower():
+            raise SystemExit(
+                "Local Windows llama-server.exe is running; refusing --adb-forwarded-phone to prevent local inference."
+            )
+
+    if adb_fn is None:
+        import ui_tree
+        adb_fn = ui_tree.adb
+    forwards = adb_fn("forward", "--list", timeout=5).decode("utf-8", "replace")
+    fwd_re = re.compile(rf"^\s*(\S+)\s+tcp:{port}\s+tcp:\d+", re.MULTILINE)
+    m_fwd = fwd_re.search(forwards)
+    if not m_fwd:
+        raise SystemExit(
+            f"No ADB TCP forward found for tcp:{port}. Start phone server with scripts/start_phone_server.py first."
+        )
+    phone_pid = adb_fn("shell", "pidof", "llama-server", timeout=5).decode("utf-8", "replace").strip()
+    if not re.search(r"\b\d+\b", phone_pid):
+        raise SystemExit("Phone has no running llama-server process (pidof llama-server is empty).")
+    return {"serial": m_fwd.group(1), "port": port, "phone_llama_pid": int(phone_pid.split()[0])}
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--eval-jsonl", type=Path, default=ROOT / "data" / "b04_planner_val.jsonl")
@@ -429,9 +475,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--raw-parquet-limit", type=int, default=120)
     p.add_argument("--base-url", default=DEFAULT_BASE_URL)
     p.add_argument("--prompt-mode", choices=("v1", "v2"), default="v1")
+    p.add_argument("--budgets", type=int, nargs="+", default=list(DEFAULT_BUDGETS),
+                   help="Token budgets to run in live ablation (default: 500 350 250)")
     p.add_argument("--sessions", type=int, default=4)
     p.add_argument("--steps-per-session", type=int, default=5)
     p.add_argument("--offline-only", action="store_true", help="Only run static token budget & target retention study")
+    p.add_argument("--adb-forwarded-phone", action="store_true",
+                   help="Allow loopback URL on Windows ONLY after verifying ADB forward + phone llama-server + zero local llama-server.exe")
     p.add_argument("--out", type=Path, default=None)
     args = p.parse_args(argv)
 
@@ -447,17 +497,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     report: Dict[str, Any] = {
         "prompt_mode": args.prompt_mode,
-        "budgets": list(DEFAULT_BUDGETS),
+        "budgets": list(args.budgets),
         "offline_budget_retention": offline,
         "live_prefill_ablation": None,
     }
 
     if not args.offline_only:
         if sys.platform == "win32" and ("127.0.0.1" in args.base_url or "localhost" in args.base_url):
-            raise SystemExit(
-                "Local Windows live Prefill ablation is strictly forbidden. "
-                "Run live ablation on Colab L4 only, or pass --offline-only."
-            )
+            if not args.adb_forwarded_phone:
+                raise SystemExit(
+                    "Local Windows live Prefill ablation is strictly forbidden. "
+                    "Run live ablation on Colab L4, pass --adb-forwarded-phone for an ADB-forwarded phone server, or pass --offline-only."
+                )
+            report["phone_forward_verified"] = verify_adb_forwarded_phone(args.base_url)
         ok, msg = health(args.base_url)
         if not ok:
             raise SystemExit(f"llama-server unavailable at {args.base_url}: {msg}")
@@ -467,7 +519,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         report["live_prefill_ablation"] = run_live_prefill_ablation(
             sessions,
             base_url=args.base_url,
-            budgets=DEFAULT_BUDGETS,
+            budgets=tuple(args.budgets),
             system_prompt=sys_prompt,
         )
 

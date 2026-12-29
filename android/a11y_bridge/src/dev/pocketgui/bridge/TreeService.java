@@ -191,6 +191,15 @@ public final class TreeService extends AccessibilityService {
         }
     }
 
+    ActionExecutor.Outcome imeEnter(String pkg, String label, String rid, String bounds,
+            String actionId, long timeoutMs, boolean readback)
+            throws org.json.JSONException, InterruptedException {
+        synchronized (dumpLock) {
+            return new ActionExecutor(this, actionLedger)
+                    .imeEnter(pkg, label, rid, bounds, actionId, timeoutMs, readback);
+        }
+    }
+
     long connectedAtUptime() {
         return connectedAtUptime;
     }

@@ -64,6 +64,12 @@ public final class ActionIdentityHostTest {
         failed += check("non-clickable editable field", ActionIdentity.uniqueEditable(nodes(
                 nonClickableEditable("pkg", "搜索", "", "[100,100][800,200]")),
                 "pkg", "搜索", "[100,100][800,200]").ok);
+        failed += check("ime_enter editable wins over same-label suggestion row",
+                ActionIdentity.uniqueEditable(nodes(
+                        editable("pkg", "端侧大模型", "", "[121,132][782,242]"),
+                        nc("pkg", "", "", java.util.Collections.singletonList("端侧大模型"),
+                                "[0,253][1080,374]", true, true, false, false)),
+                        "pkg", "端侧大模型", "[121,132][782,242]").ok);
         failed += check("focus unique field", ActionIdentity.uniqueFocusable(nodes(
                 editable("pkg", "搜索", "", "[100,100][800,200]")),
                 "pkg", "搜索", "[100,100][800,200]").ok);

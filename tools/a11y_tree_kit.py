@@ -7,9 +7,12 @@ This round does not connect to a device.
 """
 
 import argparse
+from datetime import datetime, timezone
 import json
 import sys
+import time
 from pathlib import Path
+from typing import Callable, Optional
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -17,7 +20,7 @@ if str(ROOT) not in sys.path:
 
 from a11y_sanitize import SCHEMA_VERSION, assert_record_clean, load_jsonl, sanitize_record, sanitize_xml
 from a11y_verify import readback_evidence
-from ui_tree import parse
+from ui_tree import foreground_package, parse
 
 MOCK_SCENARIOS = (
     "nav_settings",
@@ -154,21 +157,161 @@ def replay(path: Path) -> dict:
     return {"count": len(rows), "kinds": kinds}
 
 
+def capture_live_record(
+    *,
+    episode_id: str,
+    scenario: str,
+    goal: str = "",
+    split_hint: str = "train",
+    template_family: str = "",
+    expected_pkg: str = "",
+    width: int = 1080,
+    height: int = 2400,
+    dump_fn: Optional[Callable[[], Optional[str]]] = None,
+) -> dict:
+    """Read-only active-window dump -> immediate full sanitization -> PII audit.
+
+    Never dispatches any tap, swipe, back or input action and never returns unsanitized XML.
+    """
+    if dump_fn is None:
+        import a11y_bridge
+        raw_xml = a11y_bridge.dump_xml(retries=2, windows="active", fresh=True)
+    else:
+        raw_xml = dump_fn()
+    clean_xml = sanitize_xml(raw_xml or "<hierarchy></hierarchy>")
+    nodes = parse(clean_xml)
+    pkg = foreground_package(nodes) or expected_pkg
+    row = {
+        "schema_version": SCHEMA_VERSION,
+        "sanitized": True,
+        "episode_id": episode_id,
+        "template_family": template_family or f"live_{scenario}",
+        "split_hint": split_hint,
+        "goal": goal or f"live {scenario}",
+        "pkg": pkg,
+        "history": [],
+        "screen_size": [int(width), int(height)],
+        "raw_xml": clean_xml,
+        "target_action": {"action": "back"},
+        "target_label": "",
+        "target_bounds": None,
+        "scenario": scenario,
+        "allow_empty_tree": len(nodes) == 0,
+        "no_premature_done": len(nodes) == 0,
+        "recovery_case": False,
+        "captured_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "before": {"pkg": pkg},
+        "after": None,
+        "result": None,
+        "failure_reason": "empty_tree" if len(nodes) == 0 else None,
+        "evidence": readback_evidence(nodes, expected_pkg or pkg),
+    }
+    clean_row = sanitize_record(row)
+    assert_record_clean(clean_row)
+    return clean_row
+
+
+def capture_live_session(
+    out_path: Path,
+    *,
+    episode_id: str,
+    scenario: str,
+    goal: str = "",
+    split_hint: str = "train",
+    template_family: str = "",
+    expected_pkg: str = "",
+    count: int = 1,
+    interval_s: float = 0.0,
+    interactive: bool = False,
+    width: int = 1080,
+    height: int = 2400,
+    dump_fn: Optional[Callable[[], Optional[str]]] = None,
+    input_fn: Callable[[str], str] = input,
+) -> dict:
+    """Append sanitized read-only captures to ``out_path`` (never writes raw XML to disk)."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    captured = 0
+    kinds = {}
+    max_steps = max(1, int(count))
+    step = 0
+    while True:
+        if interactive:
+            cmd = input_fn(f"[live capture #{step + 1}] press Enter to snapshot (or q to stop): ").strip().lower()
+            if cmd in ("q", "quit", "exit"):
+                break
+        elif step >= max_steps:
+            break
+        step += 1
+        rec = capture_live_record(
+            episode_id=episode_id,
+            scenario=f"{scenario}_s{step:02d}" if (interactive or max_steps > 1) else scenario,
+            goal=goal,
+            split_hint=split_hint,
+            template_family=template_family or f"live_{scenario}",
+            expected_pkg=expected_pkg,
+            width=width,
+            height=height,
+            dump_fn=dump_fn,
+        )
+        with out_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        captured += 1
+        kind = (rec.get("evidence") or {}).get("tree_kind", "unknown")
+        kinds[kind] = kinds.get(kind, 0) + 1
+        if not interactive and step < max_steps and interval_s > 0:
+            time.sleep(interval_s)
+    return {
+        "captured": captured,
+        "out": str(out_path),
+        "schema_version": SCHEMA_VERSION,
+        "episode_id": episode_id,
+        "kinds": kinds,
+    }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Sanitize and replay b04_real_tree_v1 JSONL")
     ap.add_argument("--mock-out", default="", help="write mock JSONL covering required scenarios")
     ap.add_argument("--sanitize", default="", help="sanitize an existing JSONL in place to --out")
-    ap.add_argument("--out", default="", help="output path for --sanitize")
+    ap.add_argument("--out", default="", help="output path for --sanitize or --live")
     ap.add_argument("--replay", default="", help="replay a sanitized JSONL")
-    ap.add_argument("--live", action="store_true", help="controlled live-capture entry; still refused until a later authorized phone session")
-    ap.add_argument("--operator-ack", default="", help="must equal authorized-session before any future live capture")
+    ap.add_argument("--live", action="store_true", help="controlled read-only live capture (requires --operator-ack authorized-session and --out)")
+    ap.add_argument("--operator-ack", default="", help="must equal authorized-session for --live")
+    ap.add_argument("--episode-id", default="live_ep01", help="episode identifier for --live")
+    ap.add_argument("--scenario", default="live_screen", help="scenario label for --live")
+    ap.add_argument("--goal", default="", help="task goal label for --live")
+    ap.add_argument("--split-hint", choices=("train", "val", "test"), default="train")
+    ap.add_argument("--template-family", default="", help="template family tag for --live")
+    ap.add_argument("--expected-pkg", default="", help="optional expected package for --live")
+    ap.add_argument("--count", type=int, default=1, help="number of snapshots in non-interactive --live mode")
+    ap.add_argument("--interval", type=float, default=1.0, help="seconds between snapshots when --count > 1")
+    ap.add_argument("--interactive", action="store_true", help="wait for Enter before each --live snapshot")
+    ap.add_argument("--width", type=int, default=1080)
+    ap.add_argument("--height", type=int, default=2400)
     args = ap.parse_args()
     if args.live:
         if args.operator_ack != "authorized-session":
             print("live capture requires --operator-ack authorized-session", file=sys.stderr)
             return 2
-        print("live capture remains disabled in this round; no device will be contacted", file=sys.stderr)
-        return 2
+        if not args.out:
+            print("--out is required with --live (recommended under eval_logs/)", file=sys.stderr)
+            return 2
+        summary = capture_live_session(
+            Path(args.out),
+            episode_id=args.episode_id,
+            scenario=args.scenario,
+            goal=args.goal,
+            split_hint=args.split_hint,
+            template_family=args.template_family,
+            expected_pkg=args.expected_pkg,
+            count=args.count,
+            interval_s=args.interval,
+            interactive=args.interactive,
+            width=args.width,
+            height=args.height,
+        )
+        print(json.dumps(summary, ensure_ascii=False))
+        return 0
     if args.mock_out:
         n = write_mock_jsonl(Path(args.mock_out))
         print(json.dumps({"wrote": n, "path": args.mock_out, "schema_version": SCHEMA_VERSION}))
