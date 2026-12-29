@@ -128,7 +128,7 @@ DoneVerifier = Callable[[Dict[str, Any]], Tuple[bool, str]]
 
 @runtime_checkable
 class C09ExecutionAdapter(Protocol):
-    """Execution/verification interface for the a11y_runtime native bridge.
+    """Execution/verification interface for the C09 / a11y_runtime native bridge (maintained by anti).
 
     `runtime_adapter.A11yRuntimeAdapter` is the implementation. The loop also calls these
     optional hooks when present: `prepare_step(raw_nodes)` before each LLM call and
@@ -1009,7 +1009,7 @@ def run_task_loop(
 ) -> Dict[str, Any]:
     """Run generic A11y numbered tree planner for up to `max_steps` steps.
 
-    If `c09_adapter` (a11y_runtime execution/verification interface) is supplied,
+    If `c09_adapter` (C09 / a11y_runtime native execution/verification interface maintained by anti) is supplied,
     tree dumping, action execution, and `done` readback verification delegate to it.
     `history_vocab` must match the planner's training data; it applies only with an adapter.
 

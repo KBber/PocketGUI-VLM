@@ -20,7 +20,9 @@
 | 训练集 / 验证集规模与配比 | `3,860 / 300`（`zh 27.5% / 30%`） | **`4,000 / 300`**（`en 65% / zh 35%`，`click 47% / swipe_up 16% / back 14% / done 12% / type 11%`） |
 | Token 预算（估 Token P50 / P95 / Max） | Train `445/486/499` | Train **`472/487/498`**，Val **`472/486/490`** |
 
-### Cursor 真实脱敏控件树接入接口（`--real-trees-jsonl`）
+### anti 交付的脱敏控件树接入接口（`--real-trees-jsonl`）
+
+无障碍桥由 anti 维护，B04 训练与推理由 Antigravity 负责。`cursor_real_*` 是已有样本的来源和分组标识，保留原值以便复现。
 - 已在 [scripts/build_b04_planner_data.py](../scripts/build_b04_planner_data.py) 预留 `load_real_desensitized_trees()`，版本契约 `schema_version = "b04_real_tree_v1"`：
   - 强制要求 `sanitized: true` 并对 `goal`、`history`、`raw_xml` 做手机号/邮箱 PII 拦截；
   - 支持 `raw_xml`（走 `ui_tree.parse` + `prune_ui_tree`）或结构化 `nodes` 列表；
@@ -89,7 +91,7 @@
 
 ## 5. B04-v2 训练方案（待统一安排算力后执行）
 
-1. **数据接入**：若 Cursor 已交付脱敏真实控件树，直接通过 `--real-trees-jsonl` 并入并重新通过 `verify_gates()` 全部 0 泄漏与模板族隔离检查；
+1. **数据接入**：若 anti 已交付脱敏真实控件树，直接通过 `--real-trees-jsonl` 并入并重新通过 `verify_gates()` 全部 0 泄漏与模板族隔离检查；
 2. **基座与训练**：继续从干净原版 `Qwen/Qwen2.5-3B-Instruct`（禁用视觉权重）起训：
    ```bash
    python3 scripts/run_b04_planner.py --model-size 3b --max-length 640 --epochs 3
