@@ -7,11 +7,14 @@ template-family-disjoint validation/test JSONL, reporting:
   - Target Accuracy (ID accuracy on click/type ground-truth steps)
   - Exact Action Match (action + ID + normalized type text)
   - False Done Rate (overall non-done samples + 5 anti-premature-done buckets)
+  - Done Recall / Precision and False Back Rate (a planner that never says `done` has 0 false done)
+  - Error Diagnosis (wrong action / target / text / parse error, by language and tree size)
   - Recovery Accuracy (stall / error / wrong-app / empty-tree recovery cases)
   - ID Perturbation Stress Test (before vs after random UI-tree row shuffling & ID remapping)
   - Layout-Only Majority Baseline (ignores text, goal, package, and history)
 
-Never relies solely on token_acc. Supports `--dry-run` for offline baseline & self-check.
+Never relies solely on token_acc. Supports `--dry-run` for offline baseline & self-check, and
+`--rescore PREDS.jsonl` to score archived predictions without a model.
 """
 
 import argparse
@@ -187,6 +190,13 @@ def compute_metrics(records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     non_done_recs = [r for r in records if r["gold_action"] != "done"]
     false_done = sum(1 for r in non_done_recs if r["pred_action"] == "done")
 
+    done_gold = n - len(non_done_recs)
+    done_hit = sum(1 for r in records if r["gold_action"] == "done" and r["pred_action"] == "done")
+    done_pred = done_hit + false_done
+
+    non_back_recs = [r for r in records if r["gold_action"] != "back"]
+    false_back = sum(1 for r in non_back_recs if r["pred_action"] == "back")
+
     nd_recs = [r for r in records if r.get("no_premature_done")]
     nd_false_done = sum(1 for r in nd_recs if r["pred_action"] == "done")
     nd_by_kind: Dict[str, Dict[str, Any]] = {}
@@ -228,6 +238,13 @@ def compute_metrics(records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         "false_done_count": false_done,
         "false_done_denom": len(non_done_recs),
         "false_done_rate": round(false_done / len(non_done_recs), 4) if non_done_recs else 0.0,
+        "done_gold_n": done_gold,
+        "done_pred_n": done_pred,
+        "done_recall": round(done_hit / done_gold, 4) if done_gold else None,
+        "done_precision": round(done_hit / done_pred, 4) if done_pred else None,
+        "false_back_count": false_back,
+        "false_back_denom": len(non_back_recs),
+        "false_back_rate": round(false_back / len(non_back_recs), 4) if non_back_recs else None,
         "no_premature_done_n": len(nd_recs),
         "no_premature_done_false_done": nd_false_done,
         "no_premature_done_false_done_rate": round(nd_false_done / len(nd_recs), 4) if nd_recs else None,
@@ -238,6 +255,110 @@ def compute_metrics(records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         "wall_ms_p50": _p(wall_ms, 0.5),
         "wall_ms_p90": _p(wall_ms, 0.9),
         "prompt_ms_p50": _p(prompt_ms, 0.5),
+    }
+
+
+ERROR_KINDS = ("wrong_action", "wrong_target", "wrong_text", "parse_error")
+# Upper bound (inclusive) of each bucket: controls shown to the planner after pruning.
+TREE_SIZE_BUCKETS = ((0, "0"), (8, "1-8"), (16, "9-16"), (24, "17-24"))
+_TREE_SIZE_ORDER = (*(name for _, name in TREE_SIZE_BUCKETS), "25+", "unknown")
+
+
+def tree_size_bucket(size: Any) -> str:
+    if type(size) is not int or size < 0:
+        return "unknown"
+    return next((name for top, name in TREE_SIZE_BUCKETS if size <= top), "25+")
+
+
+def classify_error(rec: Dict[str, Any]) -> Optional[str]:
+    """First thing that went wrong in one prediction, or None when it is an exact match."""
+    if rec["exact_ok"]:
+        return None
+    if not rec["parse_ok"]:
+        return "parse_error"
+    if not rec["action_ok"]:
+        return "wrong_action"
+    return "wrong_text" if rec["target_ok"] else "wrong_target"
+
+
+def _error_block(records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    counts: Counter[str] = Counter()
+    swaps: Counter[str] = Counter()
+    reasons: Counter[str] = Counter()
+    for r in records:
+        kind = classify_error(r)
+        if kind is None:
+            continue
+        counts[kind] += 1
+        if kind == "wrong_action":
+            swaps[f"{r['gold_action']}->{r['pred_action']}"] += 1
+        elif kind == "parse_error":
+            # Separates bad model output from failed requests such as `URLError`.
+            reasons[str(r.get("error") or "unknown").split("(")[0][:48]] += 1
+    n, misses = len(records), sum(counts.values())
+    return {
+        "n": n,
+        "misses": misses,
+        "miss_rate": round(misses / n, 4) if n else None,
+        **{kind: counts[kind] for kind in ERROR_KINDS},
+        "wrong_action_pairs": dict(swaps.most_common()),
+        "parse_error_reasons": dict(reasons.most_common()),
+    }
+
+
+def diagnose_errors(records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    """Break misses down by cause: overall, per language, and by tree size.
+
+    Each miss has exactly one cause, so the four causes always add up to `misses`. Records
+    without `tree_size` (written before it was logged) fall in the `unknown` bucket.
+    """
+    def by_size(rows: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+        groups: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+        for r in rows:
+            groups[tree_size_bucket(r.get("tree_size"))].append(r)
+        return {name: _error_block(groups[name]) for name in _TREE_SIZE_ORDER if name in groups}
+
+    langs = {"en": [], "zh": []}  # type: Dict[str, List[Dict[str, Any]]]
+    for r in records:
+        langs.setdefault(r.get("lang") or "unknown", []).append(r)
+    return {
+        "overall": _error_block(records),
+        "by_lang": {
+            lang: {**_error_block(rows), "by_tree_size": by_size(rows)} for lang, rows in langs.items()
+        },
+        "by_tree_size": by_size(records),
+    }
+
+
+def summarize_records(records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    return {
+        "overall": compute_metrics(records),
+        "en": compute_metrics([x for x in records if x["lang"] == "en"]),
+        "zh": compute_metrics([x for x in records if x["lang"] == "zh"]),
+        "error_diagnosis": diagnose_errors(records),
+    }
+
+
+def rescore_predictions(
+    records: Sequence[Dict[str, Any]],
+    eval_rows: Sequence[Dict[str, Any]] = (),
+    split: str = "clean",
+) -> Dict[str, Any]:
+    """Score saved predictions offline. `eval_rows` supplies tree sizes missing from old records."""
+    sizes = {
+        _sample_id(split, i, row): len(parse_prompt_elements(row["messages"][1]["content"]))
+        for i, row in enumerate(eval_rows, 1)
+    }
+    filled = [
+        {**r, "tree_size": r["tree_size"] if r.get("tree_size") is not None else sizes.get(r.get("sample_id"))}
+        for r in records
+    ]
+    return {
+        "n": len(filled),
+        "matched_eval_rows": sum(1 for r in filled if r.get("sample_id") in sizes),
+        "model_tags": sorted({str(r.get("model_tag") or "") for r in filled}),
+        "config_fingerprints": sorted({str(r.get("config_fingerprint") or "") for r in filled}),
+        "model": summarize_records(filled),
     }
 
 
@@ -449,7 +570,8 @@ def evaluate_model_on_rows(
     for idx, r in enumerate(rows, 1):
         sid = _sample_id(split, idx, r)
         if sid in done_by_sid:
-            recs.append(done_by_sid[sid])
+            # Checkpoints written before tree_size was logged still get one.
+            recs.append({"tree_size": len(parse_prompt_elements(r["messages"][1]["content"])), **done_by_sid[sid]})
             continue
         sys_msg = sys_override if sys_override is not None else r["messages"][0]["content"]
         user_msg = r["messages"][1]["content"]
@@ -498,6 +620,7 @@ def evaluate_model_on_rows(
             "template_family": meta.get("template_family", ""),
             "scenario": meta.get("scenario", ""),
             "lang": meta.get("lang", ""),
+            "tree_size": len(elems),
             "gold_action": gold_obj.get("action"),
             "gold": gold_obj,
             "pred_action": pred_obj.get("action") if isinstance(pred_obj, dict) else None,
@@ -529,12 +652,7 @@ def evaluate_model_on_rows(
                 flush=True,
             )
 
-    summary = {
-        "overall": compute_metrics(recs),
-        "en": compute_metrics([x for x in recs if x["lang"] == "en"]),
-        "zh": compute_metrics([x for x in recs if x["lang"] == "zh"]),
-    }
-    return summary, recs
+    return summarize_records(recs), recs
 
 
 def build_v1_vs_v2_compare_markdown(rep_a: Dict[str, Any], rep_b: Dict[str, Any]) -> str:
@@ -562,12 +680,18 @@ def build_v1_vs_v2_compare_markdown(rep_a: Dict[str, Any], rep_b: Dict[str, Any]
 
     tag_a = rep_a.get("model_tag") or "B04-v1"
     tag_b = rep_b.get("model_tag") or "B04-v2"
+    def _row(name: str, key: str) -> str:
+        a, b = ma.get(key), mb.get(key)
+        # Reports written before this metric existed have no value, which is not the same as 0.
+        diff = b - a if isinstance(a, (int, float)) and isinstance(b, (int, float)) else None
+        return f"| {name} | {_pct_s(a)} | {_pct_s(b)} | {_pp_s(diff)} |"
+
     drop_b = abs(min(0.0, float((pb.get("delta") or {}).get("exact_action_match") or 0.0)))
     targets = [
         ("Action Accuracy >= 80%", (mb.get("action_accuracy") or 0.0) >= 0.80),
         ("Target Accuracy >= 75%", (mb.get("target_accuracy") or 0.0) >= 0.75),
         ("Exact Action Match >= 70%", (mb.get("exact_action_match") or 0.0) >= 0.70),
-        ("False Done Rate <= 3%", (mb.get("false_done_rate") or 1.0) <= 0.03),
+        ("False Done Rate <= 3%", mb.get("false_done_rate") is not None and mb["false_done_rate"] <= 0.03),
         ("ID Perturbation Drop <= 10pp", drop_b <= 0.10),
     ]
 
@@ -582,6 +706,9 @@ def build_v1_vs_v2_compare_markdown(rep_a: Dict[str, Any], rep_b: Dict[str, Any]
         f"| Target Accuracy | {_pct_s(ma.get('target_accuracy'))} | {_pct_s(mb.get('target_accuracy'))} | {_pp_s((mb.get('target_accuracy') or 0) - (ma.get('target_accuracy') or 0))} |",
         f"| Exact Action Match | {_pct_s(ma.get('exact_action_match'))} | {_pct_s(mb.get('exact_action_match'))} | {_pp_s((mb.get('exact_action_match') or 0) - (ma.get('exact_action_match') or 0))} |",
         f"| False Done Rate | {_pct_s(ma.get('false_done_rate'))} | {_pct_s(mb.get('false_done_rate'))} | {_pp_s((mb.get('false_done_rate') or 0) - (ma.get('false_done_rate') or 0))} |",
+        _row(f"Done Recall (n={mb.get('done_gold_n', ma.get('done_gold_n', '?'))})", "done_recall"),
+        _row("Done Precision", "done_precision"),
+        _row("False Back Rate", "false_back_rate"),
         f"| Recovery Accuracy (Exact) | {_pct_s(ma.get('recovery_exact_acc'))} | {_pct_s(mb.get('recovery_exact_acc'))} | {_pp_s((mb.get('recovery_exact_acc') or 0) - (ma.get('recovery_exact_acc') or 0))} |",
         f"| EN Exact Match (n={enb.get('n')}) | {_pct_s(ena.get('exact_action_match'))} | {_pct_s(enb.get('exact_action_match'))} | {_pp_s((enb.get('exact_action_match') or 0) - (ena.get('exact_action_match') or 0))} |",
         f"| ZH Exact Match (n={zhb.get('n')}) | {_pct_s(zha.get('exact_action_match'))} | {_pct_s(zhb.get('exact_action_match'))} | {_pp_s((zhb.get('exact_action_match') or 0) - (zha.get('exact_action_match') or 0))} |",
@@ -631,6 +758,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--checkpoint-dir", type=Path, default=None, help="Directory for config-verified per-step JSONL resume checkpoints")
     p.add_argument("--compare", nargs=2, type=Path, metavar=("V1_JSON", "V2_JSON"),
                    help="Fairly compare two completed JSON reports (refuses mismatched datasets/protocols)")
+    p.add_argument("--rescore", type=Path, metavar="PREDS_JSONL",
+                   help="Score saved clean predictions offline (no model). Uses --eval-jsonl for tree sizes if it exists")
     p.add_argument("--compare-out", type=Path, default=None, help="Optional Markdown output path for --compare")
     p.add_argument("--out", type=Path, default=None)
     args = p.parse_args(argv)
@@ -645,8 +774,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             args.compare_out.write_text(md, encoding="utf-8")
         return 0
 
+    if args.rescore:
+        def _read(path: Path) -> List[Dict[str, Any]]:
+            return [json.loads(ln) for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+
+        result = rescore_predictions(
+            _read(args.rescore), _read(args.eval_jsonl) if args.eval_jsonl.is_file() else ())
+        text = json.dumps(result, indent=2, ensure_ascii=False)
+        print(text)
+        if args.out is not None:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            args.out.write_text(text + "\n", encoding="utf-8")
+        return 0
+
     if not args.dry_run and sys.platform == "win32" and ("127.0.0.1" in args.base_url or "localhost" in args.base_url):
         raise SystemExit(
+            ""
             "Local Windows model evaluation is strictly forbidden to protect host memory/DWM. "
             "Run live evaluation on Colab L4 only, or pass --dry-run / --compare for offline checks."
         )

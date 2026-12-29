@@ -68,6 +68,11 @@ _BLOCKED_FIELDS = {
     "comment": re.compile(r"评论|说点|弹幕|回复|comment|reply", re.IGNORECASE),
     "message": re.compile(r"发消息|发信息|私信|message", re.IGNORECASE),
 }
+# A field with no label can still be typed into by resource-id, so its id is the only clue left.
+_BLOCKED_FIELD_IDS = {
+    "comment": re.compile(r"comment|reply|danmaku|danmu|barrage", re.IGNORECASE),
+    "message": re.compile(r"message|chat|(?:^|_)(?:msg|im|dm)(?:_|$)", re.IGNORECASE),
+}
 _BOOKMARK_WORD = re.compile(r"收藏|\b(?:bookmark|favou?rite|save|star)(?:d|ed|red)?\b", re.IGNORECASE)
 _BOOKMARK_NAVIGATION = re.compile(r"我的收藏|收藏(?:夹|列表|内容)|(?:my )?(?:bookmarks|favou?rites)", re.IGNORECASE)
 
@@ -101,6 +106,11 @@ def classify_input(node: Node) -> str:
     for kind, pattern in _BLOCKED_FIELDS.items():
         if pattern.search(text):
             return kind
+    if not text.strip():
+        name = node.attr.get("resource-id", "").rpartition("/")[2]
+        for kind, pattern in _BLOCKED_FIELD_IDS.items():
+            if pattern.search(name):
+                return kind
     return "type"
 
 

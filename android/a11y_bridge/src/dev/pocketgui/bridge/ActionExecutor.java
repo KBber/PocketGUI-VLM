@@ -45,27 +45,30 @@ final class ActionExecutor {
 
     Outcome back(String pkg, String actionId, long timeoutMs, boolean readback)
             throws JSONException, InterruptedException {
-        return run("back", pkg, null, null, null, null, actionId, timeoutMs, readback);
+        return run("back", pkg, null, null, null, null, null, actionId, timeoutMs, readback);
     }
 
-    Outcome focus(String pkg, String label, String bounds, String actionId, long timeoutMs,
-            boolean readback) throws JSONException, InterruptedException {
-        return run("focus", pkg, label, bounds, null, null, actionId, timeoutMs, readback);
-    }
-
-    Outcome setText(String pkg, String label, String bounds, String text, String actionId,
+    /** {@code rid} identifies the field only when {@code label} is blank. */
+    Outcome focus(String pkg, String label, String rid, String bounds, String actionId,
             long timeoutMs, boolean readback) throws JSONException, InterruptedException {
-        return run("set_text", pkg, label, bounds, null, text, actionId, timeoutMs, readback);
+        return run("focus", pkg, label, rid, bounds, null, null, actionId, timeoutMs, readback);
+    }
+
+    /** {@code rid} identifies the field only when {@code label} is blank. */
+    Outcome setText(String pkg, String label, String rid, String bounds, String text,
+            String actionId, long timeoutMs, boolean readback)
+            throws JSONException, InterruptedException {
+        return run("set_text", pkg, label, rid, bounds, null, text, actionId, timeoutMs, readback);
     }
 
     private Outcome run(String cmd, String pkg, String label, String bounds, String direction,
             String actionId, long timeoutMs, boolean readback)
             throws JSONException, InterruptedException {
-        return run(cmd, pkg, label, bounds, direction, null, actionId, timeoutMs, readback);
+        return run(cmd, pkg, label, null, bounds, direction, null, actionId, timeoutMs, readback);
     }
 
-    private Outcome run(String cmd, String pkg, String label, String bounds, String direction,
-            String text, String actionId, long timeoutMs, boolean readback)
+    private Outcome run(String cmd, String pkg, String label, String rid, String bounds,
+            String direction, String text, String actionId, long timeoutMs, boolean readback)
             throws JSONException, InterruptedException {
         final Outcome cached = replay(actionId);
         if (cached != null) {
@@ -111,7 +114,7 @@ final class ActionExecutor {
             performed = snap.refs.get(decision.index).performAction(AccessibilityNodeInfo.ACTION_CLICK);
         } else if ("focus".equals(cmd)) {
             final ActionIdentity.Decision decision =
-                    ActionIdentity.uniqueFocusable(snap.nodes, pkg, label, bounds);
+                    ActionIdentity.uniqueFocusable(snap.nodes, pkg, label, rid, bounds);
             if (!decision.ok) {
                 meta.put("error", decision.error);
                 return remember(actionId, out);
@@ -133,7 +136,7 @@ final class ActionExecutor {
                 return remember(actionId, out);
             }
             final ActionIdentity.Decision decision =
-                    ActionIdentity.uniqueEditable(snap.nodes, pkg, label, bounds);
+                    ActionIdentity.uniqueEditable(snap.nodes, pkg, label, rid, bounds);
             if (!decision.ok) {
                 meta.put("error", decision.error);
                 return remember(actionId, out);
@@ -305,7 +308,8 @@ final class ActionExecutor {
                 node.isScrollable(),
                 node.isPassword(),
                 node.isEditable(),
-                node.isFocusable()));
+                node.isFocusable(),
+                str(node.getViewIdResourceName())));
         snap.refs.add(node);
         final int count = node.getChildCount();
         for (int i = 0; i < count; i++) {

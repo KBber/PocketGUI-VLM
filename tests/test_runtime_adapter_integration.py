@@ -11,6 +11,7 @@ from unittest import mock
 from xml.sax.saxutils import quoteattr
 
 import a11y_bridge
+import a11y_executor
 from scripts import exp_a11y_tree_planner as pf
 import runtime_adapter as ra
 import ui_tree
@@ -65,6 +66,7 @@ class FakeBridge:
         self.calls = []       # every request that reached the phone
         self.effects = {}     # command -> new xml, or callable
         self.replies = {}     # command -> list of canned receipts, used first
+        self.rids = []        # rid passed to each focus / set_text
         self.before = {}      # command -> callable, run when the request arrives
 
     def sent(self, *names):
@@ -73,7 +75,7 @@ class FakeBridge:
     def dump_xml(self, retries=3, windows="active", fresh=True, timeout=6.0):
         return self.xml
 
-    def _run(self, name, *detail, find=None):
+    def _run(self, name, *detail, find=None, error=None):
         self.calls.append((name, *detail))
         if name in self.before:
             self.before[name]()
@@ -84,6 +86,9 @@ class FakeBridge:
             return {"ok": False, "performed": False, "changed": False, **reply}
         if find is not None and not find():
             return {"ok": False, "performed": False, "changed": False, "error": "stale_control"}
+        refused = error() if error is not None else None
+        if refused:
+            return {"ok": False, "performed": False, "changed": False, "error": refused}
         old = self.xml
         self._apply(name, detail)
         return {"ok": True, "performed": True, "changed": self.xml != old, "error": None}
@@ -102,14 +107,33 @@ class FakeBridge:
             )
         return find
 
+    def _field(self, name, detail, package, label, bounds, rid):
+        """focus / set_text matching, following ActionIdentity.uniqueCapable."""
+        def error():
+            if label:
+                return None if self._finder(package, label, bounds)() else "stale_control"
+            if not rid:
+                return "missing_identity"
+            hits = [n for n in ui_tree.parse(self.xml)
+                    if n.attr["package"] == package and n.attr["resource-id"] == rid]
+            if len(hits) != 1:
+                return "ambiguous_target" if hits else "target_missing"
+            if hits[0].bounds != tuple(bounds):
+                return "stale_control"
+            if hits[0].flag("password"):
+                return "password_blocked"
+            return "semantic_conflict" if hits[0].labels() or hits[0].attr["hint"] else None
+        self.rids.append(rid)
+        return self._run(name, detail, error=error)
+
     def click(self, package, label, bounds, **_):
         return self._run("click", label, find=self._finder(package, label, bounds))
 
-    def focus(self, package, label, bounds, **_):
-        return self._run("focus", label, find=self._finder(package, label, bounds))
+    def focus(self, package, label, bounds, *, rid="", **_):
+        return self._field("focus", label, package, label, bounds, rid)
 
-    def set_text(self, package, label, bounds, text, **_):
-        return self._run("set_text", text, find=self._finder(package, label, bounds))
+    def set_text(self, package, label, bounds, text, *, rid="", **_):
+        return self._field("set_text", text, package, label, bounds, rid)
 
     def scroll(self, package, direction="forward", *, label="", bounds=None, **_):
         return self._run("scroll", tuple(bounds) if bounds else None)
@@ -414,11 +438,90 @@ class RecoveryAndHistoryTests(AdapterCase):
         self.assertEqual("empty_tree", self.adapter.prepare_step([])["reason"])
         self.assertEqual([], self.phone.calls)
 
-    def test_blank_search_box_is_missing_identity(self):
+    def type_into_blank(self, *nodes, **kw):
+        self.start(screen(node("首页推荐", y=300), *nodes), **kw)
+        self.phone.effects["set_text"] = lambda text: screen(node("首页推荐", y=300), field(text, hint=""))
+        return self.do({"action": "type", "text": "推理"}, label="输入框")
+
+    def test_blank_search_box_with_unique_rid(self):
+        result = self.type_into_blank(field(hint=""))
+        self.assertTrue(result["ok"] and result["verified"], result)
+        self.assertEqual([("focus", ""), ("set_text", "推理")], self.phone.calls)
+        self.assertEqual(["app:id/query"] * 2, self.phone.rids)
+
+    def test_labelled_field_does_not_use_rid(self):
+        self.start(SEARCH)
+        self.phone.effects["set_text"] = lambda text: screen(field(text), button("搜索", y=300))
+        self.assertTrue(self.do({"action": "type", "text": "推理"}, label="搜索内容")["ok"])
+        self.assertEqual(["", ""], self.phone.rids)
+
+    def test_blank_field_without_usable_rid_is_refused(self):
+        rid = "app:id/query"
+        for name, error, nodes in (
+            ("no rid", "missing_identity", [field(hint="", rid="")]),
+            ("rid shared with a plain view", "ambiguous_target", [field(hint=""), node(rid=rid, y=700)]),
+            ("rid shared with a disabled view", "ambiguous_target",
+             [field(hint=""), node(rid=rid, y=700).replace('enabled="true"', 'enabled="false"')]),
+            ("password", "password_blocked", [field(hint="", password=True)]),
+        ):
+            with self.subTest(name):
+                self.assertEqual(error, self.type_into_blank(*nodes)["error"])
+                self.assertEqual([], self.phone.calls)
+        with self.subTest("two blank fields share the rid"):
+            self.start(screen(node("首页推荐", y=300), field(hint=""), field(hint="", y=700)))
+            _, elements, pkg = self.plan({"action": "back"})
+            idx = next(e.idx for e in elements if e.editable)
+            result = self.run_plan(({"action": "type", "id": idx, "text": "推理"}, elements, pkg))
+            self.assertEqual("ambiguous_target", result["error"])
+            self.assertEqual([], self.phone.calls)
+
+    def test_rid_resolver_alone_fails_closed(self):
+        for name, error, target in (
+            ("no rid", "missing_identity", field(hint="", rid="")),
+            ("password", "password_blocked", field(hint="", password=True)),
+            ("disabled", "not_enabled", field(hint="").replace('enabled="true"', 'enabled="false"')),
+            ("not editable", "not_editable", node(rid="app:id/query")),
+            ("has a label", "semantic_conflict", field()),
+        ):
+            with self.subTest(name):
+                nodes = ui_tree.parse(screen(target))
+                with self.assertRaises(a11y_executor.A11yActionRejected) as caught:
+                    a11y_executor.resolve_blank_editable_rid(nodes[0], nodes, W, H, expected_pkg=APP)
+                self.assertEqual(error, caught.exception.reason)
+
+    def test_blank_comment_or_message_box_is_refused_by_rid(self):
+        for name in ("comment_edit", "et_reply", "chat_input", "im_text", "msg_box"):
+            with self.subTest(name):
+                self.assertEqual("blocked_action", self.type_into_blank(field(hint="", rid="app:id/" + name))["error"])
+                self.assertEqual([], self.phone.calls)
+
+    def test_blank_field_is_never_clicked_by_rid(self):
         self.start(screen(node("首页推荐", y=300), field(hint="")))
-        result = self.do({"action": "type", "text": "推理"}, label="输入框")
-        self.assertEqual("missing_identity", result["error"])
+        self.assertEqual("missing_identity", self.click("输入框")["error"])
         self.assertEqual([], self.phone.calls)
+
+    def test_blank_field_changes_between_focus_and_typing(self):
+        def now_labelled():
+            self.phone.xml = screen(node("首页推荐", y=300), field(hint="说点什么"))
+        self.start(screen(node("首页推荐", y=300), field(hint="")))
+        self.phone.before["set_text"] = now_labelled
+        result = self.do({"action": "type", "text": "推理"}, label="输入框")
+        self.assertEqual("semantic_conflict", result["error"])
+        self.assertFalse(result["ok"])
+
+    def test_old_apk_without_rid_support_is_refused(self):
+        self.start(screen(node("首页推荐", y=300), field(hint="")))
+        self.phone.replies["focus"] = [{"error": "missing_identity"}]
+        self.assertEqual("missing_identity", self.do({"action": "type", "text": "推理"}, label="输入框")["error"])
+        self.assertEqual(1, len(self.phone.calls))
+
+    def test_bridge_sends_rid_only_for_a_blank_label(self):
+        with mock.patch.object(a11y_bridge, "request", return_value=({"ok": True, "performed": True}, b"")) as req:
+            for call in (a11y_bridge.focus, lambda *a, **k: a11y_bridge.set_text(*a, "推理", **k)):
+                call(APP, "", (0, 0, 1, 1), rid="app:id/query")
+                self.assertEqual("app:id/query", req.call_args.kwargs["rid"])
+                call(APP, "搜索", (0, 0, 1, 1), rid="app:id/query")
+                self.assertNotIn("rid", req.call_args.kwargs)
 
     def test_scroll_ambiguity_has_no_swipe_fallback(self):
         pager = dict(cls="ViewPager", scrollable=True, y=200, h=1800)
@@ -451,7 +554,7 @@ class RecoveryAndHistoryTests(AdapterCase):
         self.assertEqual([("click", "未收藏")], self.phone.calls)
 
     def test_loop_history_uses_trained_strings(self):
-        self.start(screen(node("首页推荐", y=300), field(hint="")))
+        self.start(screen(node("首页推荐", y=300), field(hint="", rid="")))
         outputs = ('{"action":"type","id":0,"text":"推理"}', '{"action":"done","result":"完成"}', '{"action":"back"}')
         for vocab, first, second in (
             ("v2", "error(ambiguous_target)", "error(done_rejected:em…)"),

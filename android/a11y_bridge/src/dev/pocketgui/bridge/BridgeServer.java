@@ -373,14 +373,14 @@ final class BridgeServer implements Runnable {
                             !"0".equals(args.get("readback"))), reply);
                     break;
                 case "focus":
-                    act(svc.focus(args.get("pkg"), args.get("label"), args.get("bounds"),
-                            args.get("action_id"),
+                    act(svc.focus(args.get("pkg"), args.get("label"), args.get("rid"),
+                            args.get("bounds"), args.get("action_id"),
                             num(args, "timeout_ms", 2000, 50, MAX_ACTION_TIMEOUT_MS),
                             !"0".equals(args.get("readback"))), reply);
                     break;
                 case "set_text":
-                    act(svc.setText(args.get("pkg"), args.get("label"), args.get("bounds"),
-                            args.get("text"), args.get("action_id"),
+                    act(svc.setText(args.get("pkg"), args.get("label"), args.get("rid"),
+                            args.get("bounds"), args.get("text"), args.get("action_id"),
                             num(args, "timeout_ms", 2000, 50, MAX_ACTION_TIMEOUT_MS),
                             !"0".equals(args.get("readback"))), reply);
                     break;

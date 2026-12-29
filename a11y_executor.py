@@ -220,6 +220,36 @@ def resolve_editable_for_node(
     raise A11yActionRejected("ambiguous_target")
 
 
+def resolve_blank_editable_rid(
+    target: Node,
+    nodes: Sequence[Node],
+    width: int,
+    height: int,
+    *,
+    expected_pkg: str = "",
+) -> Tuple[str, str, Tuple[int, int, int, int]]:
+    """Bind an editable field with no label to ``(pkg, resource-id, bounds)``.
+
+    For ``focus`` and ``set_text`` only; clicks never use a resource-id. The id must be unique
+    among all nodes of the package, including ones that cannot take text.
+    """
+    try:
+        resolve_editable_for_node(target, nodes, width, height, expected_pkg=expected_pkg)
+    except A11yActionRejected as exc:
+        # missing_identity is raised last, so window, password and enabled checks have passed.
+        if exc.reason != "missing_identity":
+            raise
+    else:
+        raise A11yActionRejected("semantic_conflict")  # it has a label, so that must be used
+    rid = target.attr.get("resource-id", "").strip()
+    if not rid or not _is_editable(target):
+        raise A11yActionRejected("missing_identity")
+    pkg = target.attr.get("package", "")
+    if sum(n.attr.get("package") == pkg and n.attr.get("resource-id", "").strip() == rid for n in nodes) != 1:
+        raise A11yActionRejected("ambiguous_target")
+    return pkg, rid, target.bounds
+
+
 def resolve_click_at_point(
     nodes: Sequence[Node],
     x: int,

@@ -13,6 +13,7 @@ from a11y_executor import (
     dispatch_a11y_result,
     favorite_state,
     node_in_tree,
+    resolve_blank_editable_rid,
     resolve_click_for_node,
     resolve_editable_for_node,
 )
@@ -405,17 +406,26 @@ def execute_input(
             evidence=readback_evidence(before, expected_pkg),
             recovery="need_fresh_tree" if tree_kind in ("empty_tree", "loading") else "wrong_app",
         )
+    by_rid: Dict[str, str] = {}
     try:
-        pkg, label, bounds = resolve_editable_for_node(
-            field, before, width, height, expected_pkg=expected_pkg,
-        )
+        try:
+            pkg, label, bounds = resolve_editable_for_node(
+                field, before, width, height, expected_pkg=expected_pkg,
+            )
+        except A11yActionRejected as exc:
+            if exc.reason != "missing_identity":
+                raise
+            pkg, rid, bounds = resolve_blank_editable_rid(
+                field, before, width, height, expected_pkg=expected_pkg,
+            )
+            label, by_rid = "", {"rid": rid}
         identity = snapshot_identity(field)
     except A11yActionRejected as exc:
         return empty_result(error=exc.reason, elapsed_ms=_ms(t0), receipt=None)
     denied = _denied(gate, t0)
     if denied is not None:
         return denied
-    focus_receipt = a11y_bridge.focus(pkg, label, bounds, readback=False)
+    focus_receipt = a11y_bridge.focus(pkg, label, bounds, readback=False, **by_rid)
     if not focus_receipt.get("ok"):
         classified = classify_receipt(focus_receipt)
         lost = classified.get("kind") == "lost"
@@ -429,7 +439,7 @@ def execute_input(
     denied = _denied(gate, t0, receipt=classify_receipt(focus_receipt), evidence="focused_only")
     if denied is not None:
         return denied
-    set_receipt = a11y_bridge.set_text(pkg, label, bounds, text, readback=False)
+    set_receipt = a11y_bridge.set_text(pkg, label, bounds, text, readback=False, **by_rid)
     classified = classify_receipt(set_receipt)
     if not set_receipt.get("ok"):
         lost = classified.get("kind") == "lost"
@@ -463,7 +473,7 @@ def execute_input(
     result = empty_result(
         performed=True,
         verified=verified,
-        target={"package": pkg, "label": label, "bounds": list(bounds), "text": text},
+        target={"package": pkg, "label": label, "bounds": list(bounds), "text": text, **by_rid},
         before=readback_evidence(before, expected_pkg),
         after=readback_evidence(after, expected_pkg, before_nodes=before),
         state_diff=diff,
