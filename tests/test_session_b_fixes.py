@@ -430,6 +430,46 @@ def feed_screen():
     return screen(tabs, side, node("端侧推理教程", y=1700, w=800), lower, nav)
 
 
+CAPTION = "端侧推理教程第三集"
+BOOKMARK = "未选中，收藏1127"
+TAB_NAMES = ("热点", "直播", "团购", "经验", "同城", "关注", "推荐")
+NAV = ("首页", "朋友", "拍摄", "消息", "我")
+
+
+def tab_strip(names, selected="", **kw):
+    tabs = "".join(button("", desc=t, y=121, h=121, x=138 + 114 * i, w=114, selected=t == selected)
+                   for i, t in enumerate(names))
+    return node(cls="HorizontalScrollView", y=121, h=121, x=138, w=799, scrollable=True, children=tabs, **kw)
+
+
+def rail(desc, y, *inner):
+    """Clickable action whose icon or counter children are clickable as well."""
+    children = "".join(button(t, y=y + 90 + 5 * i, h=50, x=940, w=120) for i, t in enumerate(inner))
+    return node(desc=desc + "，按钮", y=y, h=150, x=930, w=150, cls="LinearLayout", clickable=True, children=children)
+
+
+def real_feed():
+    """35 nodes, shaped like the captured App A feed in FEED_PRUNING_REPORT.md."""
+    page = "".join((
+        node(desc="暂停，按钮", y=121, h=2100, cls="FrameLayout", clickable=True),
+        button("", desc="作者甲头像", y=880, h=140, x=940, w=130),
+        rail("未点赞，喜欢1.4万", 1050, "1.4万"),
+        rail("评论881", 1220, "评论881", "881"),
+        rail("未选中，收藏1127", 1390, "1127"),
+        rail("分享1780", 1560, "1780"),
+        button("", desc="音乐唱片", y=1740, h=130, x=940, w=130),
+        node("作者甲", y=1880, h=60, w=300),
+        node("3天前", y=1880, h=60, x=320, w=200),
+        node("作品含AI生成内容", y=1820, h=50, w=600),
+        button(CAPTION, y=1950, h=200, w=880),
+        node(desc="播放进度", y=2218, h=3, x=33, w=1014, cls="SeekBar", clickable=True),
+    ))
+    top = (button("", desc="侧边栏，按钮", y=121, h=121, w=138) + tab_strip(TAB_NAMES, selected="推荐")
+           + button("", desc="搜索，按钮", y=121, h=121, x=937, w=143))
+    nav = "".join(button("", desc=t + "，按钮", y=2221, h=135, x=216 * i, w=216) for i, t in enumerate(NAV))
+    return screen(pager(FULL, children=pager(FULL, children=pager(MAIN, desc="视频", children=page) + top) + nav))
+
+
 class Pruning(unittest.TestCase):
     HISTORY = ["1:click(3:搜索)->changed", '2:type(1,"端侧大模型")->changed', "3:back->unchanged", "4:swipe_up->changed"]
 
@@ -508,6 +548,92 @@ class Pruning(unittest.TestCase):
     def test_feed_keeps_bookmark_with_v2_prompt_and_long_history(self):
         _, kept, _ = self.prompt(feed_screen(), self.HISTORY)
         self.assertIn("未选中，收藏3341", {e.label for e in kept})
+
+    def by_label(self, *nodes):
+        return {e.label: e for e in pf.prune_ui_tree(tree(screen(*nodes)), W, H)}
+
+    def test_real_feed_fits_every_budget(self):
+        self.assertEqual(35, len(tree(real_feed())))
+        for name, args in {
+            "compact@350": ((), 350, self.COMPACT), "compact@400": ((), 400, self.COMPACT), "v2@500": (),
+            "compact@400, long history": (self.HISTORY, 400, self.COMPACT),
+        }.items():
+            with self.subTest(name):
+                _, kept, _ = self.prompt(real_feed(), *args)
+                self.assertEqual(set(), {"搜索", BOOKMARK, CAPTION, *NAV} - {e.label for e in kept})
+
+    def test_real_feed_limit_with_long_history(self):
+        # Known limit: 4 history steps leave 13-14 lines here, and the bookmark is 15th in line
+        # (11 navigation controls, then the rail from the top). Raise the budget if this matters.
+        for args in ((self.HISTORY, 350, self.COMPACT), (self.HISTORY,)):
+            _, kept, _ = self.prompt(real_feed(), *args)
+            labels = {e.label for e in kept}
+            self.assertLessEqual({"搜索", CAPTION, *NAV}, labels)
+            self.assertNotIn(BOOKMARK, labels)
+
+    def test_real_feed_priorities(self):
+        elements = pf.prune_ui_tree(tree(real_feed()), W, H)
+        labels = [e.label for e in elements]
+        prio = {e.label: e.priority for e in elements}
+        self.assertEqual(len(labels), len(set(labels)))
+        self.assertEqual(set(), {"1.4万", "881", "1127", "1780"} & set(labels))
+        self.assertEqual({"侧边栏", "搜索", "推荐", "热点", "直播", CAPTION, *NAV}, {k for k, p in prio.items() if p == 0})
+        self.assertEqual({"团购", "经验", "同城", "关注", "暂停", "播放进度"}, {k for k, p in prio.items() if p == 2})
+        self.assertEqual(1, prio[BOOKMARK])
+
+    def test_distinct_nested_controls_are_kept(self):
+        card = dict(y=500, h=400, cls="FrameLayout", clickable=True)
+        for name, outer, inner, want in (
+            ("other action", "端侧推理教程", button("收藏", y=700), "收藏"),
+            ("word inside the outer label", "收藏1127", button("收藏", y=700), "收藏"),
+            ("counter that is only part of a number", "收藏1127", button("112", y=700), "112"),
+            ("counter with another unit", "喜欢1.4万", button("1.4", y=700), "1.4"),
+            ("counter the outer label lacks", "端侧推理教程", button("33", y=700), "33"),
+            ("switch in a row of the same name", "蓝牙", button("蓝牙", y=700, checkable=True), "蓝牙"),
+            ("text field", "搜索", field("搜索", hint="", y=700), "搜索"),
+        ):
+            with self.subTest(name):
+                elements = pf.prune_ui_tree(tree(screen(node(desc=outer, children=inner, **card))), W, H)
+                self.assertEqual([outer, want], [e.label for e in elements])
+
+    def test_nested_control_is_kept_when_the_outer_one_is_not_usable(self):
+        inner = button("评论881", y=700)
+        for name, outer in {
+            "disabled": node(desc="评论881", y=500, h=400, clickable=True, children=inner).replace(
+                'enabled="true"', 'enabled="false"', 1),
+            "passive": node(desc="评论881", y=500, h=400, children=inner),
+            "centre off screen": node(desc="评论881", y=600, h=4000, clickable=True, children=inner),
+        }.items():
+            with self.subTest(name):
+                self.assertIn((700, True), [(e.bounds[1], e.clickable) for e in pf.prune_ui_tree(tree(screen(outer)), W, H)])
+        overlay = node(desc="评论881", y=121, h=2100, clickable=True, children=inner)
+        self.assertEqual([2, 1], [e.priority for e in pf.prune_ui_tree(tree(screen(overlay)), W, H)])
+
+    def test_long_labels_are_compared_before_the_cap(self):
+        inner = button("字" * 30 + "乙", y=700)
+        outer = node(desc="字" * 30 + "甲", y=500, h=400, clickable=True, children=inner)
+        self.assertEqual(2, len(pf.prune_ui_tree(tree(screen(outer)), W, H)))
+
+    def test_slivers_are_not_navigation(self):
+        for y in (150, 1200, 2218):
+            with self.subTest(y):
+                self.assertEqual(2, self.priority(y, 3))
+        self.assertEqual((2, 0), (self.priority(2218, 23), self.priority(2218, 24)))
+
+    def test_overlay_does_not_use_a_list_place(self):
+        rows = "".join(button(f"条目{i}", y=500 + 200 * i, h=90) for i in range(7))
+        page = node("暂停", y=121, h=2100, clickable=True) + rows
+        items = self.by_label(node(cls="RecyclerView", scrollable=True, y=0, h=2356, children=page))
+        self.assertEqual([2] + [1] * 6 + [2], [items[k].priority for k in ("暂停", *(f"条目{i}" for i in range(7)))])
+
+    def test_tab_strip_overflow(self):
+        def top(names, selected=""):
+            return [k for k, e in self.by_label(tab_strip(names, selected)).items() if e.priority == 0]
+        self.assertEqual(["热点", "直播", "推荐"], top(TAB_NAMES, "推荐"))
+        self.assertEqual(["热点", "直播", "团购"], top(TAB_NAMES))
+        self.assertEqual(["热点", "直播", "团购"], top(TAB_NAMES[:3]))
+        plain = [button(t, y=121, h=121, x=130 * i, w=120) for i, t in enumerate(TAB_NAMES)]
+        self.assertEqual({0}, {e.priority for e in self.by_label(*plain).values()})  # not a scroll strip
 
 
 if __name__ == "__main__":

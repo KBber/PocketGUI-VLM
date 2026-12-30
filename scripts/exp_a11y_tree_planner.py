@@ -23,6 +23,7 @@ import math
 import re
 import sys
 import time
+import unicodedata
 import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Tuple, Union, runtime_checkable
@@ -281,6 +282,11 @@ def _join_labels(raw_labels: Sequence[str]) -> str:
     return "/".join(parts)
 
 
+# A top tab strip with more tabs than this keeps only this many at navigation priority.
+TAB_STRIP_KEEP = 3
+_COUNTER = re.compile(r"\d+(?:\.\d+)?[万亿kKmM]?")
+
+
 def _is_editable_node(n: Node) -> bool:
     cls = n.attr.get("class", "")
     return n.flag("enabled") and n.area > 0 and (
@@ -319,6 +325,70 @@ def _inside_scroll_list(n: Node) -> bool:
     return False
 
 
+def _is_overlay(bounds: Tuple[int, int, int, int], width: int, height: int) -> bool:
+    x1, y1, x2, y2 = bounds
+    return y2 - y1 > height * 0.6 and x2 - x1 > width * 0.8
+
+
+def _is_sliver(bounds: Tuple[int, int, int, int], height: int) -> bool:
+    """Too thin to be a real control: progress bars and dividers."""
+    return bounds[3] - bounds[1] < max(16, int(height * 0.01))
+
+
+def _full_label(n: Node) -> str:
+    """Joined label before the length cap, for comparing two controls."""
+    raw = n.labels() or [(n.attr.get("hint") or "").strip()]
+    return " ".join(unicodedata.normalize("NFKC", _join_labels(raw)).split())
+
+
+def _repeats_clickable_ancestor(n: Node, width: int, height: int) -> bool:
+    """True if a clickable ancestor already offers this control under the same label or count.
+
+    Only for an ancestor the planner will see. Anything that may do something else is kept: other
+    labels, switches inside a row, and controls on top of a full-screen overlay.
+    """
+    label = _full_label(n)
+    if not label:
+        return False
+    counter = re.compile(rf"(?<![\d.]){re.escape(label)}(?![\d.万亿kKmM])") if _COUNTER.fullmatch(label) else None
+    cur = n.parent
+    while cur is not None:
+        cx, cy = cur.center
+        if (
+            _is_clickable_node(cur) and not _is_editable_node(cur)
+            and 0 <= cx < width and 0 <= cy < height
+            and not _is_overlay(cur.bounds, width, height)
+            and (cur.flag("checkable") or not n.flag("checkable"))
+        ):
+            outer = _full_label(cur)
+            if outer == label or (counter is not None and counter.search(outer)):
+                return True
+        cur = cur.parent
+    return False
+
+
+def _tab_strip(n: Optional[Node]) -> Optional[Node]:
+    """Nearest HorizontalScrollView around ``n``."""
+    cur = n.parent if n is not None else None
+    while cur is not None and not cur.attr.get("class", "").endswith("HorizontalScrollView"):
+        cur = cur.parent
+    return cur
+
+
+def _demote_overflow_tabs(items: List[IndexedElement]) -> List[IndexedElement]:
+    """In each long top tab strip, only the selected tab and the first few others stay at p=0."""
+    strips: Dict[int, List[IndexedElement]] = {}
+    for el in items:
+        strip = _tab_strip(el.node) if el.priority == 0 and not el.editable else None
+        if strip is not None:
+            strips.setdefault(id(strip), []).append(el)
+    overflow = set()
+    for tabs in strips.values():
+        tabs.sort(key=lambda e: ("sel" not in e.flags, e.bounds[0]))
+        overflow.update(id(el) for el in tabs[TAB_STRIP_KEEP:])
+    return [replace(el, priority=2) if id(el) in overflow else el for el in items]
+
+
 def _node_flags(n: Node, clickable: bool, editable: bool) -> Tuple[str, ...]:
     flags: List[str] = []
     if editable:
@@ -340,6 +410,7 @@ def _node_flags(n: Node, clickable: bool, editable: bool) -> Tuple[str, ...]:
 
 def _compute_priority(
     bounds: Tuple[int, int, int, int],
+    width: int,
     height: int,
     *,
     clickable: bool,
@@ -354,8 +425,9 @@ def _compute_priority(
     """
     _, y1, _, y2 = bounds
     cy = (y1 + y2) / 2.0
-    in_top_nav = (y1 < height * 0.16 or cy < height * 0.16) and y2 <= height * 0.30
-    in_bot_nav = y1 >= height * BOTTOM_AREA and y2 > height * BOTTOM_NAV
+    sliver = _is_sliver(bounds, height)
+    in_top_nav = not sliver and (y1 < height * 0.16 or cy < height * 0.16) and y2 <= height * 0.30
+    in_bot_nav = not sliver and y1 >= height * BOTTOM_AREA and y2 > height * BOTTOM_NAV
 
     # Tier 0: editable inputs anywhere, plus top/bottom stable navigation bar controls
     if editable:
@@ -363,8 +435,11 @@ def _compute_priority(
     if clickable and (in_top_nav or in_bot_nav):
         return 0
 
-    # Tier 1: primary middle controls. Tier 2: the rest of a repetitive scroll/chat list
+    # Tier 1: primary middle controls. Tier 2: the rest of a repetitive scroll/chat list,
+    # full-screen overlays and slivers (overflow tabs join them in _demote_overflow_tabs)
     if clickable:
+        if sliver or _is_overlay(bounds, width, height):
+            return 2
         return 2 if in_scroll_list and mid_list_rank >= 6 else 1
 
     # Tier 3: standalone readable text outside dense mid-screen scroll/chat lists
@@ -401,6 +476,8 @@ def prune_ui_tree(
         own_hint = (n.attr.get("hint") or "").strip()
 
         if interactive:
+            if clickable and not editable and _repeats_clickable_ancestor(n, width, height):
+                continue
             raw_labels = n.labels()
             if not raw_labels and own_hint:
                 raw_labels = [own_hint]
@@ -427,14 +504,18 @@ def prune_ui_tree(
 
         in_scroll = _inside_scroll_list(n)
         in_mid = height * 0.16 <= cy <= height * BOTTOM_NAV
-        rank = mid_scroll_counter if (in_scroll and in_mid) else 0
-        if in_scroll and in_mid:
+        # A full-screen container or a sliver is not a list item, so it uses up no place in the list.
+        counted = in_scroll and in_mid and not (
+            _is_overlay(n.bounds, width, height) or _is_sliver(n.bounds, height))
+        rank = mid_scroll_counter if counted else 0
+        if counted:
             mid_scroll_counter += 1
 
         raw_cls = n.attr.get("class", "").split(".")[-1] or "View"
         cls_short = _CLASS_SHORT.get(raw_cls, raw_cls[:8])
         prio = _compute_priority(
             n.bounds,
+            width,
             height,
             clickable=clickable,
             editable=editable,
@@ -458,6 +539,7 @@ def prune_ui_tree(
             )
         )
 
+    raw_items = _demote_overflow_tabs(raw_items)
     # Keep up to max_nodes by navigation-first priority, then order spatially top-to-bottom
     raw_items.sort(key=lambda e: (e.priority, e.bounds[1], e.bounds[0]))
     selected = raw_items[:max_nodes]
