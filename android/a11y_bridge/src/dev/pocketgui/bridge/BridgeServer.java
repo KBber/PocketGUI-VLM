@@ -357,7 +357,7 @@ final class BridgeServer implements Runnable {
                     break;
                 case "click":
                     act(svc.click(args.get("pkg"), args.get("label"), args.get("bounds"),
-                            args.get("action_id"),
+                            "1".equals(args.get("non_editable")), args.get("action_id"),
                             num(args, "timeout_ms", 2000, 50, MAX_ACTION_TIMEOUT_MS),
                             !"0".equals(args.get("readback"))), reply);
                     break;

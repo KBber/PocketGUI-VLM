@@ -263,6 +263,24 @@ def _clean_text(s: str, limit: int = 24) -> str:
     return s[:limit] + ("…" if len(s) > limit else "")
 
 
+# Longest label shown to the planner, including the "…" of a cut one.
+LABEL_CAP = 18
+# Bottom bars start below BOTTOM_AREA and reach past BOTTOM_NAV. Taller things are content.
+BOTTOM_AREA = 0.78
+BOTTOM_NAV = 0.88
+_BUTTON_SUFFIX = re.compile(r"(?<=[^,，\s])[,，\s]*[,，]\s*按钮$")
+
+
+def _join_labels(raw_labels: Sequence[str]) -> str:
+    """First two labels without what TalkBack repeats: "经验，按钮" and "经验" give "经验"."""
+    parts: List[str] = []
+    for raw in raw_labels[:2]:
+        part = _BUTTON_SUFFIX.sub("", raw.strip())
+        if part and not any(part in kept for kept in parts):
+            parts.append(part)
+    return "/".join(parts)
+
+
 def _is_editable_node(n: Node) -> bool:
     cls = n.attr.get("class", "")
     return n.flag("enabled") and n.area > 0 and (
@@ -330,11 +348,14 @@ def _compute_priority(
     mid_list_rank: int,
     label_len: int,
 ) -> int:
-    """Generic navigation-first priority (0=highest, 3=lowest). Zero app-specific rules."""
+    """Generic navigation-first priority (0=highest, 4=lowest). Zero app-specific rules.
+
+    Every control outranks every passive text, so banners cannot push out app icons.
+    """
     _, y1, _, y2 = bounds
     cy = (y1 + y2) / 2.0
-    in_top_nav = y1 < height * 0.16 or cy < height * 0.16
-    in_bot_nav = y2 > height * 0.78 or cy > height * 0.78
+    in_top_nav = (y1 < height * 0.16 or cy < height * 0.16) and y2 <= height * 0.30
+    in_bot_nav = y1 >= height * BOTTOM_AREA and y2 > height * BOTTOM_NAV
 
     # Tier 0: editable inputs anywhere, plus top/bottom stable navigation bar controls
     if editable:
@@ -342,18 +363,16 @@ def _compute_priority(
     if clickable and (in_top_nav or in_bot_nav):
         return 0
 
-    # Tier 1: primary middle interactive controls (cap repetitive scroll/chat items)
+    # Tier 1: primary middle controls. Tier 2: the rest of a repetitive scroll/chat list
     if clickable:
-        if in_scroll_list and mid_list_rank >= 6:
-            return 3
-        return 1
+        return 2 if in_scroll_list and mid_list_rank >= 6 else 1
 
-    # Tier 2: standalone readable text outside dense mid-screen scroll/chat lists
+    # Tier 3: standalone readable text outside dense mid-screen scroll/chat lists
     if in_top_nav or in_bot_nav or (not in_scroll_list and label_len <= 32):
-        return 2
+        return 3
 
-    # Tier 3: dense scrolling list / chat / barrage text clutter
-    return 3
+    # Tier 4: dense scrolling list / chat / barrage text clutter
+    return 4
 
 
 def prune_ui_tree(
@@ -386,7 +405,7 @@ def prune_ui_tree(
             if not raw_labels and own_hint:
                 raw_labels = [own_hint]
             primary = raw_labels[0] if raw_labels else ""
-            joined = "/".join(raw_labels[:2])
+            joined = _join_labels(raw_labels)
             if not joined and not editable:
                 continue
             if not joined and editable:
@@ -396,16 +415,18 @@ def prune_ui_tree(
             if not own or _has_interactive_ancestor(n):
                 continue
             primary = own
-            joined = own
+            joined = _join_labels([own])
 
-        label_clean = _clean_text(joined, limit=24)
+        label_clean = _clean_text(joined, limit=LABEL_CAP)
+        if len(label_clean) > LABEL_CAP:
+            label_clean = _clean_text(joined, limit=LABEL_CAP - 1)
         sig = (clickable, editable, label_clean, n.bounds)
         if sig in seen:
             continue
         seen.add(sig)
 
         in_scroll = _inside_scroll_list(n)
-        in_mid = height * 0.16 <= cy <= height * 0.78
+        in_mid = height * 0.16 <= cy <= height * BOTTOM_NAV
         rank = mid_scroll_counter if (in_scroll and in_mid) else 0
         if in_scroll and in_mid:
             mid_scroll_counter += 1

@@ -33,9 +33,11 @@ final class ActionExecutor {
         this.ledger = ledger;
     }
 
-    Outcome click(String pkg, String label, String bounds, String actionId, long timeoutMs,
-            boolean readback) throws JSONException, InterruptedException {
-        return run("click", pkg, label, bounds, null, actionId, timeoutMs, readback);
+    /** {@code nonEditable} leaves text fields out of the uniqueness check. */
+    Outcome click(String pkg, String label, String bounds, boolean nonEditable, String actionId,
+            long timeoutMs, boolean readback) throws JSONException, InterruptedException {
+        return run("click", pkg, label, null, bounds, null, null, nonEditable, actionId, timeoutMs,
+                readback);
     }
 
     Outcome scroll(String pkg, String label, String bounds, String direction, String actionId,
@@ -76,6 +78,13 @@ final class ActionExecutor {
     private Outcome run(String cmd, String pkg, String label, String rid, String bounds,
             String direction, String text, String actionId, long timeoutMs, boolean readback)
             throws JSONException, InterruptedException {
+        return run(cmd, pkg, label, rid, bounds, direction, text, false, actionId, timeoutMs,
+                readback);
+    }
+
+    private Outcome run(String cmd, String pkg, String label, String rid, String bounds,
+            String direction, String text, boolean nonEditable, String actionId, long timeoutMs,
+            boolean readback) throws JSONException, InterruptedException {
         final Outcome cached = replay(actionId);
         if (cached != null) {
             return cached;
@@ -112,7 +121,7 @@ final class ActionExecutor {
             performed = svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK);
         } else if ("click".equals(cmd)) {
             final ActionIdentity.Decision decision =
-                    ActionIdentity.uniqueClick(snap.nodes, pkg, label, bounds);
+                    ActionIdentity.uniqueClick(snap.nodes, pkg, label, bounds, nonEditable);
             if (!decision.ok) {
                 meta.put("error", decision.error);
                 return remember(actionId, out);

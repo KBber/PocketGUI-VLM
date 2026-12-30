@@ -137,6 +137,16 @@ final class ActionIdentity {
     }
 
     static Decision uniqueClick(List<Node> nodes, String pkg, String label, String bounds) {
+        return uniqueClick(nodes, pkg, label, bounds, false);
+    }
+
+    /**
+     * {@code nonEditable} states that the target is not a text field, so fields showing the same
+     * text (a search box above its own suggestion) are not competitors. Every other check stays:
+     * two ordinary controls with the same label are still ambiguous.
+     */
+    static Decision uniqueClick(List<Node> nodes, String pkg, String label, String bounds,
+            boolean nonEditable) {
         if (pkg == null || pkg.isEmpty() || label == null || label.isEmpty()
                 || bounds == null || bounds.isEmpty()) {
             return Decision.fail("missing_identity");
@@ -149,6 +159,9 @@ final class ActionIdentity {
         final List<Integer> passiveHits = new ArrayList<>();
         for (int i = 0; i < nodes.size(); i++) {
             final Node node = nodes.get(i);
+            if (nonEditable && node.editable) {
+                continue;
+            }
             if (pkg.equals(node.pkg) && node.labelled(label)) {
                 if (node.clickable) {
                     clickableHits.add(i);

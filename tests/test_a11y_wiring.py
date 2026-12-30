@@ -95,7 +95,7 @@ class TestA11yExecutorIdentity(unittest.TestCase):
             session.read_nodes()
             res = session.tap_xy(100, 200)
             self.assertEqual(res["status"], "unconfirmed")
-            m_click.assert_called_once_with(HOME, "设置", (0, 100, 200, 300), readback=False)
+            m_click.assert_called_once_with(HOME, "设置", (0, 100, 200, 300), readback=False, non_editable=True)
             m_adb.assert_not_called()
 
         with patch("a11y_bridge.click", return_value={"ok": False, "performed": False, "error": "timed out"}) as m_click, \
@@ -265,7 +265,7 @@ class TestDemoAndSocialA11yWiring(unittest.TestCase):
             payload = json.loads(out.getvalue())
             self.assertEqual(payload["status"], "ok")
             self.assertEqual(payload["ui_backend"], "a11y")
-            m_click.assert_called_once_with(SETTINGS, "我的设备", (0, 100, 1080, 220), readback=False)
+            m_click.assert_called_once_with(SETTINGS, "我的设备", (0, 100, 1080, 220), readback=False, non_editable=True)
             m_uia.assert_not_called()
             m_adb.assert_not_called()
 
@@ -322,7 +322,7 @@ class TestDemoAndSocialA11yWiring(unittest.TestCase):
                 patch("social_agent.adb") as m_adb:
             outcome = social_agent.save_current_item(item, pkg, dec, 1080, 2400, dry_run=False, ui_backend="a11y")
             self.assertEqual(outcome, "saved")
-            m_click.assert_called_once_with(pkg, "未选中，收藏25，按钮", (920, 1480, 1060, 1620), readback=False)
+            m_click.assert_called_once_with(pkg, "未选中，收藏25，按钮", (920, 1480, 1060, 1620), readback=False, non_editable=True)
             m_adb.assert_not_called()
 
         # 3. Non-clickable card in a11y mode refuses raw coordinate tap
