@@ -15,7 +15,7 @@ from a11y_executor import (
     favorite_state,
     node_in_tree,
     resolve_blank_editable_rid,
-    resolve_click_for_node,
+    resolve_click_args,
     resolve_editable_for_node,
 )
 from a11y_identity import (
@@ -169,7 +169,7 @@ def execute_click(
         target = fav_target
         expect = "favorite"
     try:
-        pkg, label, bounds = resolve_click_for_node(
+        pkg, label, bounds, non_editable = resolve_click_args(
             target, before, width, height, expected_pkg=expected_pkg,
         )
         identity = snapshot_identity(target if target.flag("clickable") else _clickable_parent(target) or target)
@@ -179,7 +179,7 @@ def execute_click(
     denied = _denied(gate, t0)
     if denied is not None:
         return denied
-    receipt = a11y_bridge.click(pkg, label, bounds, readback=False)
+    receipt = a11y_bridge.click(pkg, label, bounds, readback=False, non_editable=non_editable)
     classified = classify_receipt(receipt)
     relocated = False
     if (not receipt.get("ok")) and receipt.get("error") == "stale_control":
@@ -194,7 +194,7 @@ def execute_click(
                 wanted = "unsaved" if kind == "favorite" else "saved"
                 if live_state != wanted:
                     raise RelocateError("semantic_conflict")
-            pkg, label, bounds = resolve_click_for_node(
+            pkg, label, bounds, non_editable = resolve_click_args(
                 live, fresh, width, height, expected_pkg=pkg or expected_pkg,
             )
         except (RelocateError, A11yActionRejected) as exc:
@@ -208,7 +208,7 @@ def execute_click(
         denied = _denied(gate, t0)
         if denied is not None:
             return denied
-        receipt = a11y_bridge.click(pkg, label, bounds, readback=False)
+        receipt = a11y_bridge.click(pkg, label, bounds, readback=False, non_editable=non_editable)
         classified = classify_receipt(receipt)
         relocated = True
         before = fresh

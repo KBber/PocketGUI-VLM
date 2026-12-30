@@ -132,7 +132,26 @@ def resolve_click_for_node(
     expected_pkg: str = "",
     preferred_label: str = "",
 ) -> Tuple[str, str, Tuple[int, int, int, int]]:
-    """Bind `target` (or its smallest clickable ancestor/self) to a unique `(pkg, label, bounds)`.
+    """`(pkg, label, bounds)` from :func:`resolve_click_args`."""
+    return resolve_click_args(
+        target, nodes, width, height, expected_pkg=expected_pkg, preferred_label=preferred_label,
+    )[:3]
+
+
+def resolve_click_args(
+    target: Node,
+    nodes: Sequence[Node],
+    width: int,
+    height: int,
+    *,
+    expected_pkg: str = "",
+    preferred_label: str = "",
+) -> Tuple[str, str, Tuple[int, int, int, int], bool]:
+    """Bind `target` (or its smallest clickable ancestor/self) to a unique control.
+
+    Returns ``(pkg, label, bounds, non_editable)``. ``non_editable`` is True when the resolved
+    control is not a text field; text fields holding the same label are then not competitors, and
+    the bridge must be told so. Two non-editable controls with the same label stay ambiguous.
 
     ``target`` must belong to ``nodes``. An old node from a previous dump cannot be
     rebound by center-coordinate containment.
@@ -162,6 +181,10 @@ def resolve_click_for_node(
     if chosen.flag("password"):
         raise A11yActionRejected("password_blocked")
 
+    non_editable = not _is_editable(chosen)
+    if non_editable:
+        clickables = [c for c in clickables if not _is_editable(c)]
+
     cand_labels = _node_all_labels(chosen)
     if preferred_label and preferred_label in cand_labels:
         cand_labels = [preferred_label] + [x for x in cand_labels if x != preferred_label]
@@ -169,7 +192,7 @@ def resolve_click_for_node(
     for lbl in cand_labels:
         holders = [c for c in clickables if lbl in _node_all_labels(c)]
         if len(holders) == 1 and holders[0] is chosen:
-            return pkg, lbl, chosen.bounds
+            return pkg, lbl, chosen.bounds, non_editable
 
     if not cand_labels:
         raise A11yActionRejected("missing_identity")
@@ -250,7 +273,7 @@ def resolve_blank_editable_rid(
     return pkg, rid, target.bounds
 
 
-def resolve_click_at_point(
+def resolve_click_at_point_args(
     nodes: Sequence[Node],
     x: int,
     y: int,
@@ -258,8 +281,8 @@ def resolve_click_at_point(
     height: int,
     *,
     expected_pkg: str = "",
-) -> Tuple[str, str, Tuple[int, int, int, int]]:
-    """Bind `(x, y)` center point from `run_task` to a unique clickable `(pkg, label, bounds)`."""
+) -> Tuple[str, str, Tuple[int, int, int, int], bool]:
+    """Bind `(x, y)` center point from `run_task` to unique :func:`resolve_click_args`."""
     pkg = check_single_window(nodes, expected_pkg)
     cands = [
         c for c in candidates(nodes, width, height)
@@ -275,7 +298,20 @@ def resolve_click_at_point(
         if not inside:
             raise A11yActionRejected("unbound_target")
         target = min(inside, key=lambda c: c.area)
-    return resolve_click_for_node(target, nodes, width, height, expected_pkg=pkg)
+    return resolve_click_args(target, nodes, width, height, expected_pkg=pkg)
+
+
+def resolve_click_at_point(
+    nodes: Sequence[Node],
+    x: int,
+    y: int,
+    width: int,
+    height: int,
+    *,
+    expected_pkg: str = "",
+) -> Tuple[str, str, Tuple[int, int, int, int]]:
+    """`(pkg, label, bounds)` from :func:`resolve_click_at_point_args`."""
+    return resolve_click_at_point_args(nodes, x, y, width, height, expected_pkg=expected_pkg)[:3]
 
 
 def classify_receipt(res: Dict) -> Dict:
@@ -341,10 +377,10 @@ def click_node_a11y(
     preferred_label: str = "",
     readback: bool = False,
 ) -> Dict:
-    pkg, label, bounds = resolve_click_for_node(
+    pkg, label, bounds, non_editable = resolve_click_args(
         target, nodes, width, height, expected_pkg=expected_pkg, preferred_label=preferred_label,
     )
-    res = a11y_bridge.click(pkg, label, bounds, readback=readback)
+    res = a11y_bridge.click(pkg, label, bounds, readback=readback, non_editable=non_editable)
     return dispatch_a11y_result(res)
 
 
@@ -473,10 +509,10 @@ class A11ySession:
         return self.latest_nodes
 
     def tap_xy(self, x: int, y: int) -> Dict:
-        pkg, label, bounds = resolve_click_at_point(
+        pkg, label, bounds, non_editable = resolve_click_at_point_args(
             self.latest_nodes, x, y, self.width, self.height,
         )
-        res = a11y_bridge.click(pkg, label, bounds, readback=False)
+        res = a11y_bridge.click(pkg, label, bounds, readback=False, non_editable=non_editable)
         return dispatch_a11y_result(res)
 
     def scroll_bounds(self, bounds: Tuple[int, int, int, int]) -> Dict:

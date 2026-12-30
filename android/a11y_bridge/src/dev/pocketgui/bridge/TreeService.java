@@ -149,11 +149,12 @@ public final class TreeService extends AccessibilityService {
         }
     }
 
-    ActionExecutor.Outcome click(String pkg, String label, String bounds, String actionId,
-            long timeoutMs, boolean readback) throws org.json.JSONException, InterruptedException {
+    ActionExecutor.Outcome click(String pkg, String label, String bounds, boolean nonEditable,
+            String actionId, long timeoutMs, boolean readback)
+            throws org.json.JSONException, InterruptedException {
         synchronized (dumpLock) {
             return new ActionExecutor(this, actionLedger)
-                    .click(pkg, label, bounds, actionId, timeoutMs, readback);
+                    .click(pkg, label, bounds, nonEditable, actionId, timeoutMs, readback);
         }
     }
 

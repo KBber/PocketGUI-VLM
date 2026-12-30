@@ -147,6 +147,7 @@ _CHROME_CONTENT = frozenset({
 _GENERIC_CONTAINER_LABELS = frozenset({
     "视频", "直播", "推荐", "发现", "同城", "商城", "列表", "页面", "内容",
     "[redacted]", "[phone]", "[email]", "[id]", "[input]",
+    "[account_id]", "[location]",
 })
 _ACTION_CONTENT = ("收藏", "点赞", "评论", "分享", "关注", "按钮", "未选中", "已选中")
 
@@ -334,6 +335,19 @@ def _contains(outer: Node, inner: Node) -> bool:
     )
 
 
+def _is_strip(node: Node, screen: Optional[Tuple[int, int]]) -> bool:
+    """Horizontal tab bar, carousel or other container too flat to be the main vertical scroll."""
+    if node.attr.get("class", "").endswith("HorizontalScrollView"):
+        return True
+    left, top, right, bottom = node.bounds
+    width, height = right - left, bottom - top
+    if screen is not None:
+        if height < 0.25 * screen[1]:
+            return True
+        width = min(width, screen[1])  # in landscape a full-screen list is wider than it is tall
+    return height < width * 0.5
+
+
 def resolve_main_scroll(
     nodes: Sequence[Node],
     expected_pkg: str = "",
@@ -346,6 +360,8 @@ def resolve_main_scroll(
 
     Nested pagers with identical bounds stay ambiguous unless ``label`` uniquely
     identifies one. A strictly inner container may be chosen when it is unique.
+    Without ``label`` or ``bounds``, tab bars and other strips are never the main scroll,
+    even when nothing else on the screen can scroll.
     """
     pkg = expected_pkg or foreground_package(nodes)
     scrollables = [
@@ -370,6 +386,10 @@ def resolve_main_scroll(
         if not labelled:
             raise RelocateError("target_missing")
         pool = labelled
+    if bounds is None and not label:
+        pool = [n for n in pool if not _is_strip(n, screen)]
+        if not pool:
+            raise RelocateError("target_missing")
     if len(pool) > 1:
         inner = [n for n in pool if not any(_contains(n, other) for other in pool if other is not n)]
         if len(inner) == 1:

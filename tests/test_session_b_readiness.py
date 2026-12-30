@@ -171,7 +171,7 @@ class TestAdapterDouyinImeEnter(unittest.TestCase):
             f'<node package="{PKG}" class="android.widget.TextView" text="端侧大模型实测" clickable="true" enabled="true" bounds="[40,400][520,900]"/>'
         )
 
-    def test_douyin_suggestion_ambiguous_with_edittext_uses_ime_enter(self):
+    def test_douyin_suggestion_ambiguous_with_edittext_uses_non_editable_click(self):
         typed_xml = self._douyin_typed_xml()
         res_xml = self._results_xml()
         dumps = iter([typed_xml, typed_xml, res_xml])
@@ -179,8 +179,8 @@ class TestAdapterDouyinImeEnter(unittest.TestCase):
             PermissionGuard(), target_package=PKG, execution_enabled=True, sleep_fn=lambda _: None,
         )
         with patch("a11y_bridge.dump_xml", side_effect=lambda **kw: next(dumps)), \
-             patch("a11y_bridge.click") as mock_click, \
-             patch("a11y_bridge.ime_enter", return_value={"ok": True, "performed": True, "changed": True, "action_id": "dyent001"}) as mock_enter, \
+             patch("a11y_bridge.click", return_value={"ok": True, "performed": True, "changed": True, "action_id": "dyclk001"}) as mock_click, \
+             patch("a11y_bridge.ime_enter") as mock_enter, \
              patch("ui_tree.adb") as mock_adb:
             nodes = parse(adapter.dump_active_tree())
             prep = adapter.prepare_step(nodes)
@@ -188,10 +188,11 @@ class TestAdapterDouyinImeEnter(unittest.TestCase):
             sug = next(n for n in nodes if n.attr.get("resource-id") == f"{PKG}:id/ee7")
             out = adapter.execute_action({"action": "click", "id": 0}, [SimpleNamespace(node=sug)], PKG, 1080, 2400)
         self.assertTrue(out["ok"])
-        self.assertEqual(out["kind"], "ime_enter")
+        self.assertEqual(out["kind"], "click")
         self.assertTrue(out["verified"])
-        mock_click.assert_not_called()
-        mock_enter.assert_called_once()
+        mock_click.assert_called_once()
+        self.assertIs(mock_click.call_args.kwargs.get("non_editable"), True)
+        mock_enter.assert_not_called()
         mock_adb.assert_not_called()
 
     def test_douyin_focused_edittext_click_with_passive_search_uses_ime_enter(self):
@@ -216,7 +217,8 @@ class TestAdapterDouyinImeEnter(unittest.TestCase):
         mock_enter.assert_called_once()
 
     def test_clickable_submit_button_disables_ime_enter_fallback(self):
-        # When clickable "搜索" exists (like Xiaohongshu), duplicate click must stay ambiguous_target
+        # When clickable "搜索" exists (like Xiaohongshu), duplicate non-editable suggestions stay ambiguous_target
+        # and clicking the focused EditText must never fall back to ime_enter.
         xhs_xml = _xml(
             f'<node package="{XHS}" class="android.widget.EditText" text="端侧大模型" '
             'editable="true" clickable="true" focused="true" enabled="true" bounds="[166,132][776,253]"/>'
@@ -225,12 +227,16 @@ class TestAdapterDouyinImeEnter(unittest.TestCase):
             f'<node package="{XHS}" class="android.view.ViewGroup" clickable="true" enabled="true" bounds="[0,260][1080,380]">'
             f'<node package="{XHS}" class="android.widget.TextView" text="端侧大模型" clickable="false" enabled="true" bounds="[40,280][400,340]"/>'
             '</node>'
+            f'<node package="{XHS}" class="android.view.ViewGroup" clickable="true" enabled="true" bounds="[0,380][1080,500]">'
+            f'<node package="{XHS}" class="android.widget.TextView" text="端侧大模型" clickable="false" enabled="true" bounds="[40,400][400,460]"/>'
+            '</node>'
         )
         dumps = iter([xhs_xml, xhs_xml])
         adapter = A11yRuntimeAdapter(
             PermissionGuard(), target_package=XHS, execution_enabled=True, sleep_fn=lambda _: None,
         )
         with patch("a11y_bridge.dump_xml", side_effect=lambda **kw: next(dumps)), \
+             patch("a11y_bridge.click") as mock_click, \
              patch("a11y_bridge.ime_enter") as mock_enter:
             nodes = parse(adapter.dump_active_tree())
             adapter.prepare_step(nodes)
@@ -238,6 +244,7 @@ class TestAdapterDouyinImeEnter(unittest.TestCase):
             out = adapter.execute_action({"action": "click", "id": 0}, [SimpleNamespace(node=sug)], XHS, 1080, 2400)
         self.assertFalse(out["ok"])
         self.assertEqual(out["error"], "ambiguous_target")
+        mock_click.assert_not_called()
         mock_enter.assert_not_called()
 
     def test_comment_field_never_triggers_ime_enter(self):

@@ -282,16 +282,20 @@ def _action(command: str, timeout: float, retries: int, **args) -> Dict:
 
 
 def click(package: str, label: str, bounds: Union[str, Sequence[int]], *,
-          action_id: Optional[str] = None, timeout: float = 2.0, readback: bool = True,
+          non_editable: bool = False, action_id: Optional[str] = None, timeout: float = 2.0, readback: bool = True,
           retries: int = 2) -> Dict:
     """ACTION_CLICK on the unique active-window node matching package, label and bounds.
 
     The same ``action_id`` is reused across transport retries so a lost reply cannot click twice.
     A timeout or unconfirmed receipt must be judged by a fresh dump, never by issuing a new click.
+
+    ``non_editable`` leaves text fields out of the uniqueness check, for a target that is not one
+    itself. A service without support ignores it and may answer ``ambiguous_target``.
     """
     return _action(
         "click", timeout=timeout + (4.0 if readback else 1.0), retries=retries,
         pkg=package, label=label, bounds=_bounds_text(bounds),
+        **({"non_editable": 1} if non_editable else {}),
         action_id=action_id or new_action_id(), timeout_ms=int(timeout * 1000),
         readback=int(readback),
     )

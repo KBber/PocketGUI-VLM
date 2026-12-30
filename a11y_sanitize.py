@@ -3,18 +3,20 @@
 import json
 import re
 import xml.etree.ElementTree as ET
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Tuple
 from xml.sax.saxutils import escape
 
 SCHEMA_VERSION = "b04_real_tree_v1"
 REDACTED = "[redacted]"
-SAFE_INPUT_VALUES = frozenset({"", REDACTED, "[phone]", "[email]", "[id]", "[input]"})
+ACCOUNT_ID = "[account_id]"
+LOCATION = "[location]"
+SAFE_INPUT_VALUES = frozenset({"", REDACTED, "[phone]", "[email]", "[id]", "[input]", ACCOUNT_ID, LOCATION})
 
 _PHONE = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
 _EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _IDCARD = re.compile(r"(?<!\d)\d{17}[\dXx](?!\d)")
 _SAFE_VAL = (
-    r"""(?:\\?["']?(?:true|false|null|\[redacted\]|\[phone\]|\[email\]|\[id\]|\[input\])\\?["']?"""
+    r"""(?:\\?["']?(?:true|false|null|\[redacted\]|\[phone\]|\[email\]|\[id\]|\[input\]|\[account_id\]|\[location\])\\?["']?"""
     r"""|\\?["']\\?["'])(?=$|[\s,}\]>])"""
 )
 _VAL_ATOM = r"""(?:\\?"(?:[^"\\]|\\.)*\\?"|\\?'(?:[^'\\]|\\.)*\\?'|[^\s,}\]>]+)"""
@@ -30,6 +32,78 @@ _ACCOUNT = re.compile(
 _PRIVATE = re.compile(
     rf"""((?:\\?"(?:{_PRIVATE_KEYS})\\?"\s*[:：]\s*|\\?'(?:{_PRIVATE_KEYS})\\?'\s*[:：]\s*|(?<!["'])(?:{_PRIVATE_KEYS})(?:[:：]\s*|\s+)))(?!{_SAFE_VAL}){_VAL_ATOM}"""
 )
+# --- account IDs and weather locations ---------------------------------------------------
+# Neither is private by shape alone. An account ID is a plain number until something nearby says
+# account, cloud, member or ID; a district name is only a location when weather sits next to it.
+_PLACEHOLDER = re.compile(r"\[[a-z_]+\]")  # "[account_id]" must not itself read as account context
+_ACCOUNT_WORDS = (
+    r"(?:[账帐][号户]|云(?:服务|空间|盘|同步|备份)|会员"
+    r"|(?<![A-Za-z])(?:accounts?|members?|i?cloud|user[ _]?id|uid|id)(?![A-Za-z]))"
+)
+_ACCOUNT_CONTEXT = re.compile(_ACCOUNT_WORDS, re.IGNORECASE)
+_BARE_ID = re.compile(r"\d{7,15}")
+# The same number inside one string: "ID: 1234567890" or "1234567890 | 云服务". Counts carry a unit.
+_LONG_NUMBER = r"(?<![\d.])\d{7,15}(?!\d|\.\d|\s*[万亿人次条个元])"
+_INLINE_ID = re.compile(
+    rf"(?P<head>{_ACCOUNT_WORDS}[^\d\n]{{0,8}}){_LONG_NUMBER}"
+    rf"|{_LONG_NUMBER}(?P<tail>[\s,，|·/]{{1,3}}{_ACCOUNT_WORDS})",
+    re.IGNORECASE,
+)
+
+_CJK = r"\u4e00-\u9fff"
+_PLACE = rf"(?:[{_CJK}]{{1,6}}(?:市|区|县|州|旗|镇|乡|街道)\s?){{0,3}}[{_CJK}]{{1,6}}(?:市|区|县|州|旗|镇|乡|街道)"
+_TEMPERATURE = r"(?<!\d)-?\d{1,2}\s*(?:°|℃|度)"
+_WEATHER = (
+    rf"(?:(?:晴朗?|多云|阴天?|(?:小|中|大|暴|阵|雷阵|冻|雨夹)?[雨雪]|[雾霾]|浮尘|扬沙|沙尘暴?|大风|台风)"
+    rf"(?=转|到|间|$|[^{_CJK}])|天气|气温|空气质量|{_TEMPERATURE})"
+)
+_WEATHER_CONTEXT = re.compile(rf"(?<![{_CJK}]){_WEATHER}|天气|空气质量")
+_FILLER = rf"[^{_CJK}A-Za-z\n]"
+_PLACE_WEATHER = re.compile(rf"(?P<place>{_PLACE})(?={_FILLER}{{0,8}}(?:(?:今天|今日|现在|当前|实时){_FILLER}{{0,4}})?{_WEATHER})")
+_WEATHER_PLACE = re.compile(rf"(?P<head>(?<![{_CJK}]){_WEATHER}{_FILLER}{{1,8}})(?P<place>{_PLACE})(?![{_CJK}])")
+_BARE_PLACE = re.compile(_PLACE)
+# Everyday words with a place suffix. Whole words only: 盐城市 and 成都市 are real cities.
+_NOT_A_PLACE = re.compile(
+    r"(?:热门|切换|添加|选择|当前|全部|其他)?(?:城市|地区|社区|小区|景区|市区|城区)|都市|上市|门市"
+    rf"|[{_CJK}]*(?:专区|时区|分区|评论区|讨论区|超市|股市|夜市|楼市)"
+)
+
+
+def _redact_place(match: re.Match) -> str:
+    if _NOT_A_PLACE.fullmatch(match.group("place")):
+        return match.group(0)
+    return (match.groupdict().get("head") or "") + LOCATION
+
+
+def _weather_windows(text: str, pad: int = 56) -> List[Tuple[int, int]]:
+    windows: List[Tuple[int, int]] = []
+    n = len(text)
+    for m in _WEATHER_CONTEXT.finditer(text):
+        s, e = max(0, m.start() - pad), min(n, m.end() + pad)
+        if windows and s <= windows[-1][1]:
+            windows[-1] = (windows[-1][0], max(windows[-1][1], e))
+        else:
+            windows.append((s, e))
+    return windows
+
+
+def _redact_ids_and_places(text: str) -> str:
+    out = _INLINE_ID.sub(lambda m: (m.group("head") or "") + ACCOUNT_ID + (m.group("tail") or ""), text)
+    windows = _weather_windows(out)
+    if not windows:
+        return out
+    parts: List[str] = []
+    pos = 0
+    for s, e in windows:
+        if pos < s:
+            parts.append(out[pos:s])
+        chunk = out[s:e]
+        parts.append(_WEATHER_PLACE.sub(_redact_place, _PLACE_WEATHER.sub(_redact_place, chunk)))
+        pos = e
+    if pos < len(out):
+        parts.append(out[pos:])
+    return "".join(parts)
+
 
 _SENSITIVE_KEYS = frozenset({
     "password", "passwd", "pwd", "token", "secret", "cookie", "authorization",
@@ -65,6 +139,15 @@ def pii_hits(text: str) -> List[str]:
         hits.append("credential")
     if _ACCOUNT.search(blob) or _PRIVATE.search(blob):
         hits.append("private")
+    if _INLINE_ID.search(blob):
+        hits.append("account_id")
+    if any(
+        not _NOT_A_PLACE.fullmatch(m.group("place"))
+        for s, e in _weather_windows(blob)
+        for pattern in (_PLACE_WEATHER, _WEATHER_PLACE)
+        for m in pattern.finditer(blob[s:e])
+    ):
+        hits.append("location")
     return hits
 
 
@@ -88,7 +171,144 @@ def redact_text(text: str) -> str:
     out = _TOKENISH.sub(_replace_secret_value, out)
     out = _ACCOUNT.sub(_replace_secret_value, out)
     out = _PRIVATE.sub(_replace_secret_value, out)
-    return out
+    return _redact_ids_and_places(out)
+
+
+class _Label:
+    """One XML or JSON node reduced to what context checks need. `ref` holds the original."""
+
+    def __init__(self, ref: Any, slots: Dict[Any, str], rid: str = "", window: Optional[int] = None):
+        self.ref = ref
+        self.slots = slots  # attribute or key -> string
+        self.rid = rid
+        self.window = window  # how many labelled siblings count as near; None means all
+        self.parent: Optional["_Label"] = None
+        self.siblings: List["_Label"] = [self]
+        self.children: List["_Label"] = []
+
+    def adopt(self, group: List["_Label"]) -> None:
+        for child in group:
+            child.parent, child.siblings = self, group
+        self.children.extend(group)
+
+    def own(self) -> List[str]:
+        """Labels, plus the readable end of the resource-id ("app:id/account_no" -> "account no")."""
+        rid = self.rid.rpartition("/")[2].replace("_", " ")
+        return [v for v in (*self.slots.values(), rid) if v]
+
+    def texts(self, depth: int = 3) -> List[str]:
+        out = self.own()
+        if depth:
+            for child in self.children:
+                out += child.texts(depth - 1)
+        return out
+
+    def labelled(self) -> bool:
+        return any(v.strip() for v in self.slots.values()) or any(c.labelled() for c in self.children)
+
+    def near(self, window: Optional[int]) -> List["_Label"]:
+        at = next(i for i, s in enumerate(self.siblings) if s is self)
+        before = [s for s in self.siblings[:at] if s.labelled()]
+        after = [s for s in self.siblings[at + 1:] if s.labelled()]
+        if window is None:
+            return before + after
+        return before[-window:] + after[:window]
+
+
+def _nearby(node: _Label) -> List[str]:
+    """Texts that say what `node` is about: itself, its container, and the labels around it.
+
+    Wrappers holding nothing else are looked through. One further container is then checked, where
+    only the rows directly before and after count.
+    """
+    out = node.own()
+    cur, level = node, 0
+    while cur.parent is not None and level < 2:
+        near = cur.near(cur.window if level == 0 else 1)
+        out += cur.parent.own()
+        for sibling in near:
+            out += sibling.texts()
+        if near or any(v.strip() for v in cur.parent.slots.values()):
+            level += 1
+        cur = cur.parent
+    return [_PLACEHOLDER.sub(" ", v) for v in out]
+
+
+def _context_leaks(roots: List[_Label]) -> List[Tuple[Any, Any, str]]:
+    """(ref, slot, placeholder) for each bare value that only its surroundings make private."""
+    leaks = []
+    stack = list(roots)
+    while stack:
+        node = stack.pop()
+        stack.extend(node.children)
+        for slot, raw in node.slots.items():
+            value = raw.strip()
+            if _BARE_ID.fullmatch(value):
+                context, placeholder = _ACCOUNT_CONTEXT, ACCOUNT_ID
+            elif _BARE_PLACE.fullmatch(value) and not _NOT_A_PLACE.fullmatch(value):
+                context, placeholder = _WEATHER_CONTEXT, LOCATION
+            else:
+                continue
+            if any(context.search(text) for text in _nearby(node)):
+                leaks.append((node.ref, slot, placeholder))
+    return leaks
+
+
+def _xml_labels(el: ET.Element) -> _Label:
+    label = _Label(el, {a: el.get(a) or "" for a in _XML_SECRET_ATTRS}, el.get("resource-id") or "")
+    label.adopt([_xml_labels(child) for child in el])
+    return label
+
+
+# Lists other than `children` may be a whole flattened screen, so only close neighbours are related.
+_FLAT_WINDOW = 3
+
+
+def _json_labels(value: Any, window: Optional[int] = None) -> _Label:
+    """Dicts and lists only. A list of plain strings is a group of labels held by the list itself."""
+    if isinstance(value, dict):
+        rid = value.get("resource-id") or value.get("resource_id") or ""
+        label = _Label(
+            value, {k: value[k] for k in _NODE_TEXT_KEYS if isinstance(value.get(k), str)},
+            rid if isinstance(rid, str) else "", window,
+        )
+        for key, item in value.items():
+            if isinstance(item, dict):
+                label.adopt([_json_labels(item)])
+            elif isinstance(item, (list, tuple)):
+                label.adopt(_json_group(item, None if key == "children" else _FLAT_WINDOW))
+        return label
+    label = _Label(value, {}, "", window)
+    label.adopt(_json_group(value, _FLAT_WINDOW))
+    return label
+
+
+def _json_group(items: Any, window: Optional[int]) -> List[_Label]:
+    group = []
+    for i, item in enumerate(items):
+        if isinstance(item, (dict, list, tuple)):
+            group.append(_json_labels(item, window))
+        elif isinstance(item, str) and "<hierarchy" not in item:
+            group.append(_Label(items, {i: item}, "", window))
+    return group
+
+
+def _redact_context(value: Any) -> Any:
+    """Copy of a JSON value with context-dependent leaks replaced."""
+    if not isinstance(value, (dict, list, tuple)):
+        return value
+    found = {(id(ref), slot): new for ref, slot, new in _context_leaks([_json_labels(value)])}
+    if not found:
+        return value
+
+    def copy(item: Any) -> Any:
+        if isinstance(item, dict):
+            return {k: found.get((id(item), k)) or copy(v) for k, v in item.items()}
+        if isinstance(item, (list, tuple)):
+            return [found.get((id(item), i)) or copy(v) for i, v in enumerate(item)]
+        return item
+
+    return copy(value)
 
 
 def _xml_escape(value: str) -> str:
@@ -156,11 +376,11 @@ def _sanitize_node_dict(node: Dict) -> Dict:
             cleaned[key] = value
         elif key in ("children", "nodes") and isinstance(value, list):
             cleaned[key] = [
-                _sanitize_node_dict(item) if _looks_like_node(item) else _walk(item, key)
+                _sanitize_node_dict(item) if _looks_like_node(item) else _walk_fields(item, key)
                 for item in value
             ]
         else:
-            cleaned[key] = _walk(value, key)
+            cleaned[key] = _walk_fields(value, key)
     return cleaned
 
 
@@ -191,6 +411,8 @@ def sanitize_xml(xml: str) -> str:
         for child in list(el):
             walk(child)
 
+    for el, attr, placeholder in _context_leaks([_xml_labels(root)]):
+        el.set(attr, placeholder)
     walk(root)
     body = _serialize(root)
     return prefix + body + suffix
@@ -209,7 +431,7 @@ def _sensitive_key(name: str) -> bool:
     return key in _SENSITIVE_KEYS or key.endswith("_password") or key.endswith("_token")
 
 
-def _walk(value: Any, key: str = "") -> Any:
+def _walk_fields(value: Any, key: str = "") -> Any:
     if _sensitive_key(key):
         if value in (None, "", False, True):
             return value
@@ -221,15 +443,20 @@ def _walk(value: Any, key: str = "") -> Any:
     if isinstance(value, list):
         if key == "nodes":
             return [
-                _sanitize_node_dict(item) if _looks_like_node(item) else _walk(item, key)
+                _sanitize_node_dict(item) if _looks_like_node(item) else _walk_fields(item, key)
                 for item in value
             ]
-        return [_walk(v, key) for v in value]
+        return [_walk_fields(v, key) for v in value]
     if isinstance(value, dict):
         if _looks_like_node(value):
             return _sanitize_node_dict(value)
-        return {k: _walk(v, k) for k, v in value.items()}
+        return {k: _walk_fields(v, k) for k, v in value.items()}
     return value
+
+
+def _walk(value: Any, key: str = "") -> Any:
+    # Context first: field-level redaction may remove the label that gives a number its meaning.
+    return _walk_fields(_redact_context(value), key)
 
 
 def review_sanitized(row: Dict) -> List[str]:
@@ -245,6 +472,8 @@ def review_sanitized(row: Dict) -> List[str]:
         start = xml.index("<hierarchy")
         end = xml.rindex(">") + 1
         root = ET.fromstring(xml[start:end])
+        for _, _, placeholder in _context_leaks([_xml_labels(root)]):
+            issues.append("unsanitized_raw_xml:" + placeholder.strip("[]"))
 
         def walk(el: ET.Element) -> None:
             password = (el.get("password") or "").lower() == "true"
@@ -321,6 +550,8 @@ def review_sanitized(row: Dict) -> List[str]:
             for child_key, child in value.items():
                 walk_value(child, child_key)
 
+    for _, _, placeholder in _context_leaks([_json_labels(row)]):
+        issues.append("unsanitized_node:" + placeholder.strip("[]"))
     walk_value(row)
     return issues
 
@@ -364,7 +595,7 @@ def sanitize_log(value: Any, key: str = "") -> Any:
 
 def safe_log_record(record: Dict) -> Dict:
     """Sanitize a step record and check the result. A record that still fails is withheld."""
-    cleaned = sanitize_log(record)
+    cleaned = sanitize_log(_redact_context(record))
     try:
         issues = review_sanitized(cleaned)
     except Exception as exc:

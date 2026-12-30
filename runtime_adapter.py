@@ -93,14 +93,13 @@ def _has_submit_label(nodes: Sequence[Node], pkg: str, *, clickable: bool) -> bo
 
 
 def _search_ime_enter_field(live: Node, fresh: Sequence[Node], pkg: str) -> Optional[Node]:
-    """Return the unique focused non-blocked search EditText when native IME_ENTER is safe.
+    """Return ``live`` when a click on it means "submit this search", else None.
 
-    Used only when no clickable submit button exists on screen (e.g. Douyin's non-clickable
-    '搜索' TextView) and a click targets either the same-text suggestion row (ambiguous with
-    the EditText) or the already-focused search box while a passive '搜索' label is visible.
-    Never triggers for comment/message/password fields and never runs during `type`.
+    ``live`` must be the only focused, filled, non-blocked text field, on a screen whose submit
+    label is passive (e.g. Douyin's non-clickable '搜索' TextView). Never triggers for
+    comment/message/password fields and never runs during `type`.
     """
-    if _has_submit_label(fresh, pkg, clickable=True):
+    if _has_submit_label(fresh, pkg, clickable=True) or not _has_submit_label(fresh, pkg, clickable=False):
         return None
     fields = [
         n for n in fresh
@@ -112,15 +111,18 @@ def _search_ime_enter_field(live: Node, fresh: Sequence[Node], pkg: str) -> Opti
         and (n.attr.get("text") or "").strip()
         and classify_input(n) == "type"
     ]
-    if len(fields) != 1:
-        return None
-    field = fields[0]
-    query = (field.attr.get("text") or "").strip()
-    if live is field:
-        return field if _has_submit_label(fresh, pkg, clickable=False) else None
-    if not _is_editable_node(live) and query in _control_labels(live):
-        return field
-    return None
+    return live if len(fields) == 1 and fields[0] is live else None
+
+
+def _suggestion_row(field: Node, fresh: Sequence[Node], pkg: str) -> Optional[Node]:
+    """The unique clickable row that says exactly what ``field`` says, and nothing else."""
+    query = field.attr["text"].strip()
+    rows = [
+        n for n in fresh
+        if n.attr.get("package") == pkg and n.flag("enabled") and n.flag("clickable") and n.area > 0
+        and not _is_editable_node(n) and n.labels() == [query] and classify_click(n) == "click"
+    ]
+    return rows[0] if len(rows) == 1 else None
 
 
 def _control_labels(node: Node) -> List[str]:
@@ -233,18 +235,19 @@ class A11yRuntimeAdapter:
         self._stage["settle"] += time.perf_counter() - t0
         return xml
 
-    def _problem(self, nodes: Sequence[Node]) -> str:
-        kind = classify_tree(nodes)
+    def _problem(self, nodes: Sequence[Node], expected_pkg: str = "") -> str:
+        kind = classify_tree(nodes, expected_pkg)
         if kind != "ready":
             return kind
         if self.allowed and foreground_package(nodes) not in self.allowed:
             return "wrong_app"
         return ""
 
-    def _wait_ready(self, nodes: Sequence[Node]) -> List[Node]:
+    def _wait_ready(self, nodes: Sequence[Node], *, expected_pkg: str = "") -> List[Node]:
+        """Poll until usable. ``expected_pkg`` waits for that app, not just any allowed one."""
         nodes = list(nodes)
         for _ in range(READY_POLLS):
-            if not self._problem(nodes):
+            if not self._problem(nodes, expected_pkg):
                 break
             self._sleep(self.settle_s)
             nodes = self._read()
@@ -341,8 +344,10 @@ class A11yRuntimeAdapter:
                         error = f"launch_failed:{type(exc).__name__}"
             if error in STOP_ERRORS:
                 return nodes, error
-            nodes = self._wait_ready(self._read())
-            recovered = not self._problem(nodes) and (
+            # The launcher may be allowed too, and it stays in front until the app has drawn.
+            expected_pkg = self.target_package if rung == "relaunch" else ""
+            nodes = self._wait_ready(self._read(), expected_pkg=expected_pkg)
+            recovered = not self._problem(nodes, expected_pkg) and (
                 rung == "relaunch" and not error
                 or reason != "consecutive_failures"
                 or page_signature(nodes) != before
@@ -445,25 +450,15 @@ class A11yRuntimeAdapter:
             if self._bookmark_unresolved and favorite_state(live) != "saved":
                 return self._refuse(kind, "outcome_unknown")
         else:
+            field = _search_ime_enter_field(live, fresh, pkg) if _is_editable_node(live) else None
+            row = _suggestion_row(field, fresh, pkg) if field is not None else None
+            if row is not None:
+                # Tapping the matching suggestion submits the same query, and works in apps whose
+                # custom field accepts ime_enter without acting on it.
+                live, field = row, None
             key = (favorite_identity_key(live), tuple(live.labels()), page_signature(fresh))
             if key in self._uncertain:
                 return self._refuse(kind, "outcome_unknown")
-            if _is_editable_node(live):
-                direct_field = _search_ime_enter_field(live, fresh, pkg)
-                if direct_field is not None:
-                    enter_res = a11y_runtime.execute_ime_enter(
-                        direct_field, fresh, width, height, expected_pkg=pkg,
-                        dump_fn=self._settled_dump, gate=self._gate("ime_enter"),
-                    )
-                    if enter_res["performed"] is None:
-                        self._uncertain.add(key)
-                    return self._finish("ime_enter", enter_res)
-        result = a11y_runtime.execute_click(
-            live, fresh, width, height, expected_pkg=pkg, kind=kind,
-            dump_fn=self._settled_dump, gate=self._gate(kind),
-        )
-        if kind == "click" and result["performed"] is False and result["error"] == "ambiguous_target":
-            field = _search_ime_enter_field(live, fresh, pkg)
             if field is not None:
                 enter_res = a11y_runtime.execute_ime_enter(
                     field, fresh, width, height, expected_pkg=pkg,
@@ -472,6 +467,10 @@ class A11yRuntimeAdapter:
                 if enter_res["performed"] is None:
                     self._uncertain.add(key)
                 return self._finish("ime_enter", enter_res)
+        result = a11y_runtime.execute_click(
+            live, fresh, width, height, expected_pkg=pkg, kind=kind,
+            dump_fn=self._settled_dump, gate=self._gate(kind),
+        )
         if kind == "favorite":
             if result["verified"]:
                 self._bookmark_unresolved = False

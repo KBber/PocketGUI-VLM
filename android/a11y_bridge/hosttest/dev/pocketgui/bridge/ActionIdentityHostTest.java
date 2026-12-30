@@ -81,6 +81,7 @@ public final class ActionIdentityHostTest {
                 hintEditable("pkg", "搜索系统设置项", "[80,120][1000,220]")),
                 "pkg", "搜索系统设置项", "[80,120][1000,220]").ok);
         failed += ridChecks();
+        failed += nonEditableChecks();
         failed += check("action id", ActionIdentity.validActionId("abcd1234")
                 && !ActionIdentity.validActionId("short")
                 && !ActionIdentity.validActionId("bad id!!"));
@@ -144,6 +145,61 @@ public final class ActionIdentityHostTest {
         failed += check("click never matches a rid as label", "target_missing".equals(
                 click(nodes(field("", id, box)), "pkg", id, box).error));
         return failed;
+    }
+
+    /** click non_editable=1: only text fields stop competing. Every other refusal stays. */
+    private static int nonEditableChecks() {
+        final String query = "端侧大模型";
+        final String rowBox = "[0,253][1080,374]";
+        final String otherBox = "[0,374][1080,495]";
+        final ActionIdentity.Node box = editable("pkg", query, "", "[121,132][782,242]");
+        final ActionIdentity.Node row = suggestion(query, rowBox);
+        final ActionIdentity.Node passive =
+                n("pkg", query, "", "[60,280][400,340]", false, true, false, false);
+        int failed = 0;
+        final ActionIdentity.Decision hit = clickRow(nodes(box, row, passive), query, rowBox);
+        failed += check("non_editable: suggestion row beats same-text field",
+                hit.ok && hit.index == 1);
+        failed += check("without non_editable the pair stays ambiguous", "ambiguous_target".equals(
+                click(nodes(box, row, passive), "pkg", query, rowBox).error));
+        failed += check("non_editable: two rows stay ambiguous", "ambiguous_target".equals(
+                clickRow(nodes(box, row, suggestion(query, otherBox)), query, rowBox).error));
+        failed += check("non_editable: two buttons stay ambiguous", "ambiguous_target".equals(
+                clickRow(nodes(
+                        n("pkg", "时钟", "", rowBox, true, true, false, false),
+                        n("pkg", "时钟", "", otherBox, true, true, false, false)),
+                        "时钟", rowBox).error));
+        failed += check("non_editable: stale bounds", "stale_control".equals(
+                clickRow(nodes(box, row), query, otherBox).error));
+        failed += check("non_editable: field bounds are stale for the row", "stale_control".equals(
+                clickRow(nodes(box, row), query, box.bounds).error));
+        failed += check("non_editable: never clicks the field itself", "target_missing".equals(
+                clickRow(nodes(box), query, box.bounds).error));
+        failed += check("non_editable: foreign window", "mixed_window".equals(
+                clickRow(nodes(box, row, n("other", "x", "", otherBox, true, true, false, false)),
+                        query, rowBox).error));
+        failed += check("non_editable: foreign text field still counts as mixed window",
+                "mixed_window".equals(clickRow(
+                        nodes(row, editable("other", "x", "", otherBox)), query, rowBox).error));
+        failed += check("non_editable: password", "password_blocked".equals(clickRow(nodes(box,
+                n("pkg", query, "", rowBox, true, true, false, true)), query, rowBox).error));
+        failed += check("non_editable: disabled", "not_enabled".equals(clickRow(nodes(box,
+                n("pkg", query, "", rowBox, true, false, false, false)), query, rowBox).error));
+        failed += check("non_editable: passive label only", "not_clickable".equals(
+                clickRow(nodes(box, passive), query, passive.bounds).error));
+        failed += check("non_editable: blank label", "missing_identity".equals(
+                clickRow(nodes(box, row), "", rowBox).error));
+        return failed;
+    }
+
+    private static ActionIdentity.Decision clickRow(List<ActionIdentity.Node> nodes, String label,
+            String bounds) {
+        return ActionIdentity.uniqueClick(nodes, "pkg", label, bounds, true);
+    }
+
+    private static ActionIdentity.Node suggestion(String label, String bounds) {
+        return nc("pkg", "", "", java.util.Collections.singletonList(label), bounds, true, true,
+                false, false);
     }
 
     private static ActionIdentity.Decision byRid(boolean typing, List<ActionIdentity.Node> nodes,
