@@ -187,3 +187,10 @@ python hybrid_agent.py --asr-text "去小红书搜端侧大模型，点进相关
 - [配置和 Colab 单条联调](../docs/cartesia_voice.md)。显式选择 Cartesia 才发送音频。Ink Preview 自动断句，仅非空终稿通过同一 Hybrid 控制器，断线取消。Sonic 只合成固定反馈，可选导出回复或耳机播放。模型与关键词双重门禁、verify-existing 保持。WAV 无真机权限。加入组合改口与按需脱敏事件记录，默认不用于训练。
 - tools/start.cmd、修改脚本和文档示例编译、暂存检查通过。虚拟环境 PYTHONPATH=tests，python -B -X utf8 -m unittest 指定 test_cartesia_voice 11 项和 test_voice_control 的预制脚本、监听打断、过期版本、模糊撤回、去重及迟到模型替身 6 项，17/17 通过。均为 mock，无模型推理、批量评测、麦克风、手机、云端会话或付费 API 请求。
 - 真实鉴权、预览模型中文准确率、音频输出、回声及网络中断时延待测。本机未安装可选 websockets。待用户批准指定 Colab，向 Secrets 配置独立密钥，使用单条已授权 MiniMax 合成 WAV 验证。设备联调另行授权。
+
+
+## 2026-12-30 · Codex · Windows Cartesia 客户端
+
+- 负责人 Codex，feat/codex-core，前次提交 46229e2010e63979b22abcee82ad8844bf9441cf。双击 [tools/cartesia.cmd](../tools/cartesia.cmd) 配置专用 Windows 通用凭据。仅保存不联网，明确启动后才使用云端识别，语音播报可选。启动器固定为仅解析，未提供真机或本地模型选项。回滚可 revert 本节所在提交，凭据由用户在 Windows 凭据管理器中单独管理。
+- 虚拟环境补齐 websockets 15.0.1 与 pywin32 312，已有 sounddevice 0.5.6。入口编译、修改脚本语法、隐藏窗口布局与 git diff --cached --check 通过。python -B -X utf8 -m unittest 指定 test_cartesia_windows 及 test_cartesia_voice 的缺密钥、缺音色、入口守卫和模拟 WAV 传输，共 7 项通过。
+- 凭据写入使用内存替身验证，未写入真实凭据，未启用麦克风、手机、模型或云端请求。下一步由用户在本机填写密钥，服务端鉴权、实际收音和播报仍未验证。合并由用户负责。

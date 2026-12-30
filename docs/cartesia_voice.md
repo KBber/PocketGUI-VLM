@@ -1,8 +1,17 @@
 # Cartesia 语音入口
 
-默认仍走原来的本地适配器。只有显式传入 `--asr-provider cartesia` 才使用 Cartesia。此模式会把所选音频发送到第三方，使用模型额度。不开 Managed Agents，不回退到本地模型。密钥只放在可信运行环境的 Secrets 中，不放入代码、命令行参数、对话或仓库。
+默认仍走原来的本地适配器。只有显式传入 `--asr-provider cartesia` 或使用下方专用启动器开启麦克风才使用 Cartesia。此模式会把所选音频发送到第三方，使用模型额度。不开 Managed Agents，不回退到本地模型。密钥不放入代码、命令行参数、对话或仓库。
 
-## 首次联调
+## Windows 本机客户端
+
+1. 双击 [tools/cartesia.cmd](../tools/cartesia.cmd)。它使用项目的 `.venv`，不需要训练 Notebook、Colab 或本地语音模型。新装环境的可选依赖为 `websockets>=15,<16`、`pywin32>=311` 和 `sounddevice`。
+2. 在 Cartesia API Key 框内粘贴项目密钥。只做识别可以留空 Voice ID。需要中文播报时填写音色的 UUID，戴好耳机并勾选播报。
+3. 点击「仅保存」会写入并回读当前 Windows 用户在本机的通用凭据 `PocketGUI/Cartesia`，不联网，不开麦。再次打开时密钥栏保持空白，留空沿用原密钥。粘贴新密钥后保存即可替换。可在 Windows 凭据管理器的 Windows 凭据中删除该条目。
+4. 点击「保存并开启麦克风」才会上传连续音频，按 Ctrl+C 停止。启动器固定为仅解析，屏幕显示脱敏的计划状态，不会连接手机或自动写日志。可用「暂停」「继续」「算了」检查控制状态。保存成功只表示凭据已回读，服务端鉴权在连接时进行。
+
+直接运行命令行入口时，显式设置的 `CARTESIA_API_KEY` 优先；Windows 上未设置时才读取专用凭据。双击启动器始终选用 Windows 凭据。只在可信 Windows 用户下使用，其他以该用户权限运行的程序也可能读取该凭据。
+
+## 可选的 Colab 合成音频联调
 
 项目负责人批准 Colab 和单次 API 用量后，在含本分支的 Colab 项目根目录执行。用单条经许可的 MiniMax 合成 WAV，16 kHz 单声道 PCM16，最多 30 秒。不要上传真人录音或手机数据。
 

@@ -199,11 +199,24 @@ class Feedback:
                 self.speaker.say(self.reply)
 
 
-def run_cartesia(args):
-    key = os.environ.get("CARTESIA_API_KEY", "").strip()
+def credentials():
     voice = os.environ.get("CARTESIA_VOICE_ID", "").strip()
+    if sys.platform == "win32" and "CARTESIA_API_KEY" not in os.environ:
+        from tools.cartesia_windows import read_credentials
+        key, saved_voice = read_credentials()
+        return key, voice or saved_voice
+    return os.environ.get("CARTESIA_API_KEY", "").strip(), voice
+
+
+def run_cartesia(args):
+    try:
+        key, voice = credentials()
+    except Exception:
+        print("Could not read Windows credentials. Check pywin32 or set CARTESIA_API_KEY.", file=sys.stderr)
+        return 2
     if not key or ((args.speak or args.reply_wav) and not voice):
-        print("Set CARTESIA_API_KEY and, for speech output, CARTESIA_VOICE_ID.", file=sys.stderr)
+        print("Use tools/cartesia.cmd on Windows or set CARTESIA_API_KEY and, for speech output, "
+              "CARTESIA_VOICE_ID.", file=sys.stderr)
         return 2
     control = SocialControl(args.verify_existing)
     try:
