@@ -1,0 +1,358 @@
+"""Round 7: planner v3 prompt/history alignment, safe real-tree ingestion, v3 synthesis and metrics."""
+import contextlib
+import hashlib
+import io
+import json
+import tempfile
+import unittest
+import unittest.mock
+from pathlib import Path
+from xml.sax.saxutils import quoteattr
+
+from scripts import build_b04_planner_data as bd
+import test_runtime_adapter_integration as rt
+from eval import eval_b04_planner as ev
+from scripts import exp_a11y_tree_planner as pf
+
+V3 = {"prompt_mode": "compact", "history_vocab": "v3", "max_prompt_tokens": 400}
+HOME, SETTINGS = "com.oem.home", "com.android.settings"
+VIDEO, BROWSER = "com.demo.video", "com.demo.browser"
+
+
+def node(cls="TextView", text="", desc="", hint="", bounds=(0, 0, 0, 0), kids=(), **flags):
+    attrs = {"class": "android.widget." + cls, "text": text, "content-desc": desc, "hint": hint,
+             "enabled": "true", "bounds": "[%d,%d][%d,%d]" % bounds,
+             **{k: "true" for k, on in flags.items() if on}}
+    return attrs, kids
+
+
+def tree(pkg, *kids):
+    def render(item):
+        attrs, children = item
+        body = "".join(f" {k}={quoteattr(v)}" for k, v in {**attrs, "package": pkg}.items())
+        return f"<node{body}>" + "".join(map(render, children)) + "</node>"
+    return "<hierarchy>" + render(node("FrameLayout", bounds=(0, 0, 1080, 2400), kids=kids)) + "</hierarchy>"
+
+
+def button(label, bounds, **kw):
+    return node("Button", text=label, bounds=bounds, clickable=True, **kw)
+
+
+def rows_list(labels, top=400):
+    return node("RecyclerView", bounds=(0, top, 1080, 2300), scrollable=True, kids=[
+        button(label, (0, top + 160 * i, 1080, top + 150 + 160 * i)) for i, label in enumerate(labels)])
+
+
+def home(search=True, icons=("设置", "相机", "日历", "音乐")):
+    kids = [button(v, (40 + 250 * i, 600, 260 + 250 * i, 800)) for i, v in enumerate(icons)]
+    return tree(HOME, *kids, *([button("搜索", (60, 1960, 1020, 2070))] if search else []))
+
+
+def search_box(text="", focused=True):
+    return node("EditText", text=text, hint="搜索感兴趣的内容", bounds=(120, 100, 860, 220),
+                clickable=True, editable=True, focused=focused)
+
+
+SETTINGS_LIST = tree(SETTINGS, search_box(focused=False), rows_list(["蓝牙", "显示与亮度", "声音", "电池"]))
+ABOUT = tree(SETTINGS, node(text="Android 版本", bounds=(40, 400, 500, 480)), node(text="16", bounds=(700, 400, 900, 480)))
+SEARCH_EMPTY = tree(VIDEO, search_box(), button("搜索", (880, 100, 1060, 220)))
+SEARCH_TYPED = tree(VIDEO, search_box("[redacted]"), button("搜索", (880, 100, 1060, 220)))
+SUGGESTIONS = tree(VIDEO, search_box("[redacted]"), rows_list(["家常菜做法大全", "家常菜做法视频"], top=260))
+FEED = tree(
+    VIDEO, button("搜索", (920, 90, 1060, 200)),
+    node("ScrollView", bounds=(0, 220, 1080, 2200), scrollable=True, kids=[
+        node(text="周末去山里走一走", bounds=(40, 1900, 800, 2000)),
+        node("Button", desc="未选中，收藏25，按钮", bounds=(920, 1500, 1060, 1640), clickable=True)]))
+WEB = tree(BROWSER, node(text="网页结果", bounds=(40, 300, 800, 380)), button("立即下载", (40, 500, 500, 620)))
+
+SCREENS = {
+    "home": (HOME, home()), "home_no_search": (HOME, home(False, ("设置", "相机", "时钟"))),
+    "settings_list": (SETTINGS, SETTINGS_LIST), "settings_about": (SETTINGS, ABOUT),
+    "search_empty": (VIDEO, SEARCH_EMPTY), "search_typed": (VIDEO, SEARCH_TYPED),
+    "search_suggestions": (VIDEO, SUGGESTIONS), "feed": (VIDEO, FEED), "browser_page": (BROWSER, WEB),
+    "global_search_empty": ("com.android.quicksearchbox", tree("com.android.quicksearchbox", search_box())),
+}
+
+
+def snapshot(scenario, pkg, xml, split="train", n=0, **extra):
+    """A record as the collector writes it: the target is a placeholder."""
+    return {"schema_version": bd.REAL_TREE_SCHEMA_VERSION, "sanitized": True, "pkg": pkg, "raw_xml": xml,
+            "scenario": scenario, "episode_id": f"{split}_{scenario}_{n}", "template_family": f"real_{split}_{scenario}",
+            "split_hint": split, "screen_size": [1080, 2400], "target_action": {"action": "back"},
+            "target_label": "", "target_bounds": None, **extra}
+
+
+def action(rec):
+    return json.loads(rec["messages"][2]["content"])
+
+
+def prompt(rec):
+    return rec["messages"][1]["content"]
+
+
+def target_line(rec):
+    return next(ln for ln in prompt(rec).splitlines() if ln.startswith(f"[{action(rec)['id']}] "))
+
+
+class TempCase(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+
+    def write(self, rows, name="real.jsonl"):
+        path = self.tmp / name
+        path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
+        return path
+
+    def load(self, *rows, **mode):
+        return bd.load_real_desensitized_trees([self.write(rows)], **{**V3, **mode})
+
+    def derive(self, scenario, **mode):
+        return self.load(snapshot(scenario, *SCREENS[scenario]), **mode)[0]
+
+
+FULL_CODES = ("done_rejected:empty_tree", "done_rejected:wrong_app", "done_rejected:not_saved", "back_on_home",
+              "stale_control", "ambiguous_target", "not_clickable", "action_failed")
+
+
+class PromptModeTest(unittest.TestCase):
+    def test_compact_prompt_budget_and_modes(self):
+        self.assertTrue(60 <= pf.estimate_tokens(pf.PLANNER_SYSTEM_PROMPT_COMPACT) <= 75)
+        self.assertEqual({"v1": pf.PLANNER_SYSTEM_PROMPT_V1, "v2": pf.PLANNER_SYSTEM_PROMPT,
+                          "compact": pf.PLANNER_SYSTEM_PROMPT_COMPACT}, pf.PROMPT_MODES)
+        self.assertEqual(pf.PLANNER_SYSTEM_PROMPT, pf.resolve_system_prompt("v2"))
+        with self.assertRaises(ValueError):
+            pf.resolve_system_prompt("v3")
+
+    def test_history_codes_are_whole_only_in_v3(self):
+        for code in FULL_CODES:
+            line = bd._render_history(1, {"action": "back"}, "error", error=code, history_vocab="v3")
+            self.assertTrue(line.endswith(f"->error({code})"), line)
+        v2 = bd._render_history(1, {"action": "back"}, "error", error="done_rejected:wrong_app")
+        self.assertNotIn("done_rejected:wrong_app", v2)
+
+
+class ServingTest(rt.AdapterCase):
+    def test_run_task_loop_uses_the_selected_prompt(self):
+        for kw, expected in (({}, pf.PLANNER_SYSTEM_PROMPT),
+                             ({"prompt_mode": "compact", "history_vocab": "v3", "max_prompt_tokens": 400},
+                              pf.PLANNER_SYSTEM_PROMPT_COMPACT)):
+            self.start(rt.RESULTS)
+            report = self.loop('{"action":"swipe_up"}', **kw)
+            self.assertEqual(expected, self.chat.call_args.kwargs["messages"][0]["content"])
+            self.assertEqual(kw.get("prompt_mode", "v2"), report["prompt_mode"])
+        with self.assertRaises(ValueError):
+            self.loop('{"action":"back"}', prompt_mode="nope")
+
+
+class RealTreeGateTest(TempCase):
+    def test_unmasked_private_data_is_refused_without_echoing_it(self):
+        leaks = {
+            "account": ("482913377", tree(VIDEO, node("LinearLayout", bounds=(0, 300, 1080, 500), kids=[
+                node(text="账号", bounds=(0, 300, 300, 400)), node(text="482913377", bounds=(320, 300, 900, 400))]))),
+            "weather": ("海淀区", tree(HOME, node("LinearLayout", bounds=(0, 100, 1080, 300), kids=[
+                node(text="海淀区", bounds=(0, 100, 300, 200)), node(text="天气 23° 多云", bounds=(320, 100, 900, 200))]))),
+            "phone": ("13812345678", tree(VIDEO, node(text="13812345678", bounds=(0, 300, 900, 400)))),
+            "typed text": ("晚上一起吃饭", tree(VIDEO, search_box("晚上一起吃饭"))),
+        }
+        for name, (secret, xml) in leaks.items():
+            for extra in ({}, {"annotated": True, "goal": "离开这里"}):
+                with self.subTest(name, **extra), self.assertRaisesRegex(ValueError, "PII") as err:
+                    self.load(snapshot("feed", VIDEO, xml, **extra))
+                self.assertNotIn(secret, str(err.exception))
+
+    def test_masked_versions_load(self):
+        for scenario, (pkg, xml) in SCREENS.items():
+            with self.subTest(scenario):
+                self.load(snapshot(scenario, pkg, xml))
+
+    def test_unknown_split_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "split_hint"):
+            self.load(snapshot("home", *SCREENS["home"], split="holdotu"))
+
+    def test_annotated_records_load_as_written(self):
+        back, tap, wrong = self.load(
+            snapshot("feed", VIDEO, FEED, goal="离开这个页面", annotated=True),
+            snapshot("feed", VIDEO, FEED, n=1, goal="打开搜索", target_action={"action": "click"}, target_label="搜索"),
+            snapshot("browser_wrong_app", BROWSER, WEB, goal="继续刷短视频", no_done_kind="wrong_app"))[0]
+        self.assertEqual(["离开这个页面", "打开搜索", "继续刷短视频"], [
+            prompt(r).splitlines()[0][3:] for r in (back, tap, wrong)])
+        self.assertEqual({"action": "back"}, action(back))
+        self.assertIn("搜索", target_line(tap))
+        self.assertEqual({"action": "back"}, action(wrong))
+        self.assertFalse(any(r["meta"].get("derived") for r in (back, tap, wrong)))
+
+    def test_annotated_home_back_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "home"):
+            self.load(snapshot("home", *SCREENS["home"], goal="打开相机", annotated=True))
+
+
+class DerivationTest(TempCase):
+    def test_home_never_goes_back(self):
+        for scenario in ("home", "home_no_search", "home_after_back", "home_back_recovery"):
+            with self.subTest(scenario):
+                screen = SCREENS["home_no_search" if scenario == "home_no_search" else "home"]
+                rows = self.load(*(snapshot(scenario, *screen, n=n) for n in range(8)))[0]
+                self.assertTrue(rows)
+                self.assertNotIn("back", {action(r)["action"] for r in rows})
+                missing = [r for r in rows if r["meta"]["scenario"].endswith("open_missing")]
+                self.assertTrue(any("back" in prompt(r).split("控件:")[0] for r in missing))
+                for r in missing:
+                    if scenario == "home_no_search":
+                        self.assertEqual({"action": "swipe_up"}, action(r))
+                    else:
+                        self.assertIn("] 搜索|", target_line(r))
+                for r in rows:
+                    if r["meta"]["scenario"].endswith("open_icon"):
+                        label = target_line(r).split("] ")[1].split("|")[0]
+                        self.assertIn(label, prompt(r).splitlines()[0])
+
+    def test_launcher_hosted_global_search_never_goes_back(self):
+        rows = self.load(*(snapshot("global_search_empty", HOME, tree(HOME, search_box()), n=n) for n in range(6)))[0]
+        self.assertEqual({"type"}, {action(r)["action"] for r in rows})
+
+    def test_each_screen_gives_its_verifiable_actions(self):
+        expected = {
+            "settings_list": {"click", "type", "swipe_up"}, "settings_about": {"done"}, "search_empty": {"type"},
+            "search_typed": {"click"}, "search_suggestions": {"click"}, "feed": {"click", "swipe_up"},
+            "browser_page": {"back"}, "global_search_empty": {"type"},
+        }
+        for scenario, acts in expected.items():
+            with self.subTest(scenario):
+                rows = [r for r in self.derive(scenario) if r["meta"]["no_done_kind"] != "consecutive_failures"]
+                self.assertEqual(acts, {action(r)["action"] for r in rows})
+                for r in rows:
+                    self.assertTrue(r["meta"]["derived"])
+                    self.assertEqual(f"train_{scenario}_0", r["meta"]["episode_id"])
+                    self.assertEqual(f"real_train_{scenario}", r["meta"]["template_family"])
+
+    def test_no_done_kinds(self):
+        def kinds(scenario):
+            return {(r["meta"]["no_done_kind"], action(r)["action"]) for r in self.derive(scenario)}
+        self.assertIn(("not_saved", "click"), kinds("feed"))
+        self.assertEqual({("search_incomplete", "click")}, kinds("search_typed"))
+        self.assertEqual({("wrong_app", "back")}, kinds("browser_page"))
+        self.assertTrue({("consecutive_failures", "back"), ("consecutive_failures", "swipe_up")} & kinds("feed"))
+
+    def test_typed_query_matches_the_target(self):
+        row = self.derive("search_suggestions")[0]
+        query = target_line(row).split("] ")[1].split("|")[0]
+        self.assertEqual("家常菜做法大全", query)
+        self.assertEqual(3, sum(query in ln for ln in prompt(row).splitlines()
+                                if ln.startswith(("目标:", "["))))  # goal, field and the row itself
+        self.assertNotIn("[redacted]", prompt(row))
+
+    def test_placeholder_back_is_not_used_when_nothing_is_certain(self):
+        blank = tree(VIDEO, node(text="加载中", bounds=(40, 400, 500, 480)))
+        for scenario in ("detail", "settings_after_back"):
+            for r in self.load(snapshot(scenario, VIDEO, blank))[0]:
+                self.assertEqual("consecutive_failures", r["meta"]["no_done_kind"])
+        self.assertEqual(([], []), self.load(snapshot("feed", VIDEO, "")))
+
+    def test_deterministic_and_deduplicated(self):
+        once = self.load(snapshot("feed", *SCREENS["feed"]))
+        self.assertEqual(once, self.load(snapshot("feed", *SCREENS["feed"])))
+        self.assertEqual(once, self.load(*[snapshot("feed", *SCREENS["feed"])] * 2))
+
+
+class FullBuildTest(TempCase):
+    def check(self, train, val, **kw):
+        audit = bd.verify_gates(train, val, min_train=1, max_train=9999, expected_val=150, max_prompt_tokens=400, **kw)
+        self.assertEqual([], audit["errors"])
+        self.assertEqual(0, audit["home_back_labels"])
+        return audit
+
+    def build(self, **kw):
+        return bd.build_datasets(train_parquet=None, val_parquet=None, train_size=1500, val_size=150, **V3, **kw)
+
+    def test_offline_v3_build_passes_the_gates(self):
+        train, val = self.build()
+        self.check(train, val)
+        for rows in (train, val):
+            homes = [r for r in rows if r["meta"]["scenario"] == "zh_home_no_back"]
+            self.assertEqual({"click", "swipe_up"}, {action(r)["action"] for r in homes})
+            for r in rows:
+                self.assertEqual(pf.PLANNER_SYSTEM_PROMPT_COMPACT, r["messages"][0]["content"])
+                if ev.is_home_sample(r):
+                    self.assertNotEqual("back", action(r)["action"])
+        text = "\n".join(map(prompt, train))
+        for code in FULL_CODES:
+            self.assertIn(f"error({code})", text)
+        self.assertNotRegex(text, r"->error\([^)]*…\)")
+
+    def test_build_with_real_snapshots_has_no_leakage(self):
+        path = self.write([
+            snapshot(name, *SCREENS[name], split=split, n=n)
+            for split, count in (("train", 5), ("heldout", 2)) for name in SCREENS for n in range(count)])
+        train, val = self.build(real_trees_paths=[path])
+        self.check(train, val)
+        self.assertEqual((1500, 150), (len(train), len(val)))
+        for rows, prefix in ((train, "train_"), (val, "heldout_")):
+            real = [r for r in rows if r["meta"].get("derived")]
+            self.assertTrue(real)
+            self.assertTrue(all(r["meta"]["episode_id"].startswith(prefix) for r in real))
+
+    def test_gates_catch_home_back_and_token_budget(self):
+        train, val = self.build()
+        bad = json.loads(json.dumps(next(r for r in train if r["meta"]["scenario"] == "zh_home_no_back")))
+        bad["messages"][2]["content"], bad["meta"]["action_type"] = '{"action":"back"}', "back"
+        audit = bd.verify_gates([*train, bad], val, min_train=1, expected_val=150, max_prompt_tokens=100)
+        self.assertTrue(any("home_back_labels=1" in e for e in audit["errors"]))
+        self.assertTrue(any("> 100" in e for e in audit["errors"]))
+
+    def test_v2_defaults_are_unchanged(self):
+        """Digest of the output before v3 existed."""
+        rows = bd.build_datasets(train_parquet=None, val_parquet=None, train_size=300, val_size=100)
+        digest = hashlib.sha256(json.dumps(list(rows), ensure_ascii=False).encode()).hexdigest()
+        self.assertEqual("662a5fce74f21f5b", digest[:16])
+
+    def test_cli_manifest_records_the_mode(self):
+        paths = {k: self.tmp / f"{k}.json" for k in ("train-out", "val-out", "manifest-out")}
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()), \
+                unittest.mock.patch.object(bd, "extract_disjoint_android_control_splits", return_value=([], [])):
+            bd.main([*(str(v) for k, p in paths.items() for v in (f"--{k}", p)), "--train-size", "4000", "--val-size", "300",
+                     "--prompt-mode", "compact", "--history-vocab", "v3", "--max-prompt-tokens", "400",
+                     "--train-parquet", str(self.tmp / "none"), "--val-parquet", str(self.tmp / "none")])
+        manifest = json.loads(paths["manifest-out"].read_text(encoding="utf-8"))
+        self.assertEqual(("compact", "v3"), (manifest["prompt_mode"], manifest["history_vocab"]))
+        self.assertEqual(hashlib.sha256(pf.PLANNER_SYSTEM_PROMPT_COMPACT.encode()).hexdigest(),
+                         manifest["system_prompt_sha256"])
+
+
+class EvaluatorTest(TempCase):
+    def test_home_false_back_rate(self):
+        def rec(gold, pred, home):
+            return {**self.record(gold, pred), "home_screen": home}
+        got = ev.compute_metrics([rec("click", "back", True), rec("swipe_up", "swipe_up", True),
+                                  rec("click", "back", False), rec("back", "back", True)])
+        self.assertEqual((1, 2, 0.5), tuple(got[f"home_false_back_{k}"] for k in ("count", "denom", "rate")))
+        self.assertIsNone(ev.compute_metrics([rec("click", "back", False)])["home_false_back_rate"])
+
+    def record(self, gold, pred, **extra):
+        import test_eval_planner as te
+        def act(name):
+            return te.click(0) if name == "click" else {"action": name}
+        return te.rec(act(gold), act(pred), **extra)
+
+    def test_dry_run_and_rescore(self):
+        train, val = bd.build_datasets(train_parquet=None, val_parquet=None, train_size=600, val_size=100, **V3)
+        tr, va, out = self.write(train, "tr.jsonl"), self.write(val, "va.jsonl"), self.tmp / "out.json"
+        for mode in ("compact", "auto"):
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(0, ev.main(["--dry-run", "--prompt-mode", mode, "--train-jsonl", str(tr),
+                                             "--eval-jsonl", str(va), "--out", str(out)]))
+            report = json.loads(out.read_text(encoding="utf-8"))
+            self.assertEqual((mode, ["compact"]), (report["prompt_mode"], report["dataset_prompt_modes"]))
+            self.assertNotIn("WARNING", err.getvalue())
+
+        # Predictions saved before `home_screen` existed get it from the eval rows.
+        homes = [i for i, r in enumerate(val, 1) if ev.is_home_sample(r)]
+        preds = [self.record(action(val[i - 1])["action"], "back", sample_id=ev._sample_id("clean", i, val[i - 1]))
+                 for i in homes[:3]]
+        got = ev.rescore_predictions(preds, val)
+        self.assertEqual(1.0, got["model"]["overall"]["home_false_back_rate"])
+
+
+if __name__ == "__main__":
+    unittest.main()
