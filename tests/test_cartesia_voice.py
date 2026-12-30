@@ -28,6 +28,28 @@ class NormalClose(Exception):
 
 
 class CartesiaTests(TestCase):
+    def test_mic_notices_follow_connection_and_first_frame(self):
+        ws = Mock()
+        ws.recv.side_effect = [event("connected"), event("turn.start"),
+                               event("turn.end", "暂停"), TimeoutError(), NormalClose()]
+        with patch("sys.stderr", new_callable=io.StringIO) as err:
+            messages = cv.receive(ws, [b"mock"], NormalClose, mic=True)
+            result = list(cv.turns(messages, Mock(), mic=True))
+        self.assertEqual(result, [cv.Transcript("暂停", True)])
+        self.assertIn("已连接", err.getvalue())
+        self.assertIn("麦克风已开启", err.getvalue())
+        self.assertIn("检测到说话", err.getvalue())
+        self.assertNotIn("暂停", err.getvalue())
+
+    def test_denied_handshake_never_reads_audio_or_echoes_details(self):
+        ws, frames = Mock(), Mock()
+        ws.recv.return_value = json.dumps({"type": "error", "status_code": 401, "message": "private"})
+        with self.assertRaises(cv.SpeechServiceError) as caught:
+            list(cv.receive(ws, frames, NormalClose, mic=True))
+        self.assertEqual(caught.exception.status, 401)
+        self.assertNotIn("private", str(caught.exception))
+        ws.send.assert_not_called()
+
     def test_final_only_and_interrupt(self):
         stop = Mock()
         events = [event("turn.start"), event("turn.update", "继续"),

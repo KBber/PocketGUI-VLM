@@ -200,3 +200,9 @@ python hybrid_agent.py --asr-text "去小红书搜端侧大模型，点进相关
 
 - 负责人 Codex，feat/codex-core，基于 6a5a1489de818c15b5c37be8c8af12698f236b64。pywin32 312 的 CredWrite 需要字符串，CredRead 返回 UTF-16LE 字节。原模拟存储未区分输入与返回类型，真实写入抛 TypeError 且误报权限。已修正写入、模拟存储及脱敏报错。
 - tools/start.cmd 与 python -B -X utf8 -m unittest discover -s tests -p test_cartesia_windows.py 通过（3/3）。用独立随机临时条目和占位值，验证实际 Windows 写入回读及隐藏窗口「仅保存」路径，均通过并清理测试条目。未写用户项目凭据，未调用 API、加载模型、开麦或连接设备。用户需重新打开启动器，实际鉴权待验证。可单独 revert，交用户合并。
+
+
+## 2026-12-30 · Codex · Windows 麦克风启动诊断
+
+- 负责人 Codex，feat/codex-core，基于 cde6892588d7eefb6a7577b0c41dc99b4c24a171。复现 sounddevice 已安装但缺少 _cffi_backend 导致启动在连接前退出。项目虚拟环境补装 cffi 和 pycparser，pip check 通过。增加服务连接、首帧发送及语音检测提示，按错误类型提示依赖、授权、额度或设备问题，不回显服务响应正文。
+- 入口编译和 git diff --cached --check 通过。7 项轻量定向 unittest 通过，包含启动器配置 3 项、模拟握手失败、首帧提示、断线撤权、模拟 WAV 传输。另用隐藏窗口、假密钥、模拟音频和服务响应验证点击后解析为抖音浏览 5 条。仅读默认输入设备元数据，未采音、读取真实密钥、请求付费接口、连接手机或加载本地模型。真实鉴权和收音待用户重启确认。代码可单独 revert，交用户合并。

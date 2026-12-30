@@ -4,10 +4,11 @@
 
 ## Windows 本机客户端
 
-1. 双击 [tools/cartesia.cmd](../tools/cartesia.cmd)。它使用项目的 `.venv`，不需要训练 Notebook、Colab 或本地语音模型。新装环境的可选依赖为 `websockets>=15,<16`、`pywin32>=311` 和 `sounddevice`。
+1. 双击 [tools/cartesia.cmd](../tools/cartesia.cmd)。它使用项目的 `.venv`，不需要训练 Notebook、Colab 或本地语音模型。新装环境的可选依赖为 `websockets>=15,<16`、`pywin32>=311`、`sounddevice` 和 `cffi`。用项目虚拟环境的 `python -m pip check` 检查缺失依赖。
 2. 在 Cartesia API Key 框内粘贴项目密钥。只做识别可以留空 Voice ID。需要中文播报时填写音色的 UUID，戴好耳机并勾选播报。
 3. 点击「仅保存」会写入并回读当前 Windows 用户在本机的通用凭据 `PocketGUI/Cartesia`，不联网，不开麦。再次打开时密钥栏保持空白，留空沿用原密钥。粘贴新密钥后保存即可替换。可在 Windows 凭据管理器的 Windows 凭据中删除该条目。
 4. 点击「保存并开启麦克风」才会上传连续音频，按 Ctrl+C 停止。启动器固定为仅解析，屏幕显示脱敏的计划状态，不会连接手机或自动写日志。可用「暂停」「继续」「算了」检查控制状态。保存成功只表示凭据已回读，服务端鉴权在连接时进行。
+5. 终端依次提示连接成功、麦克风已开启和检测到说话。看到「麦克风已开启」后再说指令。没有勾选播报时只有文字反馈。若只有连接成功提示，请检查默认输入设备及麦克风权限。
 
 直接运行命令行入口时，显式设置的 `CARTESIA_API_KEY` 优先；Windows 上未设置时才读取专用凭据。双击启动器始终选用 Windows 凭据。只在可信 Windows 用户下使用，其他以该用户权限运行的程序也可能读取该凭据。
 

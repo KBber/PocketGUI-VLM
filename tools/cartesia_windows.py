@@ -124,7 +124,7 @@ def main():
     sys.argv = ["hybrid_agent.py", "--mic", "--asr-provider", "cartesia"]
     if speak:
         sys.argv.append("--speak")
-    print("正在连接 Cartesia，仅解析语音。按 Ctrl+C 退出。")
+    print("正在连接 Cartesia，仅解析语音。按 Ctrl+C 退出。", flush=True)
     return hybrid_agent.main()
 
 

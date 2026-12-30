@@ -22,6 +22,23 @@ BLOCK = 1280  # 80 ms at 16 kHz
 LOG_DIR = Path(__file__).resolve().parent / "data/asr/voice_events"
 
 
+def _notice(message):
+    print(message, file=sys.stderr, flush=True)
+
+
+class SpeechServiceError(RuntimeError):
+    def __init__(self, event):
+        super().__init__("unexpected STT event")
+        self.status = event.get("status_code")
+
+
+def _service_event(raw):
+    event = json.loads(raw)
+    if event["type"] == "error":
+        raise SpeechServiceError(event)
+    return event
+
+
 def wav_frames(stream):
     """Replay at microphone speed, without transmitting the WAV header."""
     remaining = stream.getnframes()
@@ -35,12 +52,16 @@ def wav_frames(stream):
         time.sleep(len(chunk) / 32000)
 
 
-def receive(ws, frames, closed_ok):
+def receive(ws, frames, closed_ok, *, mic=False):
     """Drain events between 80 ms chunks, including silence, then flush a finite WAV."""
-    if json.loads(ws.recv(timeout=8)).get("type") != "connected":
+    if _service_event(ws.recv(timeout=8)).get("type") != "connected":
         raise RuntimeError("STT connection failed")
-    for frame in frames:
+    if mic:
+        _notice("Cartesia 已连接，正在打开默认麦克风…")
+    for index, frame in enumerate(frames):
         ws.send(frame)
+        if mic and index == 0:
+            _notice("麦克风已开启，正在发送音频。请说话，按 Ctrl+C 停止。")
         while True:
             try:
                 raw = ws.recv(timeout=0)
@@ -57,16 +78,18 @@ def receive(ws, frames, closed_ok):
     raise TimeoutError("STT close timed out")
 
 
-def turns(messages, interrupt):
+def turns(messages, interrupt, *, mic=False):
     active = False
     for raw in messages:
-        event = json.loads(raw)
+        event = _service_event(raw)
         kind = event["type"]
         if kind == "turn.start":
             if active:
                 raise ValueError("overlapping turns")
             active = True
             interrupt()
+            if mic:
+                _notice("检测到说话，等待完整指令…")
         elif kind in ("turn.update", "turn.eager_end", "turn.resume"):
             continue
         elif kind == "turn.end":
@@ -78,6 +101,8 @@ def turns(messages, interrupt):
                 raise ValueError("invalid transcript")
             if text.strip():
                 yield Transcript(text, True)
+            elif mic:
+                _notice("未识别到有效文字，请再说一次。")
         else:
             raise RuntimeError("unexpected STT event")
     if active:
@@ -245,9 +270,10 @@ def run_cartesia(args):
                                              proxy=None, open_timeout=8, close_timeout=2, ping_interval=3,
                                              ping_timeout=3, compression=None, max_size=65536))
             stack.enter_context(closing(frames))
-            messages = receive(ws, frames, ConnectionClosedOK)
+            messages = receive(ws, frames, ConnectionClosedOK, mic=args.mic)
             try:
-                listen_events(turns(messages, feedback.interrupt), control, social_executor(args), feedback)
+                events = turns(messages, feedback.interrupt, mic=args.mic)
+                listen_events(events, control, social_executor(args), feedback)
             finally:
                 if speaker and args.mic:
                     speaker.interrupt()
@@ -258,11 +284,27 @@ def run_cartesia(args):
                 export_reply(key, voice, feedback.reply)
     except KeyboardInterrupt:
         return 130
-    except ImportError:
-        print("Install websockets>=15,<16 and sounddevice for microphone or playback.", file=sys.stderr)
+    except ImportError as error:
+        package = {"_cffi_backend": "cffi", "_sounddevice": "sounddevice",
+                   "sounddevice": "sounddevice", "cffi": "cffi"}.get(error.name)
+        if package:
+            _notice(f"无法加载音频依赖 {package}，请检查项目虚拟环境。")
+        else:
+            _notice("无法加载组件，请检查 websockets 15.x、sounddevice 和 cffi。")
         return 2
     except Exception as error:
         # Vendor exception text can contain request headers or transcripts.
-        print(f"Cartesia session stopped ({type(error).__name__}). No automatic retry.", file=sys.stderr)
+        status = (error.status if isinstance(error, SpeechServiceError)
+                  else getattr(getattr(error, "response", None), "status_code", None))
+        if status in (401, 403):
+            _notice(f"Cartesia 拒绝访问（{status}），请检查 API Key 和语音识别权限。")
+        elif status in (402, 429):
+            _notice(f"Cartesia 用量受限（{status}），请检查额度和并发限制。")
+        elif type(error).__name__ == "PortAudioError":
+            _notice("无法打开麦克风，请检查 Windows 默认输入设备、权限和设备占用情况。")
+        elif isinstance(error, TimeoutError):
+            _notice("Cartesia 连接或响应超时，请检查网络。")
+        else:
+            _notice(f"Cartesia 会话已停止（{type(error).__name__}），未自动重试。")
         return 2
     return 0
