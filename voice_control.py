@@ -63,6 +63,13 @@ class SocialControl:
             return asdict(PlannerTask(p.app, p.action, p.topic, p.limit, tuple(allowed),
                                       tuple(forbidden), self.version, self.state == "cancelled", self.state))
 
+    def _clarify_without_save(self):
+        self.plan = replace(self.plan, save=False)
+        self.stopped.set()
+        self.version += 1
+        self.state = "paused"
+        return "clarify"
+
     def accept(self, utterance, sequence=None):
         start = perf_counter()
         if utterance.final is not True:
@@ -77,17 +84,21 @@ class SocialControl:
                 return "reject"
             text = re.sub(r"\s+", "", unicodedata.normalize("NFKC", utterance.text)).strip(",。.!?")
             active = self.state in ("running", "paused")
+            change = re.fullmatch(r"换成([一-鿿a-zA-Z0-9]{1,24})相关的(?:[,。]?先?别收藏了?)?", text)
+            count = re.fullmatch(r"(继续[,。]?)?改成([一二两三四五六七八九十1-9]|10)条", text)
             if active and re.fullmatch(r"(?:先)?(?:别|不要)[,。]?收藏(?:了)?", text):
                 self.plan = replace(self.plan, save=False)
             elif (active and utterance.source == "asr" and intent.status == "clarify"
                   and intent.reason in ("ambiguous_save", "unclear_social_topic")):
                 # A damaged tail can be a withdrawal. Never carry permission
                 # through clarification, even after an explicit resume.
-                self.plan = replace(self.plan, save=False)
-                self.stopped.set()
-                self.version += 1
-                self.state = "paused"
-                return "clarify"
+                return self._clarify_without_save()
+            elif active and change and not re.search(r"别|取消|停止|暂停|算了|不要", change[1]):
+                check = route(Utterance("小红书搜" + change[1], "asr"))
+                if not check.social or check.social.save or check.social.topic != change[1].lower():
+                    return self._clarify_without_save() if "别收藏" in text else "clarify"
+                self.plan = replace(self.plan, topic=check.social.topic, save=False)
+                self.completed = 0
             elif intent.status == "cancelled":
                 self.stopped.set()
                 self.version += 1
@@ -99,15 +110,12 @@ class SocialControl:
             elif text == "继续" and self.state == "paused":
                 self.state = "running"
                 self.stopped.clear()
-            elif active and (m := re.fullmatch(r"改成([一二两三四五六七八九十1-9]|10)条", text)):
-                n = m[1].replace("两", "二")
+            elif active and count:
+                n = count[2].replace("两", "二")
                 self.plan = replace(self.plan, limit=int(n) if n.isdigit() else "零一二三四五六七八九十".index(n))
-            elif active and (m := re.fullmatch(r"换成([一-鿿a-zA-Z0-9]{1,24})相关的", text)):
-                check = route(Utterance("小红书搜" + m[1], "asr"))
-                if not check.social or check.social.save or check.social.topic != m[1].lower():
-                    return "clarify"
-                self.plan = replace(self.plan, topic=check.social.topic, save=False)
-                self.completed = 0
+                if count[1] and self.state == "paused":
+                    self.state = "running"
+                    self.stopped.clear()
             elif intent.social and not self.stopped.is_set():
                 self.plan = intent.social
                 self.completed = 0

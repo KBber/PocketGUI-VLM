@@ -179,3 +179,11 @@ python hybrid_agent.py --asr-text "去小红书搜端侧大模型，点进相关
 - 监听线程在输出前绑定本次版本，每个版本仅领取一次。进度不回退。任务结束后旧凭证失效，Hybrid 忽略被替代任务的成功状态，保留已发生的动作计数。
 - 轻量验证通过。入口及改动 Python 文件编译检查、git diff --cached --check。用 python -B -X utf8 -m unittest 指定 test_voice_control.VoiceTests 的 9 个纯文本及 mock 用例（排除 test_manifest 和 test_continuous_pcm），加 test_hybrid_social 中 test_voice_stop 和 test_final_pause_blocks_next_bridge_action，11/11 通过。tools/minimax_controls.jsonl 的 10 步预制文本按序通过。模拟线程在 5 条任务完成 1 条时撤权、暂停、继续，旧收藏调用 0，恢复后余 4 条且无收藏权限。
 - 未运行全量测试、音频评测、推理或压测，未使用设备或云端。连续控制 WAV 尚缺，真实识别、VAD 时延及在途桥调用未验证。后续仅在用户确认的云端验证 MiniMax 音频。
+
+
+## 2026-12-30 · Codex · Cartesia 可选语音入口
+
+- 负责人 Codex，feat/codex-core，快进到 origin/main 617a11417d5f58e1cffd671cec8f61a40346447c 后开发。本节与实现同一提交，可单独 revert。用户负责合并。
+- [配置和 Colab 单条联调](../docs/cartesia_voice.md)。显式选择 Cartesia 才发送音频。Ink Preview 自动断句，仅非空终稿通过同一 Hybrid 控制器，断线取消。Sonic 只合成固定反馈，可选导出回复或耳机播放。模型与关键词双重门禁、verify-existing 保持。WAV 无真机权限。加入组合改口与按需脱敏事件记录，默认不用于训练。
+- tools/start.cmd、修改脚本和文档示例编译、暂存检查通过。虚拟环境 PYTHONPATH=tests，python -B -X utf8 -m unittest 指定 test_cartesia_voice 11 项和 test_voice_control 的预制脚本、监听打断、过期版本、模糊撤回、去重及迟到模型替身 6 项，17/17 通过。均为 mock，无模型推理、批量评测、麦克风、手机、云端会话或付费 API 请求。
+- 真实鉴权、预览模型中文准确率、音频输出、回声及网络中断时延待测。本机未安装可选 websockets。待用户批准指定 Colab，向 Secrets 配置独立密钥，使用单条已授权 MiniMax 合成 WAV 验证。设备联调另行授权。

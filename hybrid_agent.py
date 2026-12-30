@@ -270,6 +270,13 @@ def main():
     source.add_argument("--instruction", help="Text command")
     source.add_argument("--asr-text", help="Speech transcript, not raw audio")
     source.add_argument("--audio-file", type=Path, help="Local mono 16 kHz PCM16 WAV, up to 30 seconds")
+    parser.add_argument("--asr-provider", choices=("local", "cartesia"), default="local",
+                        help="cartesia streams the selected mic or WAV to Cartesia, parse only by default")
+    replies = parser.add_mutually_exclusive_group()
+    replies.add_argument("--speak", action="store_true", help="Play Cartesia status prompts (use headphones)")
+    replies.add_argument("--reply-wav", action="store_true",
+                         help="For Cartesia WAV replay, export the last spoken status under data/asr")
+    parser.add_argument("--voice-log", action="store_true", help="Log redacted Cartesia events under data/asr")
     parser.add_argument("--asr-model-dir", type=Path, help="Local SenseVoice int8 directory")
     parser.add_argument("--partial", action="store_true", help="Unfinished ASR hypothesis")
     mode_group = parser.add_mutually_exclusive_group()
@@ -288,6 +295,19 @@ def main():
     args = parser.parse_args()
     if args.asr_text is None and args.partial:
         parser.error("--partial requires --asr-text")
+    if args.asr_provider == "cartesia":
+        if not (args.mic or args.audio_file) or args.asr_model_dir or args.replay_clock or args.use_llm:
+            parser.error("Cartesia requires --mic or --audio-file without local models or clock replay")
+        if args.dry_run:
+            parser.error("--dry-run is offline. Omit it for Cartesia API parsing without phone actions")
+        if args.audio_file and args.live_a11y:
+            parser.error("Cartesia WAV replay is parse-only")
+        if args.mic and args.reply_wav:
+            parser.error("--reply-wav requires --audio-file")
+        from cartesia_voice import run_cartesia
+        return run_cartesia(args)
+    if args.speak or args.voice_log or args.reply_wav:
+        parser.error("--speak, --reply-wav and --voice-log require --asr-provider cartesia")
     if args.mic:
         if not args.asr_model_dir or args.replay_clock or args.use_llm:
             parser.error("--mic requires --asr-model-dir and social-only mode")
