@@ -42,6 +42,7 @@ from scripts.build_b04_planner_data import (  # noqa: E402
 from scripts.exp_a11y_tree_planner import (  # noqa: E402
     IndexedElement,
     PLANNER_SYSTEM_PROMPT,
+    PLANNER_SYSTEM_PROMPT_COMPACT,
     PLANNER_SYSTEM_PROMPT_V1,
     build_action_grammar,
     build_planner_messages,
@@ -54,11 +55,6 @@ from eval.eval_b04_planner import parse_prompt_elements  # noqa: E402
 
 DEFAULT_BUDGETS = (500, 350, 250)
 
-# Compact system prompt (~70 est tokens) used when budget <= 280 so controls still fit within 250 tokens
-PLANNER_SYSTEM_PROMPT_COMPACT = (
-    '输出单步JSON:click(clk)|type(edt,不回车)|swipe_up|back|done。'
-    '错页/空树/失败用back或swipe_up;确认达成再done。'
-)
 
 
 def _pct(vals: Sequence[float], q: float) -> Optional[float]:

@@ -56,6 +56,32 @@ PLANNER_SYSTEM_PROMPT = (
     "空树/错应用/未验证目标结果或未见已选中收藏态时严禁done，仅在确认达成后输出done。"
 )
 
+# Planner v3, about 62 tokens. Leaves most of a 350-400 token budget to the UI tree.
+PLANNER_SYSTEM_PROMPT_COMPACT = (
+    "输出单步JSON:click(clk)|type(edt,不回车)|swipe_up|back|done。"
+    "错页/空树/失败用back或swipe_up;确认达成再done。"
+)
+
+# The only place prompts are chosen by name: data building, serving and evaluation all use it.
+PROMPT_MODES: Dict[str, str] = {
+    "v1": PLANNER_SYSTEM_PROMPT_V1,
+    "v2": PLANNER_SYSTEM_PROMPT,
+    "compact": PLANNER_SYSTEM_PROMPT_COMPACT,
+}
+
+
+def resolve_system_prompt(mode: str) -> str:
+    if mode not in PROMPT_MODES:
+        raise ValueError(f"Invalid prompt mode: {mode!r} (expected one of {', '.join(PROMPT_MODES)})")
+    return PROMPT_MODES[mode]
+
+
+def is_home_package(pkg: str) -> bool:
+    """Launcher by package name. `back` does nothing there, so it is never sent or trained."""
+    low = (pkg or "").lower()
+    return "launcher" in low or low.endswith(".home")
+
+
 # Bridge errors where blindly tapping stale bounding-box coordinates is unsafe
 # (risk of clicking shifted ads/follow/comment/purchase buttons).
 UNSAFE_TAP_FALLBACK_ERRORS = frozenset({
@@ -1104,6 +1130,7 @@ def run_task_loop(
     done_verifier: Optional[DoneVerifier] = default_done_verifier,
     c09_adapter: Optional[C09ExecutionAdapter] = None,
     history_vocab: str = "v2",
+    prompt_mode: str = "v2",
     run_id: str = "",
     task: str = "",
     config: str = "",
@@ -1114,7 +1141,8 @@ def run_task_loop(
 
     If `c09_adapter` (C09 / a11y_runtime native execution/verification interface maintained by anti) is supplied,
     tree dumping, action execution, and `done` readback verification delegate to it.
-    `history_vocab` must match the planner's training data; it applies only with an adapter.
+    `history_vocab`, `prompt_mode` and `max_prompt_tokens` must match the planner's training data.
+    `history_vocab` applies only with an adapter.
 
     `run_id`, `task` and `config` label every step record. `step_log_path` appends each record as
     one JSON line as soon as the step ends. `telemetry_fn` is read once per step.
@@ -1122,6 +1150,7 @@ def run_task_loop(
     """
     if history_vocab not in HISTORY_VOCABS:
         raise ValueError(f"Invalid history vocab: {history_vocab!r}")
+    system_prompt = resolve_system_prompt(prompt_mode)
     prepare_step = getattr(c09_adapter, "prepare_step", None)
     note_failure = getattr(c09_adapter, "note_failure", None) or (lambda reason: None)
     backend = "c09_adapter" if c09_adapter is not None else "a11y_bridge"
@@ -1130,6 +1159,7 @@ def run_task_loop(
     config = config or (
         f"{backend},history={history_vocab},cache={'on' if cache_prompt else 'off'},"
         f"prompt={max_prompt_tokens},grammar={'on' if use_grammar else 'off'}"
+        + ("" if prompt_mode == "v2" else f",mode={prompt_mode}")
     )
     error_limit = None if c09_adapter is not None and history_vocab == "v3" else 16
 
@@ -1179,7 +1209,7 @@ def run_task_loop(
         pkg = foreground_package(raw_nodes) or ""
         pruned_all = prune_ui_tree(raw_nodes, width, height, max_nodes=max_nodes)
         messages, elements = build_planner_messages(
-            goal, pkg, history, pruned_all, max_prompt_tokens=max_prompt_tokens
+            goal, pkg, history, pruned_all, max_prompt_tokens=max_prompt_tokens, system_prompt=system_prompt
         )
         sig_before = tree_signature(pruned_all, pkg)
         full_text = messages[0]["content"] + "\n" + messages[1]["content"]
@@ -1381,6 +1411,8 @@ def run_task_loop(
         "steps_taken": len(steps_log),
         "max_steps": max_steps,
         "max_prompt_tokens": max_prompt_tokens,
+        "prompt_mode": prompt_mode,
+        "history_vocab": history_vocab,
         "use_grammar": use_grammar,
         "cache_prompt": cache_prompt,
         "execution_backend": backend,
@@ -1411,6 +1443,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--allow-bookmark", action="store_true", help="Permit one-way bookmarking (default: off)")
     p.add_argument("--enable-llm-execution", action="store_true", help="Required with --runtime-adapter (default: off)")
     p.add_argument("--history-vocab", choices=HISTORY_VOCABS, default="v2", help="Must match the planner's training data")
+    p.add_argument("--prompt-mode", choices=tuple(PROMPT_MODES), default="v2",
+                   help="System prompt; must match the planner's training data (v3 uses compact)")
     p.add_argument("--run-id", default="", help="Label for this run (default: generated)")
     p.add_argument("--task", default="", help="Short task label for the logs, e.g. task1 (default: the goal)")
     p.add_argument("--config", default="", help="Configuration label for the logs, e.g. v2-cache-on")
@@ -1425,7 +1459,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         pkg = foreground_package(raw_nodes) or ""
         pruned_all = prune_ui_tree(raw_nodes, args.width, args.height, max_nodes=args.max_nodes)
         messages, kept = build_planner_messages(
-            args.goal, pkg, [], pruned_all, max_prompt_tokens=args.max_prompt_tokens
+            args.goal, pkg, [], pruned_all, max_prompt_tokens=args.max_prompt_tokens,
+            system_prompt=resolve_system_prompt(args.prompt_mode),
         )
         full = messages[0]["content"] + "\n" + messages[1]["content"]
         print(
@@ -1472,6 +1507,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         settle_s=args.settle_s,
         c09_adapter=adapter,
         history_vocab=args.history_vocab,
+        prompt_mode=args.prompt_mode,
         run_id=args.run_id,
         task=args.task,
         config=args.config,

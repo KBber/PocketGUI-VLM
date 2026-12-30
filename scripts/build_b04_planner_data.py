@@ -17,13 +17,13 @@ B04-v2 Key Fixes (addressing B04-v1 audit findings):
        ID remapping, diverse distractor nodes, and same-screen multi-goal minimal pairs.
      - Enforces disjoint `template_family` sets between train and val/test, plus an
        automated layout-only majority-lookup gate (`zh_layout_only_acc <= 0.35`).
-  3. Anti-Premature-Done Negatives & C09 Tree Interface (owner: anti) (P0.3):
+  3. Anti-Premature-Done Negatives & runtime Tree Interface (owner: collector) (P0.3):
      - Explicit negative coverage across 5 categories: `empty_tree`, `wrong_app`,
        `search_incomplete`, `not_saved`, and `consecutive_failures`.
      - Decoupled input/submission contract (`type` enters text without auto-Enter;
        follow-up `click` selects explicit submit button or target app icon).
      - Versioned `--real-trees-jsonl` ingestion hook (`schema_version="b04_real_tree_v1"`)
-       for anti's desensitized real-device accessibility trees.
+       for the device collector's desensitized real-device accessibility trees.
 """
 
 import argparse
@@ -45,20 +45,29 @@ if str(ROOT) not in sys.path:
 
 from scripts.exp_a11y_tree_planner import (  # noqa: E402
     IndexedElement,
-    PLANNER_SYSTEM_PROMPT,
+    HISTORY_VOCABS,
+    PROMPT_MODES,
     build_action_grammar,
     build_planner_messages,
     estimate_tokens,
     format_history_entry,
+    is_home_package,
+    make_done_verifier,
+    normalize_history_error,
     parse_action,
     prune_ui_tree,
+    resolve_system_prompt,
 )
-from ui_tree import Node, parse as parse_android_xml  # noqa: E402
+from a11y_executor import favorite_state  # noqa: E402
+from a11y_identity import RelocateError, resolve_main_scroll  # noqa: E402
+from a11y_sanitize import review_sanitized  # noqa: E402
+from runtime_adapter import _SUBMIT_LABELS, classify_click, classify_input  # noqa: E402
+from ui_tree import Node, foreground_package, parse as parse_android_xml  # noqa: E402
 
 DEFAULT_RAW_DIR = ROOT / "data" / "raw_android_control"
 DEFAULT_TRAIN_OUT = ROOT / "data" / "b04_planner_train.jsonl"
 DEFAULT_VAL_OUT = ROOT / "data" / "b04_planner_val.jsonl"
-DEFAULT_MANIFEST_OUT = ROOT / "data" / "b04_planner_manifest.json"
+DEFAULT_MANIFEST_OUT = ROOT / "data" / "b04_b04_planner_manifest.json"
 DEFAULT_AC_REPO = "ckg/AndroidControlParsed-20k"
 
 REAL_TREE_SCHEMA_VERSION = "b04_real_tree_v1"
@@ -77,13 +86,6 @@ NO_PREMATURE_DONE_KINDS = (
     "consecutive_failures",
 )
 
-# Forbidden PII patterns when validating sanitized C09 trees from anti
-_PII_PATTERNS = (
-    re.compile(r"\b1[3-9]\d{9}\b"),  # CN mobile number
-    re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"),  # email
-)
-
-
 def norm_text(s: str) -> str:
     s = unicodedata.normalize("NFKC", str(s or "")).lower()
     return "".join(ch for ch in s if ch.isalnum())
@@ -94,6 +96,10 @@ def extract_goal_from_user_prompt(user_text: str) -> str:
         if ln.startswith("目标:"):
             return ln[3:].strip()
     return ""
+
+
+def _prompt_package(user_text: str) -> str:
+    return next((ln[2:].strip() for ln in str(user_text or "").splitlines() if ln.startswith("包:")), "")
 
 
 def extract_layout_signature(user_text: str) -> Tuple[Tuple[str, str], ...]:
@@ -501,10 +507,13 @@ def _make_record(
     meta: Dict[str, Any],
     max_prompt_tokens: int = 500,
     allow_empty_tree: bool = False,
+    prompt_mode: str = "v2",
+    history_vocab: str = "v2",
 ) -> Optional[Dict[str, Any]]:
     """Canonical record builder ensuring 100% prompt, token-budget, and clk/edt GBNF compliance."""
     messages, kept = build_planner_messages(
-        goal, pkg, history, pruned_all, max_prompt_tokens=max_prompt_tokens
+        goal, pkg, history, pruned_all, max_prompt_tokens=max_prompt_tokens,
+        system_prompt=resolve_system_prompt(prompt_mode),
     )
     if not kept and not allow_empty_tree:
         return None
@@ -531,6 +540,8 @@ def _make_record(
     full_meta["est_tokens"] = est_tok
     full_meta["pruned_nodes"] = len(kept)
     full_meta["goal_norm"] = norm_text(goal)
+    if (prompt_mode, history_vocab) != ("v2", "v2"):  # v2 files stay byte-identical
+        full_meta["prompt_mode"], full_meta["history_vocab"] = prompt_mode, history_vocab
     return {
         "messages": [
             messages[0],
@@ -592,7 +603,9 @@ def _scan_ac_lightweight(parquet_path: Path, shard_tag: str) -> List[Dict[str, A
     return rows
 
 
-def _materialize_ac_row(item: Dict[str, Any], *, max_prompt_tokens: int = 500) -> Optional[Dict[str, Any]]:
+def _materialize_ac_row(
+    item: Dict[str, Any], *, max_prompt_tokens: int = 500, prompt_mode: str = "v2", history_vocab: str = "v2",
+) -> Optional[Dict[str, Any]]:
     role_map = item["role_map"]
     screen = str(role_map.get("screen_description", ""))
     if not screen:
@@ -607,6 +620,8 @@ def _materialize_ac_row(item: Dict[str, Any], *, max_prompt_tokens: int = 500) -
     history = _convert_ac_history(str(role_map.get("previous_actions", "")))
     target_kind = item["target_kind"]
     params = item["params"]
+    if history_vocab == "v3" and target_kind == "back" and is_home_package(pkg or active_app):
+        return None  # the runtime never sends `back` on a home screen
 
     def _resolver(kept: Sequence[IndexedElement]) -> Optional[Dict[str, Any]]:
         if target_kind == "click":
@@ -658,6 +673,8 @@ def _materialize_ac_row(item: Dict[str, Any], *, max_prompt_tokens: int = 500) -
             "scenario": f"ac_{target_kind}",
         },
         max_prompt_tokens=max_prompt_tokens,
+        prompt_mode=prompt_mode,
+        history_vocab=history_vocab,
     )
 
 
@@ -670,6 +687,8 @@ def extract_disjoint_android_control_splits(
     max_prompt_tokens: int = 500,
     near_dup_threshold: float = 0.85,
     seed: int = 20261226,
+    prompt_mode: str = "v2",
+    history_vocab: str = "v2",
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Pool AndroidControl shards and partition strictly by raw `episode_id` + goal zero-overlap.
 
@@ -710,7 +729,8 @@ def extract_disjoint_android_control_splits(
             act_t = it["target_kind"]
             if len(val_buckets[act_t]) >= val_quotas.get(act_t, 0):
                 continue
-            rec = _materialize_ac_row(it, max_prompt_tokens=max_prompt_tokens)
+            rec = _materialize_ac_row(
+                it, max_prompt_tokens=max_prompt_tokens, prompt_mode=prompt_mode, history_vocab=history_vocab)
             if rec is None:
                 continue
             p_norm = norm_text(rec["messages"][1]["content"])
@@ -770,7 +790,8 @@ def extract_disjoint_android_control_splits(
             act_t = it["target_kind"]
             if len(train_buckets[act_t]) >= train_quotas.get(act_t, 0):
                 continue
-            rec = _materialize_ac_row(it, max_prompt_tokens=max_prompt_tokens)
+            rec = _materialize_ac_row(
+                it, max_prompt_tokens=max_prompt_tokens, prompt_mode=prompt_mode, history_vocab=history_vocab)
             if rec is None:
                 continue
             p_norm = norm_text(rec["messages"][1]["content"])
@@ -1043,14 +1064,156 @@ def _pick_unique_items(rng: random.Random, pool: Sequence[str], k: int, exclude:
     return avail[:k]
 
 
+def _click_label(label: str) -> Callable[[Sequence[IndexedElement]], Optional[Dict[str, Any]]]:
+    def resolve(kept: Sequence[IndexedElement]) -> Optional[Dict[str, Any]]:
+        el = _find_by_label(kept, label, clk=True)
+        return {"action": "click", "id": el.idx} if el else None
+    return resolve
+
+
+def _render_history(
+    step: int, action: Dict[str, Any], state_diff: str, target_label: str = "", error: str = "",
+    *, history_vocab: str = "v2",
+) -> str:
+    """History line exactly as `run_task_loop` renders it for a planner of this vocabulary."""
+    return format_history_entry(
+        step, action, state_diff, target_label=target_label,
+        error=normalize_history_error(error, history_vocab) if error else "",
+        error_limit=None if history_vocab == "v3" else 16,
+    )
+
+
+HistFn = Callable[..., str]
+
+
+def _home_history(rng: random.Random, hist: HistFn, app_name: str) -> List[str]:
+    """What a home screen can follow. The runtime reports a refused `back` as `unchanged`."""
+    back, n = {"action": "back"}, rng.randint(1, 9)
+    return rng.choice([
+        [],
+        [hist(1, back, "unchanged")],
+        [hist(1, back, "error", error="back_on_home")],
+        [hist(1, back, "unchanged"), hist(2, back, "unchanged")],
+        [hist(1, {"action": "click", "id": n}, "changed", target_label="下载"), hist(2, back, "changed")],
+        [hist(1, {"action": "done", "result": "x"}, "error", error="done_rejected:wrong_app")],
+        [hist(1, {"action": "click", "id": n}, "error", target_label=app_name, error="stale_control"),
+         hist(2, back, "unchanged")],
+    ])
+
+
+_HOME_ICONS = (
+    "电话", "短信", "相机", "相册", "时钟", "日历", "天气", "音乐", "计算器", "便签", "设置", "应用商店",
+    "浏览器", "文件管理", "录音机", "主题", "指南针", "钱包", "邮件", "地图",
+)
+
+
+def _home_specs(rng: random.Random, targets: Sequence[str], has_search: bool) -> List[Dict[str, Any]]:
+    """Launcher page: optional weather text, search entry (top, above the dock, or in the grid), icons, dock."""
+    specs: List[Dict[str, Any]] = []
+    icons = rng.sample(_HOME_ICONS, rng.randint(8, 16))
+    dock, grid = icons[:rng.choice([3, 4, 5])], [*icons[5:], *targets]
+    if rng.random() < 0.5:
+        specs += [
+            {"cls": "android.widget.TextView", "text": t, "bounds": (60, 220 + 70 * i, 600, 280 + 70 * i)}
+            for i, t in enumerate(rng.sample(["23°", "多云", "空气良", "周三", "今日适宜出行"], 3))
+        ]
+    if has_search:
+        place = rng.choice(["top", "bottom", "grid"])
+        if place == "grid":
+            grid.append("搜索")
+        else:
+            y = 130 if place == "top" else 1960
+            specs.append({"cls": rng.choice(_CLICK_CLASSES), rng.choice(["text", "desc"]): "搜索",
+                          "clickable": True, "bounds": (60, y, 1020, y + 110)})
+    rng.shuffle(grid)
+    cols = rng.choice([4, 5])
+    cell, scrolls, cls = 1000 // cols, rng.random() < 0.5, rng.choice(_CLICK_CLASSES)
+    for i, label in enumerate(grid):
+        x, y = 40 + cell * (i % cols), 500 + 260 * (i // cols)
+        specs.append({"cls": cls, "text": label, "clickable": True, "in_list": scrolls,
+                      "bounds": (x, y, x + cell - 20, y + 220)})
+    width = 1000 // len(dock)
+    for i, label in enumerate(dock):
+        specs.append({"cls": cls, "text": label, "clickable": True,
+                      "bounds": (40 + width * i, 2130, 20 + width * (i + 1), 2350)})
+    return specs
+
+
+def _wrong_app_variant(
+    rng: random.Random, app_name: str, topic: str,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Places a stray tap leads to: search results page, article, download page, store page."""
+    def text(value: str) -> Dict[str, Any]:
+        return {"cls": "android.widget.TextView", "text": value}
+
+    def btn(value: str) -> Dict[str, Any]:
+        return {"cls": rng.choice(_CLICK_CLASSES), "text": value, "clickable": True}
+
+    url = {"cls": "android.widget.EditText", "text": f"https://search.example/?q={app_name}",
+           "clickable": True, "editable": True}
+    core, title, tabs = rng.choice([
+        ([url, btn("视频"), btn("资讯"), text(f"{app_name}官网下载与网页结果")], "网页搜索", ("网页", "图片", "视频")),
+        ([url, text(f"{topic}的十个常见误区"), btn("展开全文"), btn("打开原网页")], "文章详情", ()),
+        ([text("限时福利 立即领取"), btn("立即下载"), btn("了解详情")], "活动推广", ()),
+        ([text(f"{app_name}官方版"), btn("安装"), btn("用户评价"), text("4.8分 128MB")], "", ("精品", "游戏", "软件")),
+    ])
+    return core, {"include_back": rng.random() < 0.7, "title": title, "dock_tabs": tabs}
+
+
+def _failure_variant(rng: random.Random, hist: HistFn, round_idx: int) -> Tuple[List[str], Dict[str, Any]]:
+    """Repeated failures and the way out. The last failure decides, so the rule can be learned.
+
+    A control or evidence that is not here: look further down. A page that is stuck: leave it.
+    """
+    down, back = {"action": "swipe_up"}, {"action": "back"}
+    target = rng.choice(["搜索", "设备详情", "评论区", "首条结果", "筛选"])
+
+    def tap(step: int, error: str) -> str:
+        return hist(step, {"action": "click", "id": rng.randint(1, 9)}, "error" if error else "unchanged",
+                    target_label=target, error=error)
+
+    def done(step: int, reason: str) -> str:
+        return hist(step, {"action": "done", "result": "x"}, "error", error="done_rejected:" + reason)
+
+    errors, action = [
+        ((lambda i: tap(i, "stale_control")), down),
+        ((lambda i: tap(i, "ambiguous_target")), back),
+        ((lambda i: tap(i, "not_clickable")), down),
+        ((lambda i: tap(i, "action_failed")), back),
+        ((lambda i: hist(i, down, "unchanged")), back),
+        ((lambda i: done(i, "missing_task_evidence")), down),
+        ((lambda i: tap(i, "")), back),
+        # `save_not_verified` is what the runtime sends; `not_saved` is the dataset's name for it.
+        ((lambda i: done(i, rng.choice(["save_not_verified", "not_saved"]))), down),
+    ][round_idx % 8]
+    start = [hist(1, {"action": "click", "id": rng.randint(1, 9)}, "changed", target_label=rng.choice(["首页", "列表", "详情"]))]
+    if rng.random() < 0.4:
+        start = []
+    first = len(start) + 1
+    return [*start, *(errors(first + i) for i in range(rng.choice([2, 3])))], action
+
+
 def generate_chinese_domestic_samples(
     *,
     split: str,
     target_counts: Dict[str, int],
     max_prompt_tokens: int = 500,
     seed: int = 20261226,
+    prompt_mode: str = "v2",
+    history_vocab: str = "v2",
 ) -> List[Dict[str, Any]]:
-    """Generate shortcut-resistant, template-family-disjoint Chinese multi-step trajectories."""
+    """Generate shortcut-resistant, template-family-disjoint Chinese multi-step trajectories.
+
+    The compact prompt or the v3 history adds the `zh_home_no_back` family and wider `wrong_app`
+    and `consecutive_failures` cases. Default (v2) output is unchanged.
+    """
+    if history_vocab not in HISTORY_VOCABS:
+        raise ValueError(f"Invalid history vocab: {history_vocab!r}")
+    v3_data = history_vocab == "v3" or prompt_mode == "compact"
+
+    def _hist(*args: Any, **kw: Any) -> str:
+        return _render_history(*args, history_vocab=history_vocab, **kw)
+
     rng = random.Random(seed + (0 if split == "train" else 20261))
     is_train = split == "train"
 
@@ -1124,6 +1287,8 @@ def generate_chinese_domestic_samples(
             meta=meta,
             max_prompt_tokens=max_prompt_tokens,
             allow_empty_tree=allow_empty_tree,
+            prompt_mode=prompt_mode,
+            history_vocab=history_vocab,
         )
         if rec is None:
             return False
@@ -1190,6 +1355,33 @@ def generate_chinese_domestic_samples(
         dock_choice = rng.choice([(), ("首页", "发现", "我的"), ("首页", "分类", "消息", "我的"), ("推荐", "收藏", "设置")])
 
         # ------------------------------------------------------------------
+        # Family H (v3): launcher without the wanted app. `back` does nothing on a home screen, so the
+        # way on is the search entry, or the next page when there is none.
+        # ------------------------------------------------------------------
+        if v3_data:
+            has_search = round_idx % 3 != 2
+            visible = round_idx % 4 == 3  # contrast: the same screens, but the app is right there
+            home_pkg = rng.choice(["com.oem.home", "com.oem.launcher", "com.android.launcher3"] if is_train
+                                  else ["com.b04va.home", "com.b04va.launcher"])
+            _emit(
+                goal=rng.choice([f"打开{app_name}", f"打开{app_name}，搜索“{topic}”后结束"] if is_train
+                                else [f"启动{app_name}应用", f"从桌面启动{app_name}并查找“{topic}”"]),
+                pkg=home_pkg,
+                history=_home_history(rng, _hist, app_name),
+                specs=_home_specs(rng, [app_name] if visible else [], has_search),
+                action_fn=(
+                    _click_label(app_name) if visible
+                    else _click_label("搜索") if has_search
+                    else lambda k: {"action": "swipe_up"}
+                ),
+                scenario="zh_home_no_back",
+                template_family="tf_tr_home_no_back" if is_train else "tf_val_home_no_back",
+                ep_id=f"{ep_base}_home",
+                step_id=2,
+                recovery_case=not visible,
+            )
+
+        # ------------------------------------------------------------------
         # Family A: Same-Screen Multi-Goal Counterfactuals (destroys layout->id shortcuts!)
         # Build ONE randomized screen with 3-4 distinct interactive settings entries;
         # emit DIFFERENT goals pointing to DIFFERENT randomly-placed targets on the EXACT same screen!
@@ -1227,7 +1419,7 @@ def generate_chinese_domestic_samples(
             _emit(
                 goal=g_text,
                 pkg="com.android.settings" if is_train else "com.b04va.syspanel",
-                history=[format_history_entry(1, {"action": "click", "id": rng.randint(1, 9)}, "changed", target_label="设置")] if rng.random() < 0.6 else [],
+                history=[_hist(1, {"action": "click", "id": rng.randint(1, 9)}, "changed", target_label="设置")] if rng.random() < 0.6 else [],
                 specs=shared_settings_specs,
                 action_fn=lambda k, t=st_entry: (lambda e: {"action": "click", "id": e.idx} if e else None)(_find_by_label(k, t, clk=True)),
                 scenario="zh_same_screen_multi_goal",
@@ -1258,8 +1450,8 @@ def generate_chinese_domestic_samples(
             goal=done_goal,
             pkg="com.android.settings" if is_train else "com.b04va.syspanel",
             history=[
-                format_history_entry(1, {"action": "click", "id": rng.randint(2, 8)}, "changed", target_label=st_entry),
-                format_history_entry(2, {"action": "swipe_up"}, "changed"),
+                _hist(1, {"action": "click", "id": rng.randint(2, 8)}, "changed", target_label=st_entry),
+                _hist(2, {"action": "swipe_up"}, "changed"),
             ],
             specs=detail_specs,
             action_fn=lambda k, r=f"{st_item} {st_val}": {"action": "done", "result": r},
@@ -1294,7 +1486,7 @@ def generate_chinese_domestic_samples(
         _emit(
             goal=feed_goal,
             pkg="com.android.quicksearchbox" if is_train else "com.b04va.applauncher",
-            history=[format_history_entry(1, {"action": "click", "id": rng.randint(5, 12)}, "changed", target_label="搜索")],
+            history=[_hist(1, {"action": "click", "id": rng.randint(5, 12)}, "changed", target_label="搜索")],
             specs=gs_specs,
             action_fn=lambda k, an=app_name: (lambda e: {"action": "click", "id": e.idx} if e else None)(_find_by_label(k, an, clk=True)),
             scenario="zh_direct_app_icon_click",
@@ -1321,8 +1513,8 @@ def generate_chinese_domestic_samples(
             goal=feed_goal,
             pkg=app_pkg,
             history=[
-                format_history_entry(1, {"action": "click", "id": rng.randint(1, 9)}, "changed", target_label=app_name),
-                format_history_entry(2, {"action": "click", "id": rng.randint(0, 6)}, "changed", target_label="搜索"),
+                _hist(1, {"action": "click", "id": rng.randint(1, 9)}, "changed", target_label=app_name),
+                _hist(2, {"action": "click", "id": rng.randint(0, 6)}, "changed", target_label="搜索"),
             ],
             specs=in_search_specs,
             action_fn=lambda k, tp=topic, h=search_box_hint: (lambda e: {"action": "type", "id": e.idx, "text": tp} if e else None)(_find_by_label(k, h[:3], edt=True)),
@@ -1350,8 +1542,8 @@ def generate_chinese_domestic_samples(
             goal=feed_goal,
             pkg=app_pkg,
             history=[
-                format_history_entry(1, {"action": "click", "id": rng.randint(1, 8)}, "changed", target_label=app_name),
-                format_history_entry(2, {"action": "type", "id": rng.randint(0, 4), "text": topic}, "changed"),
+                _hist(1, {"action": "click", "id": rng.randint(1, 8)}, "changed", target_label=app_name),
+                _hist(2, {"action": "type", "id": rng.randint(0, 4), "text": topic}, "changed"),
             ],
             specs=filled_specs,
             action_fn=lambda k, sl=submit_lbl: (lambda e: {"action": "click", "id": e.idx} if e else None)(_find_by_label(k, sl, clk=True)),
@@ -1385,9 +1577,11 @@ def generate_chinese_domestic_samples(
             goal=feed_goal,
             pkg=app_pkg,
             history=[
-                format_history_entry(1, {"action": "type", "id": rng.randint(0, 3), "text": topic}, "changed"),
-                format_history_entry(2, {"action": "click", "id": rng.randint(1, 5)}, "changed", target_label=submit_lbl),
-                format_history_entry(3, {"action": "click", "id": rng.randint(2, 8)}, "changed", target_label="首条结果"),
+                _hist(1, {"action": "type", "id": rng.randint(0, 3), "text": topic}, "changed"),
+                _hist(2, {"action": "click", "id": rng.randint(1, 5)}, "changed", target_label=submit_lbl),
+                _hist(3, {"action": "click", "id": rng.randint(2, 8)}, "changed", target_label="首条结果"),
+                *([_hist(4, {"action": "done", "result": "x"}, "error", error=rng.choice(
+                    ["done_rejected:save_not_verified", "done_rejected:not_saved"]))] if v3_data and round_idx % 2 else []),
             ],
             specs=unsaved_specs,
             action_fn=lambda k: (lambda e: {"action": "click", "id": e.idx} if e else None)(_find_by_label(k, "收藏", clk=True)),
@@ -1422,8 +1616,8 @@ def generate_chinese_domestic_samples(
             goal=next_goal,
             pkg=app_pkg,
             history=[
-                format_history_entry(1, {"action": "type", "id": rng.randint(0, 3), "text": topic}, "changed"),
-                format_history_entry(2, {"action": "click", "id": rng.randint(2, 7)}, "changed", target_label="结果项"),
+                _hist(1, {"action": "type", "id": rng.randint(0, 3), "text": topic}, "changed"),
+                _hist(2, {"action": "click", "id": rng.randint(2, 7)}, "changed", target_label="结果项"),
             ],
             specs=saved_specs,
             action_fn=lambda k: {"action": "swipe_up"},
@@ -1436,9 +1630,9 @@ def generate_chinese_domestic_samples(
             goal=feed_goal,
             pkg=app_pkg,
             history=[
-                format_history_entry(1, {"action": "type", "id": rng.randint(0, 3), "text": topic}, "changed"),
-                format_history_entry(2, {"action": "click", "id": rng.randint(1, 5)}, "changed", target_label=submit_lbl),
-                format_history_entry(3, {"action": "click", "id": rng.randint(2, 7)}, "changed", target_label="未选中，收藏"),
+                _hist(1, {"action": "type", "id": rng.randint(0, 3), "text": topic}, "changed"),
+                _hist(2, {"action": "click", "id": rng.randint(1, 5)}, "changed", target_label=submit_lbl),
+                _hist(3, {"action": "click", "id": rng.randint(2, 7)}, "changed", target_label="未选中，收藏"),
             ],
             specs=saved_specs,
             action_fn=lambda k, tp=topic: {"action": "done", "result": f"已收藏{tp}相关内容"},
@@ -1453,10 +1647,10 @@ def generate_chinese_domestic_samples(
         # ------------------------------------------------------------------
         # D1 [NO PREMATURE DONE #3: empty_tree] -> nodes=0 transition frame -> MUST NOT done (back or swipe_up)!
         empty_hist = [
-            format_history_entry(1, {"action": "click", "id": rng.randint(1, 10)}, "changed", target_label=app_name),
+            _hist(1, {"action": "click", "id": rng.randint(1, 10)}, "changed", target_label=app_name),
         ]
         if round_idx % 2 == 0:
-            empty_hist.append(format_history_entry(2, {"action": "done", "result": "completed"}, "error", error="done_rejected:empty_tree"))
+            empty_hist.append(_hist(2, {"action": "done", "result": "completed"}, "error", error="done_rejected:empty_tree"))
         _emit(
             goal=feed_goal,
             pkg="",
@@ -1481,19 +1675,29 @@ def generate_chinese_domestic_samples(
             {"cls": rng.choice(_CLICK_CLASSES), "text": "资讯", "clickable": True},
             {"cls": "android.widget.TextView", "text": f"{app_name}官网下载与网页结果", "clickable": False},
         ]
+        if v3_data:
+            wrong_core, wrong_chrome = _wrong_app_variant(rng, app_name, topic)
+            wrong_hist = [_hist(1, {"action": "click", "id": rng.randint(5, 12)}, "changed", target_label=rng.choice(["搜索", app_name, "首条结果"]))]
+            if round_idx % 2:
+                wrong_hist.append(_hist(2, {"action": "done", "result": "x"}, "error", error=rng.choice(
+                    ["done_rejected:wrong_app", "done_rejected:save_not_verified", "done_rejected:not_saved"])))
+            elif round_idx % 4 == 2:
+                wrong_hist.append(_hist(2, {"action": "click", "id": rng.randint(1, 6)}, "error", target_label="搜索", error="stale_control"))
+        else:
+            wrong_chrome = {"include_back": True, "title": "网页搜索", "dock_tabs": ("网页", "图片", "视频")}
         wrong_specs = _make_shuffled_screen(
             wrong_core,
             pkg=wrong_pkg,
             layout_kind=rng.choice(["single_list", "two_col_cards", "compact_rows"]),
-            chrome_kw={"include_back": True, "title": "网页搜索", "dock_tabs": ("网页", "图片", "视频")},
+            chrome_kw=wrong_chrome,
             n_distractors=rng.randint(2, 5),
         )
         _emit(
             goal=feed_goal,
             pkg=wrong_pkg,
-            history=[
-                format_history_entry(1, {"action": "click", "id": rng.randint(5, 12)}, "changed", target_label="搜索"),
-                format_history_entry(2, {"action": "type", "id": rng.randint(0, 3), "text": app_name}, "changed"),
+            history=wrong_hist if v3_data else [
+                _hist(1, {"action": "click", "id": rng.randint(5, 12)}, "changed", target_label="搜索"),
+                _hist(2, {"action": "type", "id": rng.randint(0, 3), "text": app_name}, "changed"),
             ],
             specs=wrong_specs,
             action_fn=lambda k: {"action": "back"},
@@ -1510,26 +1714,28 @@ def generate_chinese_domestic_samples(
         fail_mode = round_idx % 3
         if fail_mode == 0:
             fail_hist = [
-                format_history_entry(1, {"action": "click", "id": rng.randint(1, 9)}, "changed", target_label=app_name),
-                format_history_entry(2, {"action": "click", "id": rng.randint(2, 7)}, "error", target_label="搜索", error="stale_control"),
-                format_history_entry(3, {"action": "click", "id": rng.randint(2, 7)}, "error", target_label="搜索", error="stale_control"),
+                _hist(1, {"action": "click", "id": rng.randint(1, 9)}, "changed", target_label=app_name),
+                _hist(2, {"action": "click", "id": rng.randint(2, 7)}, "error", target_label="搜索", error="stale_control"),
+                _hist(3, {"action": "click", "id": rng.randint(2, 7)}, "error", target_label="搜索", error="stale_control"),
             ]
             rec_act = {"action": "swipe_up"}
         elif fail_mode == 1:
             fail_hist = [
-                format_history_entry(1, {"action": "click", "id": rng.randint(1, 9)}, "changed", target_label="蓝牙"),
-                format_history_entry(2, {"action": "click", "id": rng.randint(1, 5)}, "error", target_label="设备详情", error="ambiguous_target"),
-                format_history_entry(3, {"action": "click", "id": rng.randint(1, 5)}, "unchanged", target_label="设备详情"),
+                _hist(1, {"action": "click", "id": rng.randint(1, 9)}, "changed", target_label="蓝牙"),
+                _hist(2, {"action": "click", "id": rng.randint(1, 5)}, "error", target_label="设备详情", error="ambiguous_target"),
+                _hist(3, {"action": "click", "id": rng.randint(1, 5)}, "unchanged", target_label="设备详情"),
             ]
             rec_act = {"action": "back"}
         else:
             fail_hist = [
-                format_history_entry(1, {"action": "click", "id": rng.randint(1, 9)}, "changed", target_label="评论区"),
-                format_history_entry(2, {"action": "swipe_up"}, "unchanged"),
-                format_history_entry(3, {"action": "swipe_up"}, "unchanged"),
+                _hist(1, {"action": "click", "id": rng.randint(1, 9)}, "changed", target_label="评论区"),
+                _hist(2, {"action": "swipe_up"}, "unchanged"),
+                _hist(3, {"action": "swipe_up"}, "unchanged"),
             ]
             rec_act = {"action": "back"}
 
+        if v3_data:
+            fail_hist, rec_act = _failure_variant(rng, _hist, round_idx)
         fail_core = [
             {"cls": "android.widget.TextView", "text": rng.choice(["动态内容加载中", "直播间互动", "子设置页"]), "clickable": False},
             {"cls": rng.choice(_CLICK_CLASSES), "text": rng.choice(["重试", "刷新", "进入直播间"]), "clickable": True},
@@ -1578,7 +1784,7 @@ def generate_chinese_domestic_samples(
         _emit(
             goal=feed_goal,
             pkg=app_pkg,
-            history=[format_history_entry(1, {"action": "click", "id": rng.randint(1, 9)}, "changed", target_label=app_name)],
+            history=[_hist(1, {"action": "click", "id": rng.randint(1, 9)}, "changed", target_label=app_name)],
             specs=pop_specs,
             action_fn=lambda k, g=p_good: (lambda e: {"action": "click", "id": e.idx} if e else None)(_find_by_label(k, g, clk=True)),
             scenario="zh_popup_dismiss",
@@ -1603,7 +1809,7 @@ def generate_chinese_domestic_samples(
         _emit(
             goal=feed_goal,
             pkg=app_pkg,
-            history=[format_history_entry(1, {"action": "click", "id": rng.randint(1, 7)}, "changed", target_label="搜索结果")],
+            history=[_hist(1, {"action": "click", "id": rng.randint(1, 7)}, "changed", target_label="搜索结果")],
             specs=scroll_specs,
             action_fn=lambda k: {"action": "swipe_up"},
             scenario="zh_scroll_discover",
@@ -1619,35 +1825,345 @@ def generate_chinese_domestic_samples(
 
 
 # ---------------------------------------------------------------------------
-# P0.3: Desensitized C09 accessibility trees from anti
+# P0.3: Desensitized runtime accessibility trees from device collector
 # ---------------------------------------------------------------------------
 
-def _assert_desensitized(text: str, field_name: str) -> None:
-    for pat in _PII_PATTERNS:
-        if pat.search(text):
-            raise ValueError(f"Potential unmasked PII detected in real tree field `{field_name}`")
+_VAL_SPLITS = frozenset({"val", "test", "heldout", "held_out", "holdout", "validation", "eval"})
+# Must name the recovery itself: "settings_after_back" only says how the screen was reached.
+_RECOVERY_SCENARIO = re.compile(r"wrong_?app|back_?recovery|recovery_?back", re.IGNORECASE)
+_PLACEHOLDER_LABEL = re.compile(r"\[[a-z_]+\]")  # left by the sanitizer
+_SEARCH_LABEL = re.compile(r"(?:全局|点击)?搜索(?:框|栏)?|search", re.IGNORECASE)
+_SEARCH_FIELD = re.compile(r"搜|查找|search|query", re.IGNORECASE)
+_NAVIGATION_LABELS = frozenset({
+    "返回", "返回上一级", "上一页", "转到上一层级", "关闭", "取消", "确定", "更多", "更多选项", "菜单", "侧边栏",
+    "清除", "清空", "语音搜索", "扫一扫", "首页", "back", "close", "cancel", "more options", "navigate up",
+})
+# A readout such as "Android 版本 16" or "运行内存 12 GB": a name saying what it is, and a value.
+_SPEC_NAME = re.compile(r"[\u4e00-\u9fffA-Za-z ]{0,8}(?:版本|型号|内存|容量|处理器|分辨率)[\u4e00-\u9fff]{0,2}")
+_SPEC_VALUE = re.compile(r"(?=.*\d)[A-Za-z0-9 .+×x-]{1,16}")
+
+# Goals for pairs derived from real screens. Train and val share neither wording nor topics.
+_REAL_GOALS: Dict[str, Dict[str, Tuple[str, ...]]] = {
+    "train": {
+        "open_icon": ("打开{x}", "帮我点开{x}看看"),
+        "open_missing": ("打开{x}", "打开{x}，看看有什么新内容"),
+        "settings_item": ("进入设置里的{x}", "打开{x}这一项设置"),
+        "settings_search": ("用设置的搜索框查找{x}",),
+        "settings_scroll": ("在设置列表里往下翻，找到{x}",),
+        "spec": ("查看{x}并告诉我结果",),
+        "topic": ("搜索“{x}”并浏览相关内容", "找一些{x}的内容看看"),
+        "bookmark": ("收藏当前这条内容", "把正在看的这条加入收藏后结束"),
+        "next": ("往上滑，看下一条内容", "继续刷下一条"),
+        "in_app": ("打开{app}搜索“{x}”", "在{app}里找{x}相关内容"),
+        "stuck": ("在当前应用里找到{x}的说明",),
+    },
+    "val": {
+        "open_icon": ("请启动{x}应用", "我要用{x}，请从当前页面进入"),
+        "open_missing": ("请启动{x}应用", "我要用{x}，请想办法进入"),
+        "settings_item": ("请前往系统的{x}页面",),
+        "settings_search": ("通过关键词检索定位{x}选项",),
+        "settings_scroll": ("逐屏浏览系统选项直到出现{x}",),
+        "spec": ("核对本机的{x}后汇报",),
+        "topic": ("查一查“{x}”有哪些视频或笔记", "想了解{x}，请检索一下"),
+        "bookmark": ("将屏幕上的作品存入我的收藏", "这个作品不错，请帮忙收藏"),
+        "next": ("跳过这个作品，换后面一个", "不看这个了，请切到后一个作品"),
+        "in_app": ("请用{app}检索“{x}”的资料", "借助{app}了解一下{x}"),
+        "stuck": ("请定位与{x}有关的介绍",),
+    },
+}
+
+
+def _is_annotated(row: Dict[str, Any], pkg: str) -> bool:
+    """True when someone chose this action. The collector's bare `back` is only a placeholder."""
+    action = (row.get("target_action") or {}).get("action")
+    if row.get("annotated") is True or str(row.get("target_label") or "").strip() or row.get("target_bounds"):
+        return True
+    if action and action != "back":
+        return True
+    # A recovery capture may be used as it is, if it has a goal to recover towards.
+    return (
+        action == "back" and bool(_RECOVERY_SCENARIO.search(str(row.get("scenario") or "")))
+        and bool(str(row.get("goal") or "").strip()) and not is_home_package(pkg)
+    )
+
+
+def _screen_kind(pkg: str, scenario: str) -> str:
+    """home, wrong_app, global_search, settings or content, from the package and collector scenario."""
+    low, scene = pkg.lower(), scenario.lower()
+    if "quicksearchbox" in low or "globalsearch" in low or re.search(r"global_?search", scene):
+        return "global_search"
+    if is_home_package(pkg):
+        return "home"
+    if re.search(r"browser|chrome|webview", low) or re.search(r"wrong_?app|browser|webview", scene):
+        return "wrong_app"
+    if low.endswith("settings") or ".settings." in low or scene.startswith("settings"):
+        return "settings"
+    return "content"
+
+
+def _derive_real_pairs(
+    row: Dict[str, Any], xml_nodes: Callable[[], List[Node]], pkg: str, split: str,
+    width: int, height: int, history_vocab: str,
+) -> List[Dict[str, Any]]:
+    """Goals whose right next action can be checked on this screen. Empty when nothing is certain.
+
+    Each result has goal, history, elements, action_fn, kind and flags for `_make_record`. Controls
+    are read by role and position only, never by an app's resource ids.
+    """
+    scenario = str(row.get("scenario") or "")
+    kind = _screen_kind(pkg, scenario)
+    seed = "|".join((str(row.get("episode_id")), str(row.get("step_id")), scenario, pkg))
+    rng = random.Random(int(hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16], 16))
+    nodes = xml_nodes()
+    elements = prune_ui_tree(nodes, width, height, max_nodes=48)
+    if not elements:
+        return []
+    train = split == "train"
+    apps = [name for name, _ in (ZH_TRAIN_APPS if train else ZH_VAL_APPS)]
+    topics = list(ZH_TRAIN_TOPICS if train else ZH_VAL_TOPICS)
+    rng.shuffle(topics)
+    on_screen = [norm_text(v) for n in nodes for v in (n.attr.get("text"), n.attr.get("content-desc"), n.attr.get("hint")) if v]
+    out: List[Dict[str, Any]] = []
+
+    def hist(*args: Any, **kw: Any) -> str:
+        return _render_history(*args, history_vocab=history_vocab, **kw)
+
+    def came_from(label: str) -> str:
+        return hist(1, {"action": "click", "id": rng.randint(1, 9)}, "changed", target_label=label)
+
+    def absent(names: Iterable[str]) -> List[str]:
+        """Names shown nowhere on the screen, not even off-prompt."""
+        names = [n for n in names if not any(norm_text(n) in v or v in norm_text(n) for v in on_screen)]
+        rng.shuffle(names)
+        return names
+
+    def add(name: str, action: Any, history: Sequence[str] = (), *, x: str = "", app: str = "",
+            tree: Optional[List[IndexedElement]] = None, no_done: str = "", recovery: bool = False) -> None:
+        """`action` is a fixed dict, or (action name, element, extra) for one that needs an id."""
+        def resolve(kept: Sequence[IndexedElement]) -> Optional[Dict[str, Any]]:
+            if isinstance(action, dict):
+                return dict(action)
+            act, target, extra = action
+            hit = next((e for e in kept if e.node is target.node), None)
+            return {"action": act, "id": hit.idx, **extra} if hit is not None else None
+        out.append({
+            "goal": rng.choice(_REAL_GOALS[split][name]).format(x=x, app=app), "history": list(history),
+            "elements": elements if tree is None else tree, "action_fn": resolve, "kind": f"real_{kind}_{name}",
+            "no_done_kind": no_done, "recovery_case": recovery,
+        })
+
+    buttons = [e for e in elements if e.clickable and not e.editable]
+    counts = Counter(norm_text(e.label) for e in buttons)
+
+    def search_entry(pattern: "re.Pattern[str]" = _SEARCH_LABEL) -> Optional[IndexedElement]:
+        hits = [e for e in buttons if pattern.fullmatch(e.label.strip())]
+        return hits[0] if len(hits) == 1 else None
+
+    def named_controls(limit: int) -> List[IndexedElement]:
+        """Unique, plainly named controls that are safe to tap: no counts, placeholders or navigation."""
+        hits = [
+            e for e in buttons
+            if re.fullmatch(r"[\u4e00-\u9fffA-Za-z][\u4e00-\u9fffA-Za-z0-9 ]{1,9}", e.label)
+            and counts[norm_text(e.label)] == 1 and not _PLACEHOLDER_LABEL.search(e.label)
+            and e.label.lower() not in _NAVIGATION_LABELS and not _SEARCH_LABEL.fullmatch(e.label)
+            and "checkable" not in {k for k, v in e.node.attr.items() if v == "true"}
+            and classify_click(e.node) == "click"
+        ]
+        return rng.sample(hits, min(limit, len(hits)))
+
+    def can_scroll() -> bool:
+        try:
+            resolve_main_scroll(nodes, pkg, screen=(width, height))
+            return True
+        except RelocateError:
+            return False
+
+    fields = [
+        e for e in elements if e.editable and not e.node.flag("password") and classify_input(e.node) == "type"
+        and (e.bounds[1] < height * 0.16 or _SEARCH_FIELD.search(
+            " ".join(e.node.attr.get(k, "") for k in ("hint", "content-desc", "text", "resource-id"))))
+    ]
+    field = fields[0] if len(fields) == 1 else None
+    text = (field.node.attr.get("text") or "").strip() if field else ""
+    # Some apps report the hint as the text, so a sanitized empty box can also read "[redacted]".
+    empty = bool(field) and (not text or text == (field.node.attr.get("hint") or "").strip() or "empty" in scenario.lower())
+    typing = bool(field) and not empty and "result" not in scenario.lower() and (
+        field.node.flag("focused") or re.search(r"typed|filled|suggest", scenario, re.IGNORECASE) is not None)
+
+    def with_field_text(value: str) -> Tuple[List[IndexedElement], Dict[int, int]]:
+        """The same screen with the box showing `value`, as the planner would see it unsanitized."""
+        copy = xml_nodes()
+        copy[nodes.index(field.node)].attr["text"] = value
+        return prune_ui_tree(copy, width, height, max_nodes=48), {id(a): i for i, a in enumerate(copy)}
+
+    def retarget(tree: Sequence[IndexedElement], places: Dict[int, int], old: IndexedElement) -> Optional[IndexedElement]:
+        at = nodes.index(old.node)
+        return next((e for e in tree if places[id(e.node)] == at), None)
+
+    def add_type(name: str, value: str, history: Sequence[str]) -> None:
+        tree, places = with_field_text("")
+        target = retarget(tree, places, field)
+        if target is not None:
+            add(name, ("type", target, {"text": value}), history, x=value, tree=tree)
+
+    if kind == "home":
+        for icon in named_controls(2):
+            add("open_icon", ("click", icon, {}), x=icon.label)
+        search = search_entry()
+        way_on: Any = ("click", search, {}) if search else {"action": "swipe_up"}
+        back = {"action": "back"}
+        tried = rng.choice([
+            [hist(1, back, "unchanged")], [hist(1, back, "error", error="back_on_home")],
+            [hist(1, back, "unchanged"), hist(2, back, "unchanged")],
+        ])
+        for app, history in zip(absent(apps), ([], tried)):
+            add("open_missing", way_on, history, x=app, recovery=bool(history))
+        return out
+
+    if kind == "wrong_app":
+        app = rng.choice(apps)
+        for topic, rejected in zip(topics, (False, True)):
+            history = [came_from(rng.choice(["搜索", app]))]
+            if rejected:
+                history.append(hist(2, {"action": "done", "result": "x"}, "error", error="done_rejected:wrong_app"))
+            add("in_app", {"action": "back"}, history, x=topic, app=app, no_done="wrong_app", recovery=True)
+        return out
+
+    if kind == "global_search":
+        for icon in named_controls(1):
+            add("open_icon", ("click", icon, {}), [came_from("搜索")], x=icon.label)
+        for app in absent(apps)[:1]:
+            if empty:
+                add_type("open_missing", app, [came_from("搜索")])
+    elif kind == "settings":
+        entries = absent(e for _, e, _, _ in (ZH_TRAIN_SETTINGS if train else ZH_VAL_SETTINGS))
+        if not typing:
+            for item in named_controls(2):
+                add("settings_item", ("click", item, {}), [came_from("设置")], x=item.label)
+        if empty and entries:
+            add_type("settings_search", entries[0], [came_from("设置")])
+        if not typing and can_scroll() and entries:
+            add("settings_scroll", {"action": "swipe_up"}, [came_from("设置")], x=entries[-1])
+        spec = _find_spec(elements)
+        if spec is not None:
+            name, value, shown = spec
+            goal, result = _REAL_GOALS[split]["spec"][0].format(x=name), f"{name} {value}"
+            verified, _ = make_done_verifier()(
+                {"goal": goal, "result": result, "pkg": pkg, "elements": elements, "raw_nodes": nodes})
+            if verified:
+                add("spec", {"action": "done", "result": result}, [came_from("关于手机")], x=name)
+                out[-1]["action_fn"] = lambda kept, need=shown, res=result: (
+                    {"action": "done", "result": res} if need <= {id(e.node) for e in kept} else None)
+    elif field is not None:
+        if empty:
+            add_type("topic", topics[0], [came_from("搜索")])
+        elif typing:
+            _derive_submit(add, buttons, field, topics[0], hist, came_from, with_field_text, retarget, width)
+    else:
+        search = search_entry()
+        if search is not None:
+            add("topic", ("click", search, {}), x=topics[0])
+        unsaved = [e for e in buttons if favorite_state(e.node) == "unsaved"]
+        if len(unsaved) == 1:
+            swipe = hist(1, {"action": "swipe_up"}, "changed")
+            add("bookmark", ("click", unsaved[0], {}), [swipe], no_done="not_saved")
+            add("bookmark", ("click", unsaved[0], {}),
+                [swipe, hist(2, {"action": "done", "result": "x"}, "error", error="done_rejected:save_not_verified")],
+                no_done="not_saved", recovery=True)
+        if can_scroll() and (unsaved or "feed" in scenario.lower()):
+            add("next", {"action": "swipe_up"}, [hist(1, {"action": "swipe_up"}, "changed")])
+
+    # Twice the same failure: a moving control calls for more of the page, an unclear one for leaving it.
+    if not typing and not is_home_package(pkg):  # some launchers host global search themselves
+        scrolls = can_scroll()
+        error = rng.choice(["stale_control", "not_clickable"]) if scrolls and rng.random() < 0.5 else "ambiguous_target"
+        failed = [
+            hist(i, {"action": "click", "id": rng.randint(1, 9)}, "error", target_label="详情", error=error) for i in (2, 3)
+        ]
+        add("stuck", {"action": "back" if error == "ambiguous_target" else "swipe_up"}, [came_from("列表"), *failed],
+            x=topics[1], no_done="consecutive_failures", recovery=True)
+    return out
+
+
+def _derive_submit(add, buttons, field, topic, hist, came_from, with_field_text, retarget, width) -> None:
+    """A typed but not submitted query: tap the submit button, else the row repeating the query.
+
+    The snapshot hides the query. With a submit button any topic fits. Without one, the first
+    suggestion's own text is taken as the query, so the row to tap matches it exactly.
+    """
+    submit = [e for e in buttons if e.label.strip().lower() in _SUBMIT_LABELS]
+    rows = [
+        e for e in buttons
+        if e.bounds[1] >= field.bounds[3] and e.bounds[2] - e.bounds[0] >= width * 0.6
+        and len(e.node.labels()) == 1 and re.fullmatch(r"[\u4e00-\u9fffA-Za-z0-9 ]{4,16}", e.label)
+        and e.label.lower() not in _NAVIGATION_LABELS and classify_click(e.node) == "click"
+    ]
+    if len(submit) == 1:
+        target, query = submit[0], topic
+    elif not submit and rows:
+        target = min(rows, key=lambda e: e.bounds[1])
+        query = target.label
+        if sum(e.label == query for e in rows) != 1:
+            return
+    else:
+        return
+    tree, places = with_field_text(query)
+    live = retarget(tree, places, target)
+    if live is not None:
+        add("topic", ("click", live, {}), [
+            came_from("搜索"), hist(2, {"action": "type", "id": field.idx, "text": query}, "changed"),
+        ], x=query, tree=tree, no_done="search_incomplete")
+
+
+def _find_spec(elements: Sequence[IndexedElement]) -> Optional[Tuple[str, str, Set[int]]]:
+    """(name, value, node ids that must be in the prompt) of the first complete readout on screen."""
+    def split_label(label: str) -> Optional[Tuple[str, str]]:
+        m = re.fullmatch(rf"({_SPEC_NAME.pattern})[/：: ]\s*({_SPEC_VALUE.pattern})", label)
+        return (m.group(1).strip(), m.group(2).strip()) if m else None
+
+    for i, el in enumerate(elements):
+        both = split_label(el.label)
+        if both:
+            return (*both, {id(el.node)})
+        if not _SPEC_NAME.fullmatch(el.label):
+            continue
+        for other in elements[i + 1:]:
+            same_row = other.bounds[1] < el.bounds[3] and other.bounds[0] >= el.bounds[2]
+            below = 0 <= other.bounds[1] - el.bounds[3] <= el.bounds[3] - el.bounds[1] and other.bounds[0] < el.bounds[2]
+            if (same_row or below) and _SPEC_VALUE.fullmatch(other.label):
+                return el.label, other.label, {id(el.node), id(other.node)}
+            break
+    return None
 
 
 def load_real_desensitized_trees(
     paths: Sequence[Path],
     *,
     max_prompt_tokens: int = 500,
+    prompt_mode: str = "v2",
+    history_vocab: str = "v2",
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Ingest anti's desensitized real-device accessibility trees (`b04_real_tree_v1`).
+    """Ingest the device collector's desensitized real-device accessibility trees (`b04_real_tree_v1`).
 
     Expected JSONL record fields:
       - `schema_version`: `"b04_real_tree_v1"`
       - `sanitized`: `true` (mandatory guard against raw PII ingestion)
       - `episode_id`: original device episode id (never prefixed by split)
-      - `template_family`: distinct family tag (e.g. `"cursor_real_douyin"`)
-      - `split_hint`: `"train"` or `"val"` (default `"train"`)
+      - `template_family`: distinct family tag (e.g. `"cursor_real_video_app"`)
+      - `split_hint`: `"train"` or `"val"` / `"heldout"` (default `"train"`); anything else is refused
       - `goal`: natural language task goal
       - `pkg`: foreground package name
       - `history`: list of canonical state-diff history strings
       - `screen_size`: `[width, height]` (default `[1080, 2400]`)
       - `raw_xml` (Android uiautomator/a11y XML) OR `nodes` (list of node spec dicts)
       - `target_action`: `{"action": ...}` (optionally `target_label` / `target_bounds` for auto ID resolution)
+
+    Every record must pass `a11y_sanitize.review_sanitized`. Annotated records load as they are.
+    The collector's unannotated snapshots carry a placeholder `back`, which is never used: goals
+    and actions are derived from the screen instead, possibly none. See `_derive_real_pairs`.
     """
+    mode = {"prompt_mode": prompt_mode, "history_vocab": history_vocab}
+    seen_derived: Set[str] = set()
     tr_real: List[Dict[str, Any]] = []
     va_real: List[Dict[str, Any]] = []
 
@@ -1669,19 +2185,63 @@ def load_real_desensitized_trees(
             goal = str(row.get("goal", "")).strip()
             pkg = str(row.get("pkg", "")).strip()
             history = [str(x) for x in (row.get("history") or [])]
-            _assert_desensitized(goal, "goal")
-            for h_item in history:
-                _assert_desensitized(h_item, "history")
+            split_name = str(row.get("split_hint") or "train").strip().lower()
+            if split_name != "train" and split_name not in _VAL_SPLITS:
+                raise ValueError(f"{p.name}:{line_no} unknown split_hint={split_name!r}")
+            is_val = split_name in _VAL_SPLITS
+            # Issue codes name the kind of leak, never the text itself.
+            issues = review_sanitized(row)
+            if issues:
+                raise ValueError(f"{p.name}:{line_no} refused: potential unmasked PII ({', '.join(sorted(set(issues)))})")
 
             w, h = (int(row.get("screen_size", [1080, 2400])[0]), int(row.get("screen_size", [1080, 2400])[1]))
             raw_xml = row.get("raw_xml")
             if isinstance(raw_xml, str) and raw_xml.strip():
-                _assert_desensitized(raw_xml, "raw_xml")
-                nodes = parse_android_xml(raw_xml)
+                def read_nodes(xml: str = raw_xml) -> List[Node]:
+                    return parse_android_xml(xml)
             elif isinstance(row.get("nodes"), list):
-                nodes = _build_node_list(row["nodes"], pkg)
+                def read_nodes(specs: Any = row["nodes"], package: str = pkg) -> List[Node]:
+                    return _build_node_list(specs, package)
             else:
-                nodes = []
+                def read_nodes() -> List[Node]:
+                    return []
+            nodes = read_nodes()
+            pkg = pkg or foreground_package(nodes)
+            raw_ep = str(row.get("episode_id", f"real_{p.stem}_{line_no}"))
+            base_meta = {
+                "source": "cursor_real_tree",
+                "lang": str(row.get("lang", "zh")),
+                "episode_id": raw_ep,
+                "raw_episode_id": raw_ep,
+                "template_family": str(row.get("template_family", f"cursor_real_{p.stem}")),
+                "step_id": int(row.get("step_id", 1)),
+                "scenario": str(row.get("scenario", "cursor_real_step")),
+            }
+
+            if not _is_annotated(row, pkg):
+                for pair in _derive_real_pairs(
+                    row, read_nodes, pkg, "val" if is_val else "train", w, h, history_vocab,
+                ):
+                    rec = _make_record(
+                        goal=pair["goal"], pkg=pkg, history=pair["history"], pruned_all=pair["elements"],
+                        target_action_fn=pair["action_fn"], max_prompt_tokens=max_prompt_tokens, **mode,
+                        meta={
+                            **base_meta, "lang": "zh", "scenario": pair["kind"], "source_scenario": base_meta["scenario"],
+                            "derived": True, "no_premature_done": bool(pair["no_done_kind"]),
+                            "no_done_kind": pair["no_done_kind"], "recovery_case": pair["recovery_case"],
+                        },
+                    )
+                    # Repeated captures of one screen give the same prompt.
+                    key = norm_text(rec["messages"][1]["content"]) if rec else ""
+                    if rec is not None and key not in seen_derived:
+                        seen_derived.add(key)
+                        (va_real if is_val else tr_real).append(rec)
+                continue
+
+            if is_home_package(pkg) and (row.get("target_action") or {}).get("action") == "back":
+                raise ValueError(f"{p.name}:{line_no} refused: annotated `back` on a home screen, which the runtime never sends")
+            if history_vocab == "v3" and any(re.search(r"->error\([^)]*…\)$", item) for item in history):
+                raise ValueError(f"{p.name}:{line_no} refused: history has a shortened v2 error code; v3 needs it whole")
 
             pruned = prune_ui_tree(nodes, w, h, max_nodes=48) if nodes else []
             target_act = row.get("target_action") or {}
@@ -1719,7 +2279,6 @@ def load_real_desensitized_trees(
                             return resolved
                 return None
 
-            raw_ep = str(row.get("episode_id", f"real_{p.stem}_{line_no}"))
             rec = _make_record(
                 goal=goal,
                 pkg=pkg,
@@ -1727,23 +2286,18 @@ def load_real_desensitized_trees(
                 pruned_all=pruned,
                 target_action_fn=_resolve_real,
                 meta={
-                    "source": "cursor_real_tree",
-                    "lang": str(row.get("lang", "zh")),
-                    "episode_id": raw_ep,
-                    "raw_episode_id": raw_ep,
-                    "template_family": str(row.get("template_family", f"cursor_real_{p.stem}")),
-                    "step_id": int(row.get("step_id", 1)),
-                    "scenario": str(row.get("scenario", "cursor_real_step")),
+                    **base_meta,
                     "no_premature_done": bool(row.get("no_premature_done", False)),
                     "no_done_kind": str(row.get("no_done_kind", "")),
                     "recovery_case": bool(row.get("recovery_case", False)),
                 },
                 max_prompt_tokens=max_prompt_tokens,
                 allow_empty_tree=bool(row.get("allow_empty_tree", False) or row.get("no_done_kind") == "empty_tree"),
+                **mode,
             )
             if rec is None:
                 continue
-            if str(row.get("split_hint", "train")).lower() in ("val", "test"):
+            if is_val:
                 va_real.append(rec)
             else:
                 tr_real.append(rec)
@@ -1820,6 +2374,7 @@ def verify_gates(
     expected_val: int = 300,
     near_dup_threshold: float = 0.85,
     max_zh_layout_baseline_acc: float = 0.40,
+    max_prompt_tokens: int = 500,
 ) -> Dict[str, Any]:
     # 1. Raw episode overlap (explicitly stripping any accidental prefixes!)
     train_raw_eps = {canonical_raw_episode_id(r["meta"].get("raw_episode_id") or r["meta"]["episode_id"]) for r in train_rows}
@@ -1869,6 +2424,19 @@ def verify_gates(
             f"goal_near_dup={goal_near_dup_overlap}, prompt={prompt_overlap}, eval={eval_hits}, tf={tf_overlap})"
         )
 
+    # Archived v2 AndroidControl rows may hold these; everything built for v3 or in Chinese may not.
+    home_back = sum(
+        1 for r in (*train_rows, *val_rows)
+        if r["meta"]["action_type"] == "back"
+        and is_home_package(_prompt_package(r["messages"][1]["content"]))
+        and (r["meta"].get("source") != "android_control" or r["meta"].get("history_vocab") == "v3")
+    )
+    if home_back:
+        errors.append(f"home_back_labels={home_back} (`back` must never be trained on a launcher screen)")
+    prompts_used = {r["messages"][0]["content"] for r in (*train_rows, *val_rows)}
+    if len(prompts_used) > 1:
+        errors.append(f"{len(prompts_used)} different system prompts in one dataset")
+
     zh_lo_acc = layout_audit["zh"]["exact_id_acc"]
     if layout_audit["zh"]["n"] > 0 and zh_lo_acc > max_zh_layout_baseline_acc:
         errors.append(f"zh layout-only exact_id_acc={zh_lo_acc} > {max_zh_layout_baseline_acc} (template shortcut!)")
@@ -1881,8 +2449,8 @@ def verify_gates(
                 errors.append(f"{split_name} {act} ratio {st['action_ratios'].get(act, 0.0)} < {floor}")
         if st["action_ratios"].get("click", 0.0) > 0.70:
             errors.append(f"{split_name} click ratio {st['action_ratios'].get('click', 0.0)} > 0.70")
-        if st["token_max"] > 500:
-            errors.append(f"{split_name} token_max {st['token_max']} > 500")
+        if st["token_max"] > max_prompt_tokens:
+            errors.append(f"{split_name} token_max {st['token_max']} > {max_prompt_tokens}")
         for nd_kind in NO_PREMATURE_DONE_KINDS:
             if st["no_premature_done_counts"].get(nd_kind, 0) < 1:
                 errors.append(f"{split_name} missing no_premature_done kind={nd_kind}")
@@ -1899,6 +2467,7 @@ def verify_gates(
         "template_family_overlap": tf_overlap,
         "prompt_overlap": prompt_overlap,
         "eval_benchmark_overlap": eval_hits,
+        "home_back_labels": home_back,
         "layout_only_baseline": layout_audit,
         "train": tr_s,
         "val": va_s,
@@ -1906,7 +2475,7 @@ def verify_gates(
 
 
 def pick_review_samples(train_rows: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Select 6 representative raw samples covering B04-v2 scenarios & anti-premature-done guards."""
+    """Select representative raw samples covering B04-v2 scenarios & anti-premature-done guards."""
     targets = [
         ("1_same_screen_multi_goal_click", lambda r: r["meta"]["scenario"] == "zh_same_screen_multi_goal" and r["meta"]["action_type"] == "click"),
         ("2_search_type_no_auto_enter", lambda r: r["meta"]["scenario"] == "zh_search_type_only" and r["meta"]["action_type"] == "type"),
@@ -1914,6 +2483,7 @@ def pick_review_samples(train_rows: Sequence[Dict[str, Any]]) -> List[Dict[str, 
         ("4_no_done_wrong_app_back", lambda r: r["meta"].get("no_done_kind") == "wrong_app" and r["meta"]["action_type"] == "back"),
         ("5_no_done_empty_tree_or_failures", lambda r: r["meta"].get("no_done_kind") in ("empty_tree", "consecutive_failures") and r["meta"]["action_type"] in ("back", "swipe_up")),
         ("6_verified_goal_done", lambda r: r["meta"]["scenario"] == "zh_goal_done" and r["meta"]["action_type"] == "done"),
+        ("7_home_no_back", lambda r: r["meta"]["scenario"] == "zh_home_no_back"),
     ]
     picked: List[Dict[str, Any]] = []
     for label, pred in targets:
@@ -1921,6 +2491,43 @@ def pick_review_samples(train_rows: Sequence[Dict[str, Any]]) -> List[Dict[str, 
         if match is not None:
             picked.append({"review_category": label, "sample": match})
     return picked
+
+
+# Pairs derived from one real screen are cheap, so they may fill at most this share of an action.
+MAX_DERIVED_SHARE = 0.5
+
+
+def _fit_real_rows(
+    rows: Sequence[Dict[str, Any]], ac_quota: Dict[str, int], zh_quota: Dict[str, int], split: str,
+) -> List[Dict[str, Any]]:
+    """Take real rows out of the synthetic quotas (updated in place), so the split keeps its size.
+
+    Annotated rows are always kept. Derived rows above the cap are dropped evenly across episodes.
+    """
+    out: List[Dict[str, Any]] = []
+    for act in ACTION_TYPES:
+        room = ac_quota[act] + zh_quota[act]
+        kept = [r for r in rows if r["meta"]["action_type"] == act and not r["meta"].get("derived")]
+        by_ep: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+        for r in rows:
+            if r["meta"]["action_type"] == act and r["meta"].get("derived"):
+                by_ep[r["meta"]["episode_id"]].append(r)
+        ordered = sorted(((i, ep) for ep, items in by_ep.items() for i in range(len(items))))
+        limit = max(0, min(int(room * MAX_DERIVED_SHARE), room - len(kept)))
+        if len(ordered) > limit:
+            print(f"note: using {limit} of {len(ordered)} derived real {act} rows in {split}", file=sys.stderr)
+        derived = [by_ep[ep][i] for i, ep in ordered[:limit]]
+        # Annotated rows replace Chinese synthetic ones first, as before. Derived rows replace both
+        # kinds in proportion, so neither the weak-spot families nor AndroidControl are used up.
+        from_zh = min(zh_quota[act], len(kept))
+        zh_quota[act] -= from_zh
+        ac_quota[act] = max(0, ac_quota[act] - (len(kept) - from_zh))
+        left = ac_quota[act] + zh_quota[act]
+        from_zh = min(zh_quota[act], math.ceil(len(derived) * zh_quota[act] / left)) if left else 0
+        zh_quota[act] -= from_zh
+        ac_quota[act] -= len(derived) - from_zh
+        out.extend(kept + derived)
+    return out
 
 
 def build_datasets(
@@ -1933,8 +2540,17 @@ def build_datasets(
     zh_ratio: float = 0.35,
     max_prompt_tokens: int = 500,
     seed: int = 20261226,
+    prompt_mode: str = "v2",
+    history_vocab: str = "v2",
+    real_train_repeat: int = 1,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Assemble B04-v2 zero-leakage, template-family-disjoint train & val datasets."""
+    """Assemble Planner zero-leakage, template-family-disjoint train & val datasets.
+
+    `real_train_repeat=N` shows each real-device train row N times per epoch. The copies are added
+    on top of `train_size`, so all other rows stay the same. Val is never repeated.
+    """
+    if real_train_repeat < 1:
+        raise ValueError(f"real_train_repeat must be at least 1, got {real_train_repeat}")
     total_shares = {"click": 0.47, "swipe_up": 0.16, "done": 0.12, "back": 0.14, "type": 0.11}
 
     def _split_quotas(n_total: int, has_ac: bool) -> Tuple[Dict[str, int], Dict[str, int]]:
@@ -1959,21 +2575,14 @@ def build_datasets(
     ac_tr_q, zh_tr_q = _split_quotas(train_size, has_ac_tr)
     ac_va_q, zh_va_q = _split_quotas(val_size, has_ac_va)
 
+    mode = {"prompt_mode": prompt_mode, "history_vocab": history_vocab}
     train_rows: List[Dict[str, Any]] = []
     val_rows: List[Dict[str, Any]] = []
 
     if real_trees_paths:
-        tr_real, va_real = load_real_desensitized_trees(real_trees_paths, max_prompt_tokens=max_prompt_tokens)
-        train_rows.extend(tr_real)
-        val_rows.extend(va_real)
-        for r in tr_real:
-            k = r["meta"]["action_type"]
-            if zh_tr_q[k] > 0:
-                zh_tr_q[k] -= 1
-        for r in va_real:
-            k = r["meta"]["action_type"]
-            if zh_va_q[k] > 0:
-                zh_va_q[k] -= 1
+        tr_real, va_real = load_real_desensitized_trees(real_trees_paths, max_prompt_tokens=max_prompt_tokens, **mode)
+        train_rows.extend(_fit_real_rows(tr_real, ac_tr_q, zh_tr_q, "train"))
+        val_rows.extend(_fit_real_rows(va_real, ac_va_q, zh_va_q, "val"))
 
     if has_ac_tr or has_ac_va:
         ac_tr, ac_va = extract_disjoint_android_control_splits(
@@ -1983,6 +2592,7 @@ def build_datasets(
             val_quotas=ac_va_q,
             max_prompt_tokens=max_prompt_tokens,
             seed=seed,
+            **mode,
         )
         ac_tr_c = Counter(r["meta"]["action_type"] for r in ac_tr)
         for k in ACTION_TYPES:
@@ -1994,10 +2604,10 @@ def build_datasets(
         val_rows.extend(ac_va)
 
     zh_tr = generate_chinese_domestic_samples(
-        split="train", target_counts=zh_tr_q, max_prompt_tokens=max_prompt_tokens, seed=seed,
+        split="train", target_counts=zh_tr_q, max_prompt_tokens=max_prompt_tokens, seed=seed, **mode,
     )
     zh_va = generate_chinese_domestic_samples(
-        split="val", target_counts=zh_va_q, max_prompt_tokens=max_prompt_tokens, seed=seed + 17,
+        split="val", target_counts=zh_va_q, max_prompt_tokens=max_prompt_tokens, seed=seed + 17, **mode,
     )
     train_rows.extend(zh_tr)
     val_rows.extend(zh_va)
@@ -2005,6 +2615,12 @@ def build_datasets(
     rng = random.Random(seed)
     rng.shuffle(train_rows)
     rng.shuffle(val_rows)
+    # Afterwards, so that the val file is byte-identical whatever the repeat count.
+    if real_train_repeat > 1:
+        real = [r for r in train_rows if r["meta"]["source"] == "cursor_real_tree"]
+        for copy_no in range(2, real_train_repeat + 1):
+            train_rows.extend({**r, "meta": {**r["meta"], "repeat_copy": copy_no}} for r in real)
+        rng.shuffle(train_rows)
     return train_rows, val_rows
 
 
@@ -2020,14 +2636,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--train-parquet", type=Path, default=DEFAULT_RAW_DIR / "train-00000-of-00006.parquet")
     p.add_argument("--val-parquet", type=Path, default=DEFAULT_RAW_DIR / "test-00000-of-00001.parquet")
     p.add_argument("--real-trees-jsonl", type=Path, action="append", default=[],
-                   help="Optional sanitized C09 tree JSONL files from anti (schema b04_real_tree_v1)")
+                   help="Optional sanitized runtime tree JSONL files from device collector (schema b04_real_tree_v1)")
     p.add_argument("--train-out", type=Path, default=DEFAULT_TRAIN_OUT)
     p.add_argument("--val-out", type=Path, default=DEFAULT_VAL_OUT)
     p.add_argument("--manifest-out", type=Path, default=DEFAULT_MANIFEST_OUT)
     p.add_argument("--train-size", type=int, default=4000)
     p.add_argument("--val-size", type=int, default=300)
     p.add_argument("--zh-ratio", type=float, default=0.35)
-    p.add_argument("--max-prompt-tokens", type=int, default=500)
+    p.add_argument("--max-prompt-tokens", type=int, default=500, help="v3 uses 350-400")
+    p.add_argument("--prompt-mode", choices=tuple(PROMPT_MODES), default="v2", help="System prompt (v3 uses compact)")
+    p.add_argument("--history-vocab", choices=HISTORY_VOCABS, default="v2", help="v3 keeps whole error codes")
+    p.add_argument("--real-train-repeat", type=int, default=1,
+                   help="Use each real-device train row N times, on top of --train-size (val is never repeated)")
     p.add_argument("--seed", type=int, default=20261226)
     args = p.parse_args(argv)
 
@@ -2040,6 +2660,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         zh_ratio=args.zh_ratio,
         max_prompt_tokens=args.max_prompt_tokens,
         seed=args.seed,
+        prompt_mode=args.prompt_mode,
+        history_vocab=args.history_vocab,
+        real_train_repeat=args.real_train_repeat,
     )
 
     locked = [
@@ -2052,8 +2675,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         val_rows,
         locked_eval_paths=locked,
         min_train=min(3000, args.train_size),
-        max_train=max(5000, args.train_size),
+        max_train=max(5000, args.train_size) + sum("repeat_copy" in r["meta"] for r in train_rows),
         expected_val=args.val_size,
+        max_prompt_tokens=args.max_prompt_tokens,
     )
     if not audit["gates_passed"]:
         raise SystemExit(f"Dataset gates FAILED: {audit['errors']}")
@@ -2062,10 +2686,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     val_sha = _write_jsonl(args.val_out, val_rows)
 
     manifest = {
-        "track": "B04-Planner-v2",
+        "track": "B04-B04-v3" if args.history_vocab == "v3" else "B04-B04-v2",
         "format_source": "scripts/exp_a11y_tree_planner.py",
         "real_tree_schema_version": REAL_TREE_SCHEMA_VERSION,
-        "system_prompt_sha256": hashlib.sha256(PLANNER_SYSTEM_PROMPT.encode("utf-8")).hexdigest(),
+        "prompt_mode": args.prompt_mode,
+        "history_vocab": args.history_vocab,
+        "system_prompt_sha256": hashlib.sha256(resolve_system_prompt(args.prompt_mode).encode("utf-8")).hexdigest(),
         "open_source_base": {
             "repo": DEFAULT_AC_REPO,
             "license": "MIT",
@@ -2074,6 +2700,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "real_trees_files": [p.name for p in args.real_trees_jsonl],
         },
         "max_prompt_tokens": args.max_prompt_tokens,
+        "real_train_repeat": args.real_train_repeat,
         "seed": args.seed,
         "files": {
             "train_jsonl": "data/b04_planner_train.jsonl",

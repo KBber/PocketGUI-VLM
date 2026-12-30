@@ -26,7 +26,7 @@ from a11y_identity import (
 )
 from a11y_verify import classify_tree, favorite_identity_key, page_signature
 from permission_guard import HARD_BLOCKED_ACTIONS, PermissionGuard
-from scripts.exp_a11y_tree_planner import _SAVE_GOAL_KEYWORDS, DonePolicy, make_done_verifier
+from scripts.exp_a11y_tree_planner import _SAVE_GOAL_KEYWORDS, DonePolicy, is_home_package, make_done_verifier
 from ui_tree import Node, foreground_package, parse
 
 PLANNER_ACTIONS = frozenset({"click", "type", "swipe_up", "back"})
@@ -254,7 +254,7 @@ class A11yRuntimeAdapter:
         return nodes
 
     def _is_home(self, pkg: str) -> bool:
-        return pkg in self.home_packages or "launcher" in pkg.lower() or pkg.endswith(".home")
+        return pkg in self.home_packages or is_home_package(pkg)
 
     # ---------------------------------------------------------------- timing
 

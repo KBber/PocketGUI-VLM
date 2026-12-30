@@ -8,6 +8,7 @@ template-family-disjoint validation/test JSONL, reporting:
   - Exact Action Match (action + ID + normalized type text)
   - False Done Rate (overall non-done samples + 5 anti-premature-done buckets)
   - Done Recall / Precision and False Back Rate (a planner that never says `done` has 0 false done)
+  - Home False Back Rate (`back` predicted on a launcher screen, where it does nothing)
   - Error Diagnosis (wrong action / target / text / parse error, by language and tree size)
   - Recovery Accuracy (stall / error / wrong-app / empty-tree recovery cases)
   - ID Perturbation Stress Test (before vs after random UI-tree row shuffling & ID remapping)
@@ -45,11 +46,15 @@ from scripts.build_b04_planner_data import (  # noqa: E402
 )
 from scripts.exp_a11y_tree_planner import (  # noqa: E402
     IndexedElement,
-    PLANNER_SYSTEM_PROMPT,
-    PLANNER_SYSTEM_PROMPT_V1,
+    PROMPT_MODES,
     build_action_grammar,
+    is_home_package,
     parse_action,
+    resolve_system_prompt,
 )
+
+# These use each row's own system prompt instead of overriding it.
+ROW_PROMPT_MODES = ("auto", "native")
 
 
 _RE_CTRL_LINE = re.compile(r"^\[(\d+)\]\s+(.*)\|([^|]+)\|([^|]+)$")
@@ -88,6 +93,16 @@ def parse_prompt_elements(user_text: str) -> List[IndexedElement]:
             )
         )
     return elems
+
+
+def is_home_sample(row: Dict[str, Any]) -> bool:
+    """Launcher screen, judged by the package line of the prompt so any dataset version works."""
+    for ln in str(row["messages"][1]["content"]).splitlines():
+        if ln.startswith("包:"):
+            return is_home_package(ln[2:].strip())
+        if ln == "控件:":
+            break
+    return False
 
 
 def perturb_sample_ids(row: Dict[str, Any], seed: int) -> Tuple[Dict[str, Any], bool]:
@@ -197,6 +212,9 @@ def compute_metrics(records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     non_back_recs = [r for r in records if r["gold_action"] != "back"]
     false_back = sum(1 for r in non_back_recs if r["pred_action"] == "back")
 
+    home_recs = [r for r in non_back_recs if r.get("home_screen")]
+    home_false_back = sum(1 for r in home_recs if r["pred_action"] == "back")
+
     nd_recs = [r for r in records if r.get("no_premature_done")]
     nd_false_done = sum(1 for r in nd_recs if r["pred_action"] == "done")
     nd_by_kind: Dict[str, Dict[str, Any]] = {}
@@ -245,6 +263,9 @@ def compute_metrics(records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         "false_back_count": false_back,
         "false_back_denom": len(non_back_recs),
         "false_back_rate": round(false_back / len(non_back_recs), 4) if non_back_recs else None,
+        "home_false_back_count": home_false_back,
+        "home_false_back_denom": len(home_recs),
+        "home_false_back_rate": round(home_false_back / len(home_recs), 4) if home_recs else None,
         "no_premature_done_n": len(nd_recs),
         "no_premature_done_false_done": nd_false_done,
         "no_premature_done_false_done_rate": round(nd_false_done / len(nd_recs), 4) if nd_recs else None,
@@ -335,7 +356,21 @@ def summarize_records(records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         "overall": compute_metrics(records),
         "en": compute_metrics([x for x in records if x["lang"] == "en"]),
         "zh": compute_metrics([x for x in records if x["lang"] == "zh"]),
+        # Real-device rows get their own line: the overall score is mostly synthetic and AndroidControl.
+        "by_source": {
+            src: compute_metrics([x for x in records if x.get("source") == src])
+            for src in sorted({x["source"] for x in records if x.get("source")})
+        },
         "error_diagnosis": diagnose_errors(records),
+    }
+
+
+def _row_facts(row: Dict[str, Any]) -> Dict[str, Any]:
+    """Record fields that follow from the eval row alone, for records written before they existed."""
+    return {
+        "tree_size": len(parse_prompt_elements(row["messages"][1]["content"])),
+        "home_screen": is_home_sample(row),
+        "source": str((row.get("meta") or {}).get("source", "")),
     }
 
 
@@ -344,18 +379,16 @@ def rescore_predictions(
     eval_rows: Sequence[Dict[str, Any]] = (),
     split: str = "clean",
 ) -> Dict[str, Any]:
-    """Score saved predictions offline. `eval_rows` supplies tree sizes missing from old records."""
-    sizes = {
-        _sample_id(split, i, row): len(parse_prompt_elements(row["messages"][1]["content"]))
-        for i, row in enumerate(eval_rows, 1)
-    }
+    """Score saved predictions offline. `eval_rows` supplies tree size and home flag missing from old records."""
+    known = {_sample_id(split, i, row): _row_facts(row) for i, row in enumerate(eval_rows, 1)}
     filled = [
-        {**r, "tree_size": r["tree_size"] if r.get("tree_size") is not None else sizes.get(r.get("sample_id"))}
+        {"tree_size": None, **r, **{
+            k: v for k, v in known.get(r.get("sample_id"), {}).items() if r.get(k) is None}}
         for r in records
     ]
     return {
         "n": len(filled),
-        "matched_eval_rows": sum(1 for r in filled if r.get("sample_id") in sizes),
+        "matched_eval_rows": sum(1 for r in filled if r.get("sample_id") in known),
         "model_tags": sorted({str(r.get("model_tag") or "") for r in filled}),
         "config_fingerprints": sorted({str(r.get("config_fingerprint") or "") for r in filled}),
         "model": summarize_records(filled),
@@ -397,6 +430,7 @@ def run_layout_only_baseline(
             "no_premature_done": bool(meta.get("no_premature_done")),
             "no_done_kind": str(meta.get("no_done_kind", "")),
             "recovery_case": bool(meta.get("recovery_case")),
+            "home_screen": is_home_sample(r),
         })
 
     return {
@@ -527,9 +561,7 @@ def evaluate_model_on_rows(
     Refuses to reuse cached predictions whenever data_sha256, model_sha256, model_tag,
     or inference_config changes.
     """
-    sys_override = PLANNER_SYSTEM_PROMPT_V1 if prompt_mode == "v1" else (
-        PLANNER_SYSTEM_PROMPT if prompt_mode == "v2" else None
-    )
+    sys_override = None if prompt_mode in ROW_PROMPT_MODES else resolve_system_prompt(prompt_mode)
     sys_ref = sys_override if sys_override is not None else (rows[0]["messages"][0]["content"] if rows else "")
     sys_sha = hashlib.sha256(sys_ref.encode("utf-8")).hexdigest()
     inf_cfg, cfg_fp = build_inference_fingerprint(
@@ -570,8 +602,7 @@ def evaluate_model_on_rows(
     for idx, r in enumerate(rows, 1):
         sid = _sample_id(split, idx, r)
         if sid in done_by_sid:
-            # Checkpoints written before tree_size was logged still get one.
-            recs.append({"tree_size": len(parse_prompt_elements(r["messages"][1]["content"])), **done_by_sid[sid]})
+            recs.append({**_row_facts(r), **done_by_sid[sid]})
             continue
         sys_msg = sys_override if sys_override is not None else r["messages"][0]["content"]
         user_msg = r["messages"][1]["content"]
@@ -634,6 +665,8 @@ def evaluate_model_on_rows(
             "no_premature_done": bool(meta.get("no_premature_done")),
             "no_done_kind": str(meta.get("no_done_kind", "")),
             "recovery_case": bool(meta.get("recovery_case")),
+            "home_screen": is_home_sample(r),
+            "source": str(meta.get("source", "")),
             "wall_ms": wall_ms,
             "prompt_ms": round(float(timings["prompt_ms"]), 1) if isinstance(timings.get("prompt_ms"), (int, float)) else None,
             "decode_ms": round(float(timings["predicted_ms"]), 1) if isinstance(timings.get("predicted_ms"), (int, float)) else None,
@@ -709,6 +742,7 @@ def build_v1_vs_v2_compare_markdown(rep_a: Dict[str, Any], rep_b: Dict[str, Any]
         _row(f"Done Recall (n={mb.get('done_gold_n', ma.get('done_gold_n', '?'))})", "done_recall"),
         _row("Done Precision", "done_precision"),
         _row("False Back Rate", "false_back_rate"),
+        _row("Home False Back Rate", "home_false_back_rate"),
         f"| Recovery Accuracy (Exact) | {_pct_s(ma.get('recovery_exact_acc'))} | {_pct_s(mb.get('recovery_exact_acc'))} | {_pp_s((mb.get('recovery_exact_acc') or 0) - (ma.get('recovery_exact_acc') or 0))} |",
         f"| EN Exact Match (n={enb.get('n')}) | {_pct_s(ena.get('exact_action_match'))} | {_pct_s(enb.get('exact_action_match'))} | {_pp_s((enb.get('exact_action_match') or 0) - (ena.get('exact_action_match') or 0))} |",
         f"| ZH Exact Match (n={zhb.get('n')}) | {_pct_s(zha.get('exact_action_match'))} | {_pct_s(zhb.get('exact_action_match'))} | {_pp_s((zhb.get('exact_action_match') or 0) - (zha.get('exact_action_match') or 0))} |",
@@ -741,14 +775,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--train-jsonl", type=Path, default=ROOT / "data" / "b04_planner_train.jsonl")
     p.add_argument("--eval-jsonl", type=Path, default=ROOT / "data" / "b04_planner_val.jsonl")
     p.add_argument("--v1-train-jsonl", type=Path,
-                   default=ROOT / "eval_logs" / "b04_v1_data_backup" / "b04_planner_train_v1.jsonl",
+                   default=ROOT / "eval_logs" / "v1_data_backup" / "planner_train_v1.jsonl",
                    help="Optional legacy B04-v1 train JSONL for cross-leakage fairness audit")
     p.add_argument("--base-url", default=DEFAULT_BASE_URL)
-    p.add_argument("--model-tag", default="", help="Model identifier (e.g. b04-v1-3b / b04-v2-3b)")
+    p.add_argument("--model-tag", default="", help="Model identifier (e.g. planner-v1-3b / planner-v2-3b)")
     p.add_argument("--model-sha256", default="", help="SHA-256 of the evaluated GGUF weights")
     p.add_argument("--model-path", type=Path, default=None, help="Optional GGUF path to hash for metadata only (never loaded)")
-    p.add_argument("--prompt-mode", choices=("native", "v1", "v2"), default="v2",
-                   help="System prompt mode: 'v1' matches B04-v1 weights, 'v2'/'native' matches B04-v2")
+    p.add_argument("--prompt-mode", choices=(*ROW_PROMPT_MODES, *PROMPT_MODES), default="v2",
+                   help="System prompt the model was trained with: v1, v2, or compact for v3. "
+                        "'auto' (or 'native') uses the prompt stored in each eval row")
     p.add_argument("--limit", type=int, default=0, help="Optional cap on eval samples (0 = all)")
     p.add_argument("--perturb-limit", type=int, default=120, help="Number of samples for ID perturbation stress test")
     p.add_argument("--seed", type=int, default=20261226)
@@ -790,7 +825,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not args.dry_run and sys.platform == "win32" and ("127.0.0.1" in args.base_url or "localhost" in args.base_url):
         raise SystemExit(
             ""
-            "Local Windows model evaluation is strictly forbidden to protect host memory/DWM. "
+            ""
             "Run live evaluation on Colab L4 only, or pass --dry-run / --compare for offline checks."
         )
 
@@ -803,6 +838,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     eval_rows = [json.loads(l) for l in args.eval_jsonl.read_text(encoding="utf-8").splitlines() if l.strip()]
     if args.limit and args.limit > 0:
         eval_rows = eval_rows[: args.limit]
+
+    # Scoring a v3 dataset with the default v2 prompt would quietly understate the model.
+    dataset_modes = sorted({
+        next((m for m, text in PROMPT_MODES.items() if text == r["messages"][0]["content"]), "unknown")
+        for r in eval_rows
+    })
+    if args.prompt_mode not in ROW_PROMPT_MODES and dataset_modes != [args.prompt_mode]:
+        print(f"WARNING: --prompt-mode {args.prompt_mode} overrides the dataset's own prompt "
+              f"({', '.join(dataset_modes)}). Use 'auto' to keep it.", file=sys.stderr)
 
     v1_cross_audit = None
     if args.v1_train_jsonl is not None and args.v1_train_jsonl.is_file():
@@ -831,6 +875,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "eval_n": len(eval_rows),
         "perturb_n": len(perturbed_rows),
         "prompt_mode": args.prompt_mode,
+        "dataset_prompt_modes": dataset_modes,
         "use_grammar": not args.no_grammar,
         "cache_prompt": args.cache_prompt,
         "temperature": 0.0,
