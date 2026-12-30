@@ -6,6 +6,10 @@ from uuid import UUID
 TARGET = "PocketGUI/Cartesia"
 
 
+class InvalidSetting(ValueError):
+    """Only these validation messages are safe to display."""
+
+
 def read_credentials():
     import pywintypes
     import win32cred
@@ -26,15 +30,16 @@ def save_credentials(key, voice):
     key, voice = key.strip(), voice.strip()
     if (not key or not key.isascii() or not key.isprintable() or " " in key or len(key) > 1280
             or any(char in key for char in ("'", '"'))):
-        raise ValueError("请输入完整的 API Key，不含引号或空格。")
+        raise InvalidSetting("请输入完整的 API Key，不含引号或空格。")
     if voice:
         try:
             voice = str(UUID(voice))
         except ValueError:
-            raise ValueError("Voice ID 应为音色的 UUID，暂时不需要播报可留空。") from None
+            raise InvalidSetting("Voice ID 应为音色的 UUID，暂时不需要播报可留空。") from None
+    # pywin32 312 accepts text on write but returns UTF-16LE bytes on read.
     win32cred.CredWrite({
         "TargetName": TARGET, "Type": win32cred.CRED_TYPE_GENERIC,
-        "UserName": voice or "PocketGUI", "CredentialBlob": key.encode("utf-16-le"),
+        "UserName": voice or "PocketGUI", "CredentialBlob": key,
         "Persist": win32cred.CRED_PERSIST_LOCAL_MACHINE,
     })
     if read_credentials() != (key, voice):
@@ -75,15 +80,17 @@ def setup():
             key = secret.get().strip() or old_key
             voice_id = voice.get().strip()
             if start and speak.get() and not voice_id:
-                raise ValueError("请填写 Voice ID 或取消勾选播报。")
+                raise InvalidSetting("请填写 Voice ID 或取消勾选播报。")
             if not key or (key, voice_id) != (old_key, old_voice):
                 save_credentials(key, voice_id)
             secret.delete(0, "end")
-        except ValueError as exc:
+        except InvalidSetting as exc:
             messagebox.showerror("请检查配置", str(exc), parent=root)
             return
-        except Exception:
-            messagebox.showerror("保存失败", "无法访问 Windows 凭据管理器，请检查权限和依赖。", parent=root)
+        except Exception as exc:
+            code = getattr(exc, "winerror", None)
+            detail = f"Windows 错误 {code}" if isinstance(code, int) else type(exc).__name__
+            messagebox.showerror("保存失败", f"无法完成凭据保存和回读（{detail}）。请勿分享密钥。", parent=root)
             return
         status.config(text="已保存到 Windows 凭据管理器。密钥留空即沿用。")
         if start:

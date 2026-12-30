@@ -194,3 +194,9 @@ python hybrid_agent.py --asr-text "去小红书搜端侧大模型，点进相关
 - 负责人 Codex，feat/codex-core，前次提交 46229e2010e63979b22abcee82ad8844bf9441cf。双击 [tools/cartesia.cmd](../tools/cartesia.cmd) 配置专用 Windows 通用凭据。仅保存不联网，明确启动后才使用云端识别，语音播报可选。启动器固定为仅解析，未提供真机或本地模型选项。回滚可 revert 本节所在提交，凭据由用户在 Windows 凭据管理器中单独管理。
 - 虚拟环境补齐 websockets 15.0.1 与 pywin32 312，已有 sounddevice 0.5.6。入口编译、修改脚本语法、隐藏窗口布局与 git diff --cached --check 通过。python -B -X utf8 -m unittest 指定 test_cartesia_windows 及 test_cartesia_voice 的缺密钥、缺音色、入口守卫和模拟 WAV 传输，共 7 项通过。
 - 凭据写入使用内存替身验证，未写入真实凭据，未启用麦克风、手机、模型或云端请求。下一步由用户在本机填写密钥，服务端鉴权、实际收音和播报仍未验证。合并由用户负责。
+
+
+## 2026-12-30 · Codex · Windows 密钥保存修复
+
+- 负责人 Codex，feat/codex-core，基于 6a5a1489de818c15b5c37be8c8af12698f236b64。pywin32 312 的 CredWrite 需要字符串，CredRead 返回 UTF-16LE 字节。原模拟存储未区分输入与返回类型，真实写入抛 TypeError 且误报权限。已修正写入、模拟存储及脱敏报错。
+- tools/start.cmd 与 python -B -X utf8 -m unittest discover -s tests -p test_cartesia_windows.py 通过（3/3）。用独立随机临时条目和占位值，验证实际 Windows 写入回读及隐藏窗口「仅保存」路径，均通过并清理测试条目。未写用户项目凭据，未调用 API、加载模型、开麦或连接设备。用户需重新打开启动器，实际鉴权待验证。可单独 revert，交用户合并。

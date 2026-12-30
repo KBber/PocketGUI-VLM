@@ -19,8 +19,9 @@ class WindowsSetupTests(TestCase):
         self.store.CredRead.side_effect = Missing
 
         def save(entry):
+            self.assertIsInstance(entry["CredentialBlob"], str)
             self.store.CredRead.side_effect = None
-            self.store.CredRead.return_value = entry
+            self.store.CredRead.return_value = dict(entry, CredentialBlob=entry["CredentialBlob"].encode("utf-16-le"))
 
         self.store.CredWrite.side_effect = save
         modules = {"win32cred": self.store, "pywintypes": SimpleNamespace(error=Missing)}
