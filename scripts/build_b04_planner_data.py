@@ -67,7 +67,7 @@ from ui_tree import Node, foreground_package, parse as parse_android_xml  # noqa
 DEFAULT_RAW_DIR = ROOT / "data" / "raw_android_control"
 DEFAULT_TRAIN_OUT = ROOT / "data" / "b04_planner_train.jsonl"
 DEFAULT_VAL_OUT = ROOT / "data" / "b04_planner_val.jsonl"
-DEFAULT_MANIFEST_OUT = ROOT / "data" / "planner_b04_planner_manifest.json"
+DEFAULT_MANIFEST_OUT = ROOT / "data" / "b04_b04_planner_manifest.json"
 DEFAULT_AC_REPO = "ckg/AndroidControlParsed-20k"
 
 REAL_TREE_SCHEMA_VERSION = "b04_real_tree_v1"
@@ -2542,8 +2542,15 @@ def build_datasets(
     seed: int = 20261226,
     prompt_mode: str = "v2",
     history_vocab: str = "v2",
+    real_train_repeat: int = 1,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Assemble Planner zero-leakage, template-family-disjoint train & val datasets."""
+    """Assemble Planner zero-leakage, template-family-disjoint train & val datasets.
+
+    `real_train_repeat=N` shows each real-device train row N times per epoch. The copies are added
+    on top of `train_size`, so all other rows stay the same. Val is never repeated.
+    """
+    if real_train_repeat < 1:
+        raise ValueError(f"real_train_repeat must be at least 1, got {real_train_repeat}")
     total_shares = {"click": 0.47, "swipe_up": 0.16, "done": 0.12, "back": 0.14, "type": 0.11}
 
     def _split_quotas(n_total: int, has_ac: bool) -> Tuple[Dict[str, int], Dict[str, int]]:
@@ -2608,6 +2615,12 @@ def build_datasets(
     rng = random.Random(seed)
     rng.shuffle(train_rows)
     rng.shuffle(val_rows)
+    # Afterwards, so that the val file is byte-identical whatever the repeat count.
+    if real_train_repeat > 1:
+        real = [r for r in train_rows if r["meta"]["source"] == "cursor_real_tree"]
+        for copy_no in range(2, real_train_repeat + 1):
+            train_rows.extend({**r, "meta": {**r["meta"], "repeat_copy": copy_no}} for r in real)
+        rng.shuffle(train_rows)
     return train_rows, val_rows
 
 
@@ -2633,6 +2646,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--max-prompt-tokens", type=int, default=500, help="v3 uses 350-400")
     p.add_argument("--prompt-mode", choices=tuple(PROMPT_MODES), default="v2", help="System prompt (v3 uses compact)")
     p.add_argument("--history-vocab", choices=HISTORY_VOCABS, default="v2", help="v3 keeps whole error codes")
+    p.add_argument("--real-train-repeat", type=int, default=1,
+                   help="Use each real-device train row N times, on top of --train-size (val is never repeated)")
     p.add_argument("--seed", type=int, default=20261226)
     args = p.parse_args(argv)
 
@@ -2647,6 +2662,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         seed=args.seed,
         prompt_mode=args.prompt_mode,
         history_vocab=args.history_vocab,
+        real_train_repeat=args.real_train_repeat,
     )
 
     locked = [
@@ -2659,7 +2675,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         val_rows,
         locked_eval_paths=locked,
         min_train=min(3000, args.train_size),
-        max_train=max(5000, args.train_size),
+        max_train=max(5000, args.train_size) + sum("repeat_copy" in r["meta"] for r in train_rows),
         expected_val=args.val_size,
         max_prompt_tokens=args.max_prompt_tokens,
     )
@@ -2684,6 +2700,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "real_trees_files": [p.name for p in args.real_trees_jsonl],
         },
         "max_prompt_tokens": args.max_prompt_tokens,
+        "real_train_repeat": args.real_train_repeat,
         "seed": args.seed,
         "files": {
             "train_jsonl": "data/b04_planner_train.jsonl",

@@ -356,6 +356,11 @@ def summarize_records(records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         "overall": compute_metrics(records),
         "en": compute_metrics([x for x in records if x["lang"] == "en"]),
         "zh": compute_metrics([x for x in records if x["lang"] == "zh"]),
+        # Real-device rows get their own line: the overall score is mostly synthetic and AndroidControl.
+        "by_source": {
+            src: compute_metrics([x for x in records if x.get("source") == src])
+            for src in sorted({x["source"] for x in records if x.get("source")})
+        },
         "error_diagnosis": diagnose_errors(records),
     }
 
@@ -365,6 +370,7 @@ def _row_facts(row: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "tree_size": len(parse_prompt_elements(row["messages"][1]["content"])),
         "home_screen": is_home_sample(row),
+        "source": str((row.get("meta") or {}).get("source", "")),
     }
 
 
@@ -660,6 +666,7 @@ def evaluate_model_on_rows(
             "no_done_kind": str(meta.get("no_done_kind", "")),
             "recovery_case": bool(meta.get("recovery_case")),
             "home_screen": is_home_sample(r),
+            "source": str(meta.get("source", "")),
             "wall_ms": wall_ms,
             "prompt_ms": round(float(timings["prompt_ms"]), 1) if isinstance(timings.get("prompt_ms"), (int, float)) else None,
             "decode_ms": round(float(timings["predicted_ms"]), 1) if isinstance(timings.get("predicted_ms"), (int, float)) else None,
