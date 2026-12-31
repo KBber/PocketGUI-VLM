@@ -16,7 +16,8 @@ Pipeline (Colab L4 / bfloat16 / ms-swift 4.x):
   5. Record `SHA256SUMS.txt` and `b04_planner_meta.json`, then sync artifacts to Drive.
 
 The datasets are checked before any GPU work, see `validate_training_inputs`. `--version-tag v3`
-selects the compact prompt, the v3 history and a 400-token budget; other tags keep the v2 ones.
+selects the compact prompt, the v3 history and a 400-token budget (350 from v3.1 on); other tags
+keep the v2 ones.
 
 Offline, without a GPU: `--dry-run` prints the plan, `--validate-only` checks the datasets.
 """
@@ -391,8 +392,12 @@ class TrainingInputError(ValueError):
 def resolve_contract(args: argparse.Namespace) -> Dict[str, Any]:
     """Prompt contract to train for. The version tag sets the defaults, explicit flags win."""
     tag = str(getattr(args, "version_tag", "v2")).strip().lower()
-    mode, vocab, budget = ("compact", "v3", 400) if tag.startswith("v3") else (
-        "v1" if tag == "v1" else "v2", "v2", 500)
+    v3 = re.match(r"v3(?!\d)(?:\.(\d+))?(?:[_-](\d{3})$)?", tag)
+    if v3:
+        # v3 trained at 400 tokens, v3.1 and later at 350. A tag such as v3_350 names its own.
+        mode, vocab, budget = "compact", "v3", int(v3.group(2) or (350 if int(v3.group(1) or 0) else 400))
+    else:
+        mode, vocab, budget = "v1" if tag == "v1" else "v2", "v2", 500
     given = getattr(args, "forbid_home_back", None)
     contract = {
         "prompt_mode": getattr(args, "prompt_mode", None) or mode,
@@ -773,7 +778,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--prompt-mode", choices=tuple(PROMPT_MODES), default=None,
                    help="System prompt the data must have (default: from --version-tag, v3 uses compact)")
     p.add_argument("--history-vocab", choices=HISTORY_VOCABS, default=None, help="Default: from --version-tag")
-    p.add_argument("--max-prompt-tokens", type=int, default=None, help="Default: 400 for v3, otherwise 500")
+    p.add_argument("--max-prompt-tokens", type=int, default=None, help="Default: 400 for v3, 350 for v3.1 and later, otherwise 500")
     p.add_argument("--manifest", type=Path, default=None,
                    help="Builder manifest to verify (default: the one next to --train-data, if any)")
     p.add_argument("--forbid-home-back", action=argparse.BooleanOptionalAction, default=None,

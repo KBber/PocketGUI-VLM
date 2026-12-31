@@ -54,7 +54,42 @@ def search_box(text="", focused=True):
 
 
 SETTINGS_LIST = tree(SETTINGS, search_box(focused=False), rows_list(["蓝牙", "显示与亮度", "声音", "电池"]))
-ABOUT = tree(SETTINGS, node(text="Android 版本", bounds=(40, 400, 500, 480)), node(text="16", bounds=(700, 400, 900, 480)))
+
+
+def card(*texts, bounds, **kw):
+    """Clickable box whose label is joined from its texts, as on the captured pages."""
+    x1, y1, x2, _ = bounds
+    return node("LinearLayout", bounds=bounds, clickable=True, kids=[
+        node(text=t, bounds=(x1 + 10, y1 + 10 + 60 * i, x2 - 10, y1 + 60 + 60 * i)) for i, t in enumerate(texts)], **kw)
+
+
+OS_ROW = card("OS版本", "3.0.310.0.WMBCNXM", bounds=(0, 1500, 1080, 1650))
+ABOUT = tree(SETTINGS, OS_ROW)
+# Session C, page 1: names in one row of the grid, values in the next.
+ABOUT_GRID = tree(SETTINGS, node("GridLayout", bounds=(0, 300, 1080, 700), kids=[
+    node(text="设备型号", bounds=(40, 320, 500, 380)), node(text="电池容量", bounds=(560, 320, 1040, 380)),
+    node(text="TestPhone 13", bounds=(40, 400, 500, 460)), node(text="4500mAh(typ)", bounds=(560, 400, 1040, 460)),
+]), OS_ROW)
+# Session C, page 2: each value above its name.
+ABOUT_ABOVE = tree(SETTINGS, node("LinearLayout", bounds=(0, 300, 1080, 800), kids=[
+    node(text="第二代骁龙8", bounds=(40, 320, 500, 380)), node(text="处理器", bounds=(40, 390, 500, 440)),
+    node(text="12.0+6.0 GB", bounds=(40, 480, 500, 540)), node(text="运行内存", bounds=(40, 550, 500, 600)),
+]), OS_ROW)
+SETTINGS_HOME = tree(SETTINGS, button("设置", (40, 100, 400, 220)), rows_list(["我的设备", "蓝牙", "显示与亮度", "电池"]))
+
+
+def results(titles, tabs=("综合", "视频", "用户")):
+    cards = [card(t, "作者甲", bounds=(11 + 534 * (i % 2), 520 + 960 * (i // 2), 535 + 534 * (i % 2), 1472 + 900 * (i // 2)))
+             for i, t in enumerate(titles)]
+    return tree(
+        VIDEO, search_box("[redacted]", focused=False),
+        *[button(t, (180 * i, 250, 180 * i + 170, 370)) for i, t in enumerate(tabs)],
+        node("RecyclerView", bounds=(0, 377, 1080, 509), scrollable=True, kids=[
+            button(t, (200 * i, 390, 200 * i + 180, 496)) for i, t in enumerate(("最新", "主题词", "推荐"))]),
+        node("RecyclerView", bounds=(0, 509, 1080, 2400), scrollable=True, kids=cards))
+
+
+RESULTS = {"train": results(["手机本地推理入门", "量化模型实测对比"]), "heldout": results(["阳台番茄种植记录", "旧相机修复全过程"])}
 SEARCH_EMPTY = tree(VIDEO, search_box(), button("搜索", (880, 100, 1060, 220)))
 SEARCH_TYPED = tree(VIDEO, search_box("[redacted]"), button("搜索", (880, 100, 1060, 220)))
 SUGGESTIONS = tree(VIDEO, search_box("[redacted]"), rows_list(["家常菜做法大全", "家常菜做法视频"], top=260))
@@ -256,6 +291,101 @@ class DerivationTest(TempCase):
         self.assertEqual(once, self.load(*[snapshot("feed", *SCREENS["feed"])] * 2))
 
 
+class SpecPairingTest(TempCase):
+    def specs(self, xml):
+        return {(name, value) for name, value, _ in bd._find_specs(pf.prune_ui_tree(bd.parse_android_xml(xml), 1080, 2400))}
+
+    def test_session_c_pages_give_only_the_os_version(self):
+        for name, xml in (("grid", ABOUT_GRID), ("value above name", ABOUT_ABOVE)):
+            with self.subTest(name):
+                self.assertEqual({("OS版本", "3.0.310.0")}, self.specs(xml))
+                rows = self.load(snapshot("settings_about", SETTINGS, xml))[0]
+                self.assertEqual([{"action": "done", "result": "OS版本 3.0.310.0"}],
+                                 [action(r) for r in rows if action(r)["action"] == "done"])
+
+    def test_names_alone_give_nothing(self):
+        for xml in (ABOUT_GRID, ABOUT_ABOVE):
+            self.assertEqual(set(), self.specs(xml.replace("OS版本", "其他").replace("3.0.310.0.WMBCNXM", "无")))
+
+    def test_one_element_readouts(self):
+        for texts, want in {
+            ("OS版本：3.0.310.0",): ("OS版本", "3.0.310.0"), ("运行内存 12.0+6.0 GB",): ("运行内存", "12.0+6.0 GB"),
+            ("存储空间", "276.2GB/512GB"): ("存储空间", "276.2GB/512GB"), ("处理器", "第二代骁龙8"): ("处理器", "第二代骁龙8"),
+            ("Android 版本", "16"): ("Android 版本", "16"),
+            ("处理器", "运行内存 12 GB"): None, ("设备型号", "电池容量"): None, ("第二代骁龙8", "处理器"): None,
+            ("处理器", "12.0+6.0 GB", "运行内存"): None,  # a card with several readouts
+            ("OS版本", "WMBCNXMVERYLONGNAME3"): None,      # cut before any whole part
+        }.items():
+            with self.subTest(texts):
+                self.assertEqual({want} if want else set(), self.specs(tree(SETTINGS, card(*texts, bounds=(0, 400, 1080, 700)))))
+
+    def test_two_elements_need_their_own_box_and_column(self):
+        def box(*kids):
+            return tree(SETTINGS, node("LinearLayout", bounds=(0, 400, 540, 600), kids=kids))
+        name = node(text="电池容量", bounds=(40, 410, 400, 460))
+        below, above, beside = ((40, 480, 400, 530), (40, 402, 400, 408 + 40), (420, 410, 530, 460))
+        self.assertEqual({("电池容量", "4500mAh")}, self.specs(box(name, node(text="4500mAh", bounds=below))))
+        self.assertEqual({("电池容量", "4500mAh")}, self.specs(box(node(text="4500mAh", bounds=above), name)))
+        self.assertEqual(set(), self.specs(box(name, node(text="4500mAh", bounds=beside))))
+        self.assertEqual(set(), self.specs(box(name, node(text="4500mAh", bounds=below), node(text="12 GB", bounds=beside))))
+        self.assertEqual(set(), self.specs(tree(SETTINGS, name, node(text="4500mAh", bounds=below))))
+
+
+class SessionCTest(TempCase):
+    MODES = (V3, {**V3, "max_prompt_tokens": 350})
+
+    def test_os_version_goal_opens_my_device(self):
+        for mode in self.MODES:
+            train, val = self.load(snapshot("settings_home", SETTINGS, SETTINGS_HOME),
+                                   snapshot("settings_home", SETTINGS, SETTINGS_HOME, split="heldout"), **mode)
+            for rows in (train, val):
+                nav = [r for r in rows if r["meta"]["scenario"] == "real_settings_os_version"]
+                self.assertEqual(2, len(nav))
+                self.assertTrue(all("] 我的设备|" in target_line(r) for r in nav))
+                self.assertTrue(any("设置)->unchanged" in prompt(r) for r in nav))
+                self.assertTrue(all("[0] 设置|" in prompt(r) for r in nav))
+                # The page title is never an answer.
+                self.assertFalse(any("] 设置|" in target_line(r) for r in rows if action(r)["action"] == "click"))
+
+    def test_results_page_opens_a_matching_card(self):
+        for mode in self.MODES:
+            train, val = self.load(snapshot("search_results", VIDEO, RESULTS["train"]),
+                                   snapshot("search_results", VIDEO, RESULTS["heldout"], split="heldout"), **mode)
+            for rows in (train, val):
+                self.assertEqual({"real_content_open_result"}, {r["meta"]["scenario"] for r in rows})
+                self.assertEqual(2, len(rows))
+                for r in rows:
+                    self.assertEqual("click", action(r)["action"])
+                    query = target_line(r).split("] ")[1].split("/")[0]
+                    goal, _, history = prompt(r).splitlines()[:3]
+                    self.assertIn(query, goal)
+                    self.assertRegex(history, r'1:click\(\d+:搜索\)->changed; 2:type\(\d+,"' + query + r'"\)->changed; 3:click')
+                self.assertTrue(any("5:swipe_up" in prompt(r) for r in rows))
+            goals = [{prompt(r).splitlines()[0] for r in rows} for rows in (train, val)]
+            self.assertEqual(0, bd.count_near_duplicate_goals(*map(list, goals), threshold=0.85)[0])
+
+    def test_pages_that_are_not_results(self):
+        rows = self.load(snapshot("feed", *SCREENS["feed"]), snapshot("search_typed", *SCREENS["search_typed"]))[0]
+        self.assertNotIn("real_content_open_result", {r["meta"]["scenario"] for r in rows})
+        twins = results(["手机本地推理入门", "手机本地推理入门"])
+        self.assertEqual([], [r for r in self.load(snapshot("search_results", VIDEO, twins))[0]
+                              if r["meta"]["scenario"] == "real_content_open_result"])
+
+    def test_synthetic_build_at_350(self):
+        mode = {**V3, "max_prompt_tokens": 350}
+        train, val = bd.build_datasets(train_parquet=None, val_parquet=None, train_size=1500, val_size=150, **mode)
+        audit = bd.verify_gates(train, val, min_train=1, expected_val=150, max_prompt_tokens=350)
+        self.assertEqual([], audit["errors"])
+        for rows in (train, val):
+            nav = [r for r in rows if r["meta"]["scenario"] == "zh_settings_os_version"]
+            self.assertGreaterEqual(len(nav), 5)
+            for r in nav:
+                self.assertRegex(target_line(r), r"\] (我的设备|关于手机)\|")
+
+    def test_manifest_name(self):
+        self.assertEqual(("data", "b04_planner_manifest.json"), bd.DEFAULT_MANIFEST_OUT.parts[-2:])
+
+
 class FullBuildTest(TempCase):
     def check(self, train, val, **kw):
         audit = bd.verify_gates(train, val, min_train=1, max_train=9999, expected_val=150, max_prompt_tokens=400, **kw)
@@ -284,7 +414,11 @@ class FullBuildTest(TempCase):
     def test_build_with_real_snapshots_has_no_leakage(self):
         path = self.write([
             snapshot(name, *SCREENS[name], split=split, n=n)
-            for split, count in (("train", 5), ("heldout", 2)) for name in SCREENS for n in range(count)])
+            for split, count in (("train", 5), ("heldout", 2)) for name in SCREENS for n in range(count)
+        ] + [
+            snapshot(name, pkg, xml, split=split, n=n)
+            for split, count in (("train", 3), ("heldout", 2)) for n in range(count) for name, pkg, xml in (
+                ("search_results", VIDEO, RESULTS[split]), ("settings_home", SETTINGS, SETTINGS_HOME))])
         train, val = self.build(real_trees_paths=[path])
         self.check(train, val)
         self.assertEqual((1500, 150), (len(train), len(val)))
@@ -292,6 +426,7 @@ class FullBuildTest(TempCase):
             real = [r for r in rows if r["meta"].get("derived")]
             self.assertTrue(real)
             self.assertTrue(all(r["meta"]["episode_id"].startswith(prefix) for r in real))
+            self.assertLessEqual({"real_content_open_result", "real_settings_os_version"}, {r["meta"]["scenario"] for r in real})
 
     def test_gates_catch_home_back_and_token_budget(self):
         train, val = self.build()
