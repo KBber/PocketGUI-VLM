@@ -618,6 +618,26 @@ class Pruning(unittest.TestCase):
         elements = pf.prune_ui_tree(tree(self.results_page()), W, H)
         self.assertEqual({2}, {e.priority for e in elements if e.label in ("作者2主页", "点赞3")})
 
+    def test_clickable_top_bar_inside_pager_keeps_search_at_p0(self):
+        # Real Douyin home feed wraps its 121 px top bar in a clickable LinearLayout inside an outer ViewPager.
+        top_bar = node(
+            cls="LinearLayout", y=0, h=242, w=1080, clickable=True,
+            children=(
+                button("", desc="侧边栏，按钮", y=121, h=121, w=138)
+                + tab_strip(TAB_NAMES, selected="推荐")
+                + button("", desc="搜索，按钮", y=121, h=121, x=937, w=143)
+            ),
+        )
+        page = "".join(
+            button(f"互动{i}", y=900 + 120 * i, h=100, x=930, w=140) for i in range(10)
+        )
+        xml = screen(pager(FULL, children=top_bar + pager(MAIN, desc="视频", children=page)))
+        elements, kept, _ = self.prompt(xml, self.HISTORY, 400, self.COMPACT)
+        prio = {e.label: e.priority for e in elements}
+        self.assertEqual(0, prio["搜索"])
+        self.assertEqual(0, prio["侧边栏"])
+        self.assertIn("搜索", {e.label for e in kept})
+
     def test_only_thin_sideways_rows_are_strips(self):
         rows = "".join(button(f"条目{i}", y=600 + 10 * i, h=100, x=300 * i, w=280) for i in range(3))
         for name, want, kw in (("carousel of cards", 1, {"h": 420}), ("narrow box", 1, {"h": 200, "w": 180}),
@@ -683,6 +703,63 @@ class Pruning(unittest.TestCase):
         self.assertEqual(["热点", "直播", "团购"], top(TAB_NAMES[:3]))
         plain = [button(t, y=121, h=121, x=130 * i, w=120) for i, t in enumerate(TAB_NAMES)]
         self.assertEqual({0}, {e.priority for e in self.by_label(*plain).values()})  # not a scroll strip
+
+
+class DoneGroundingGuard(AdapterCase):
+    def _video_screen(self, title, fav_desc):
+        return screen(pager(
+            MAIN, desc="视频",
+            children=node(title, y=1800, w=800) + button("", desc=fav_desc, y=1400, x=930, w=140, h=140),
+        ))
+
+    def test_unrelated_bookmarked_feed_video_rejected(self):
+        goal = "打开抖音，搜索“端侧大模型”，点进第一条相关视频并收藏后结束"
+        unsaved = self._video_screen("日常美妆穿搭教程", "未选中，收藏10，按钮")
+        saved = self._video_screen("日常美妆穿搭教程", "已选中，收藏11，按钮")
+        self.start(unsaved)
+        self.phone.effects["click"] = saved
+        self.assertTrue(self.click("未选中，收藏10")["verified"])
+        ok, reason = self.adapter.verify_done({"goal": goal, "result": "已收藏端侧大模型相关视频"})
+        self.assertFalse(ok)
+        self.assertIn("missing_task_evidence", reason)
+
+    def test_generic_ui_chrome_only_claim_rejected(self):
+        saved = self._video_screen("日常美妆穿搭教程", "已选中，收藏11，按钮")
+        ok, reason = pf.default_done_verifier({
+            "goal": "收藏这条视频",
+            "result": "已收藏相关视频",
+            "pkg": APP,
+            "elements": [],
+            "raw_nodes": tree(saved),
+        })
+        self.assertFalse(ok)
+        self.assertIn("missing_task_evidence", reason)
+
+    def test_matching_bookmarked_video_accepted(self):
+        goal = "打开抖音，搜索“端侧大模型”，点进第一条相关视频并收藏后结束"
+        unsaved = self._video_screen("手机部署端侧AI模型实测", "未选中，收藏10，按钮")
+        saved = self._video_screen("手机部署端侧AI模型实测", "已选中，收藏11，按钮")
+        self.start(unsaved)
+        self.phone.effects["click"] = saved
+        self.assertTrue(self.click("未选中，收藏10")["verified"])
+        ok, reason = self.adapter.verify_done({"goal": goal, "result": "已收藏端侧大模型相关视频"})
+        self.assertTrue(ok, reason)
+
+    def test_quoted_english_topic_requires_screen_grounding(self):
+        goal = 'search "edge llm" and bookmark the first video'
+        unrelated = self._video_screen("cooking vlog tutorial", "saved")
+        matching = self._video_screen("fast edge llm quantization demo", "saved")
+        ok1, r1 = pf.default_done_verifier({
+            "goal": goal, "result": "saved edge llm video", "pkg": APP,
+            "elements": [], "raw_nodes": tree(unrelated),
+        })
+        self.assertFalse(ok1)
+        self.assertEqual("missing_task_evidence:quoted_topic_absent", r1)
+        ok2, r2 = pf.default_done_verifier({
+            "goal": goal, "result": "saved edge llm video", "pkg": APP,
+            "elements": [], "raw_nodes": tree(matching),
+        })
+        self.assertTrue(ok2, r2)
 
 
 if __name__ == "__main__":
