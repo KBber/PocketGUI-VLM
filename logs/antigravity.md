@@ -458,3 +458,35 @@
   1. **长 System Prompt + 500 预算把关键目标裁出窗口**：`v2` System Prompt 占 `231 tok`（vs `compact` 仅 `62 tok`），小米 13 桌面 `19` 节点仅留 `15` 个（`设置` 在 `p=3` 末尾被裁掉，顶部天气组件独吃 `5` 节点/`78 tok`）；历史到 4 步时，设置/抖音仅剩 `8–10` 节点；抖音因底栏 `p=0` 阈值放宽至 `0.78H` 叠加重复标签（如 `"经验，按钮/经验"` 占 `16–22 tok`），导致整屏 `25` 个 `p=0` 挤掉视频正文与收藏按钮。
   2. **B04-v2 过度发 `back`（24/42 步 = `57%`）**：桌面不见 `设置`/`抖音` 时未点 `[10] 搜索`，而是连续 3 步发 `back`（均被 `back_on_home` 安全拦截，第 4 步由 C09 `relaunch` 救起）。
   3. **B04-v3 Go / No-Go 结论**：端侧 OpenCL 速度与安全层已达标，但当前 B04-v2 权重不上线；待完成 [docs/session_b_findings_and_plan.md](../docs/session_b_findings_and_plan.md) 中的工程修复（账号 ID 脱敏、`relaunch` 竞态、竖向滚动过滤、抖音非可编辑联想行消歧、剪枝去重压缩与底栏阈值收回）并补足复洗真实树 + 反桌面 `back` 样本后，再在确认的 Colab L4 上统一对齐 `compact` 前缀训练 B04-v3。
+
+### 2026-12-30 20:22 +08:00｜Antigravity｜Batch C · B04-v3 数据构建、Colab L4 3-Epoch 训练与 `compact` 离线评测｜真实树 `90.38%` Exact / `0.00%` 误完成 / `0.00%` 桌面误返回（L4 已释放）
+
+- **同步基线与数据构建（`origin/main@2f98627`，含 PR #15 `feat/b04-v3-data` `d06565d`）**：
+  - 按 Batch C 指令运行 `scripts/build_b04_planner_data.py`（`--prompt-mode compact --history-vocab v3 --max-prompt-tokens 400 --real-train-repeat 2 --train-size 4000 --val-size 300`，合入 Batch B `combined_real_trees_{train,heldout}.jsonl` 与 AndroidControl `train-00000-of-00006.parquet` / `test-00000-of-00001.parquet`）：
+    - `data/b04_planner_train.jsonl`：`n=4,140`（`cursor_real_tree=280` [2×]、`zh_domestic=1,345`、`android_control=2,515`；中文 `39.25%` / 英文 `60.75%`；动作 `click 47.05% / type 10.82% / swipe_up 16.33% / back 14.15% / done 11.64%`；token P50/P95/Max `324.0 / 385.0 / 391`），SHA-256 `964c6e20824b296dba93073c50f76b37081a48db5edb0f9048d382e7a75cd220`。
+    - `data/b04_planner_val.jsonl`：`n=300`（`cursor_real_tree=52`、`zh_domestic=82`、`android_control=166`；中文 `44.67%` / 英文 `55.33%`；动作 `click 47.0% / type 11.0% / swipe_up 16.0% / back 14.0% / done 12.0%`；token P50/P95/Max `332.5 / 384.0 / 391`），SHA-256 `e95d419c341ac5d312ac9f585ebcc22ecdd2937f2c0ff6d0d22aba189ca5c1db`。
+    - Manifest（`data/b04_b04_planner_manifest.json`，SHA-256 `e1187789db09c33d8c38b2d4f0c8c4f64e6da1e9784a6aa3fc9abfea01603086`）：`gates_passed=true`、`leakage_hits=0`、`raw_episode_overlap=0`、`goal_exact_overlap=0`、`goal_near_dup_overlap=0`、`template_family_overlap=0`、`home_back_labels=0`；Layout-Only 基线总 Exact `23.33%`（`zh 24.63%` / `en 22.29%`）。
+  - 预校验与路径提示：`scripts/build_b04_planner_data.py` 默认写出 `data/b04_b04_planner_manifest.json`，而 `scripts/run_b04_planner.py` 默认读取 `data/b04_planner_manifest.json`；显式传入 `--manifest data/b04_b04_planner_manifest.json` 执行 `scripts/run_b04_planner.py --version-tag v3 --epochs 3 --eval-steps 50 --save-steps 50 --validate-only` 返回 `"ok": true, "errors": []`。
+- **Colab L4 训练与权重溯源（经用户确认授权开启，仅在云端运行）**：
+  - 实例 `runtimes/r-1f9c0810-9b8b-4687-9a03-6c59bb5bcbe0`（NVIDIA L4 24GB、`torch 2.14.1+cu130`、`ms-swift 4.6.2`、`transformers 5.24.1`、`peft 0.22.0`、`llama.cpp 2fead039`）。
+  - 基座 `Qwen/Qwen2.5-3B-Instruct`，`compact` 系统 Prompt（SHA-256 `5704a9a1...`）+ `v3` 历史 + `400` token 预算，LoRA `r=16 / alpha=32 / dropout=0.05`，`bf16`，`bs=4 × ga=4`，`lr=1e-4` cosine，`weight_decay=0.1`，`3 epochs`（`777 steps`），`eval_steps=50`、`save_steps=50`、`save_total_limit=16`，训练耗时 `2,464 s`（峰值显存 `17.31 GiB`）。
+  - 验证曲线（`eval_loss / eval_token_acc`）：Step 50 `0.2060 / 92.20%` → 150 `0.1289 / 95.76%` → 250 `0.1148 / 96.30%` → 350 `0.1038 / 96.50%` → **500 `0.09980 / 96.86%`（最优）** → 600 `0.1076` → 777 `0.1079 / 96.95%`。
+  - 严格按 `trainer_state.json` 的 `best_model_checkpoint` 选中 **`checkpoint-500`**（`trainer_state_sha256=c6a75256...`、`adapter_weight_sha256=7212b4b0...`），合并并量化导出 **`pocketgui-planner-v3-3b-q4_0.gguf`**（`1,738.41 MiB`，`1,822,857,952 bytes`，SHA-256 `b8e5470ab59058ca5a830ac05babf526bb5973be85c89a5bf3bd7006a0b8dee8`）。
+- **Colab L4 CUDA 离线评测（`eval/eval_b04_planner.py --prompt-mode compact`，`n=300` clean + `n=120` ID 扰动，`use_grammar=true`，`cache_prompt=false`，`parse_ok_rate=100%`，L4 裸 Prefill P50 `35.7 ms` vs v2 `51.0 ms`、`1.43×` 加速）**：
+
+| 切片 | `n` | Action Acc | Target Acc | Exact Match | False Done | False Back | Home False Back | Recovery Exact |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Layout-Only 基线（总计）** | 300 | `26.33%` | `10.34%` | `21.33%` | `2.65%` | `2.33%` | `0.00%` | `31.25%` (`n=48`) |
+| **B04-v3 · `overall`（总计）** | 300 | **`80.00%`** (`+14.33pp`) | **`69.54%`** (`+12.64pp`) | **`68.67%`** (`+14.00pp`) | **`1.14%`** (`3/264`) | `0.39%` (`1/258`) | **`0.00%`** (`0/16`) | **`87.50%`** (`+30.36pp`) |
+| **B04-v3 · `by_source.cursor_real_tree`** | 52 | **`94.23%`** | **`85.71%`** (`n=28`) | **`90.38%`** | **`0.00%`** (`0/51`) | **`0.00%`** (`0/37`) | **`0.00%`** (`0/7`) | **`95.24%`** (`n=21`) |
+| B04-v3 · `zh`（中文总计） | 134 | `91.04%` (`+15.80pp`) | `88.89%` (`+7.76pp`) | `89.55%` (`+14.31pp`) | `0.00%` (`0/124`) | `0.00%` (`0/105`) | `0.00%` (`0/16`) | `87.50%` (`n=48`) |
+| B04-v3 · `zh_domestic` | 82 | `89.02%` | `90.91%` (`n=44`) | `89.02%` | `0.00%` (`0/73`) | `0.00%` (`0/68`) | `0.00%` (`0/9`) | `81.48%` (`n=27`) |
+| B04-v3 · `android_control`（EN） | 166 | `71.08%` (`+10.57pp`) | `55.88%` (`+9.60pp`) | `51.81%` (`+8.22pp`) | `2.14%` (`3/140`) | `0.65%` (`1/153`) | — | — |
+
+  - **禁止提前 `done` 切片（`n=51`，全线 `0.00%` False Done）**：`empty_tree` (`6/6=100%`)、`search_incomplete` (`6/6=100%`)、`not_saved` (`10/10=100%`)、`consecutive_failures` (`21/22=95.45%`)、`wrong_app` (`4/7=57.14%`，较 v2 `18.18%` 大幅提升)；其中 `cursor_real_tree` 下 `search_incomplete` (2)、`not_saved` (6)、`consecutive_failures` (16) 均为 `0.00%` False Done / `100.00%` Exact Match。
+  - **ID 扰动（`n=120`）**：Action `80.83% → 79.17%`（`-1.66 pp`）、Exact `72.50% → 67.50%`（**`-5.00 pp`**，≤10pp PASS）、Target `74.24% → 63.64%`（`-10.60 pp`，略超 10pp 阈值，失分集中在英文长树同名目标消歧）。
+- **实例释放、产物保存与离线回归**：
+  - Colab L4 实例 `runtimes/r-1f9c0810-9b8b-4687-9a03-6c59bb5bcbe0` 已释放并复核活跃实例为 `0`（CU 余额 `362.5881 → 359.6853`，本轮训练 + 量化 + 评测 + 拉取共耗 **`2.9028 CU`**）。
+  - 5 份完整产物（`pocketgui-planner-v3-3b-q4_0.gguf`、`SHA256SUMS.txt`、`b04_planner_v3_meta.json`、`b04_v3_manifest.json`、`eval_b04_v3_compact.json`）已校验 SHA-256 落盘本地忽略目录 `eval_logs/b04_v3_artifacts/`。因本机家庭上行带宽受限，已按用户指示中止本机直推 HF `b04_v3/`，留待后续经 VPS 中转补推。
+  - 本地离线回归（零模型加载、零真机接触）：`cmd /c tools\start.cmd` 通过；`python -X utf8 -m unittest discover -s tests` `525 tests, OK (skipped=1)`。
+  - **风险与下一步**：① HF 远端 `b04_v3/` 尚未上传（产物仅在本机 `eval_logs/b04_v3_artifacts/`）；② `build_b04_planner_data.py` 默认写出 `data/b04_b04_planner_manifest.json` 与 `run_b04_planner.py` 默认路径不一致的小笔误可在后续小补丁统一；③ `cursor_real_tree` `done_gold_n=1` 召回为 `0` 且 ID 扰动 Target 掉点 `-10.60 pp`，真机端到端复测待用户单独授权后安排。
