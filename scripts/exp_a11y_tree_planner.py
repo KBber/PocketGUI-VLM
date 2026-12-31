@@ -189,6 +189,9 @@ class DonePolicy:
     require_saved: Optional[bool] = None  # None = auto-infer from goal text
     require_evidence_terms: Tuple[str, ...] = ()
     require_screen_grounding: bool = True
+    # The caller checked that this run saved the item now on screen, so a bare "已收藏" is enough
+    # when the goal names no topic either.
+    saved_item_confirmed: bool = False
     reject_unrequested_launcher_or_browser: bool = True
 
 
@@ -924,12 +927,31 @@ _GROUNDING_STOP_ASCII = frozenset({
 _QUOTED_TERM_RE = re.compile(r'[“"「『]([^”"」』]{2,40})[”"」』]')
 
 
+# An app or page to open, not the topic: it need not be on the last screen.
+_OPENS_QUOTED_RE = re.compile(r"(?:打开|启动|进入|open|launch)\s*(?:the\s+)?$", re.IGNORECASE)
+_GENERIC_CLAIM_RE = re.compile(
+    r"已经|已|请|把|将|帮我|成功|完成|收藏|保存|取消|这条|这个|这篇|该条|当前|本条|第一条|第一个|视频|笔记|帖子|图文|内容|文章|并|后|了|结束|[\W_]+")
+
+
+def _names_no_topic(text: str) -> bool:
+    """`收藏这条视频` or `已收藏`: nothing in it can be looked up on the screen."""
+    return not _GENERIC_CLAIM_RE.sub("", text)
+
+
+def _topic_on_screen(term: str, screen_blob: str) -> bool:
+    """The whole phrase, or at least half of its pieces. One shared word such as 模型 is not enough."""
+    if term.lower() in screen_blob:
+        return True
+    pieces = set(_extract_grounding_tokens(term))
+    return bool(pieces) and 2 * sum(p in screen_blob for p in pieces) >= len(pieces)
+
+
 def _extract_quoted_terms(text: str) -> List[str]:
     """Extract explicit quoted topic/query phrases from a goal (e.g. ``搜索“端侧大模型”``)."""
     terms: List[str] = []
     for m in _QUOTED_TERM_RE.finditer(str(text or "")):
         val = " ".join(m.group(1).split()).strip()
-        if val and val not in terms:
+        if val and val not in terms and not _OPENS_QUOTED_RE.search(text[:m.start()]):
             terms.append(val)
     return terms
 
@@ -1034,10 +1056,16 @@ def make_done_verifier(policy: Optional[DonePolicy] = None) -> DoneVerifier:
             if not screen_blob.strip():
                 return False, "missing_task_evidence:blank_screen"
             quoted_terms = _extract_quoted_terms(goal)
-            for term in quoted_terms:
-                q_tokens = _extract_grounding_tokens(term)
-                if term.lower() not in screen_blob and (not q_tokens or not any(tok in screen_blob for tok in q_tokens)):
-                    return False, "missing_task_evidence:quoted_topic_absent"
+            save_goal = any(k in goal.lower() for k in _SAVE_GOAL_KEYWORDS)
+            # The item that was saved must show the topic. The query left in a search box proves nothing.
+            topic_blob = _collect_screen_text(
+                [e for e in elements if not e.editable],
+                [n for n in raw_nodes if not n.flag("editable") and not n.attr.get("class", "").endswith("EditText")],
+            ) if save_goal else screen_blob
+            if not all(_topic_on_screen(term, topic_blob) for term in quoted_terms):
+                return False, "missing_task_evidence:quoted_topic_absent"
+            if pol.saved_item_confirmed and save_goal and _names_no_topic(goal) and _names_no_topic(result_text):
+                return True, "ok"
             res_tokens = _extract_grounding_tokens(result_text)
             goal_tokens = _extract_grounding_tokens(goal)
             check_tokens = res_tokens or goal_tokens

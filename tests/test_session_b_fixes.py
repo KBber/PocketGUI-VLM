@@ -49,7 +49,7 @@ class SanitizerContext(unittest.TestCase):
     def test_account_id_in_xml(self):
         number = node(ACCOUNT)
         for name, xml in {
-            "sibling": box(node("小米账号"), number),
+            "sibling": box(node("测试机账号"), number),
             "sibling after": box(number, node("云服务、会员")),
             "ID sibling": box(node("ID"), number),
             "parent description": box(number, desc="账号与云服务"),
@@ -619,7 +619,7 @@ class Pruning(unittest.TestCase):
         self.assertEqual({2}, {e.priority for e in elements if e.label in ("作者2主页", "点赞3")})
 
     def test_clickable_top_bar_inside_pager_keeps_search_at_p0(self):
-        # Real Douyin home feed wraps its 121 px top bar in a clickable LinearLayout inside an outer ViewPager.
+        # Real VideoApp home feed wraps its 121 px top bar in a clickable LinearLayout inside an outer ViewPager.
         top_bar = node(
             cls="LinearLayout", y=0, h=242, w=1080, clickable=True,
             children=(
@@ -713,7 +713,7 @@ class DoneGroundingGuard(AdapterCase):
         ))
 
     def test_unrelated_bookmarked_feed_video_rejected(self):
-        goal = "打开抖音，搜索“端侧大模型”，点进第一条相关视频并收藏后结束"
+        goal = "打开视频应用，搜索“端侧大模型”，点进第一条相关视频并收藏后结束"
         unsaved = self._video_screen("日常美妆穿搭教程", "未选中，收藏10，按钮")
         saved = self._video_screen("日常美妆穿搭教程", "已选中，收藏11，按钮")
         self.start(unsaved)
@@ -736,13 +736,46 @@ class DoneGroundingGuard(AdapterCase):
         self.assertIn("missing_task_evidence", reason)
 
     def test_matching_bookmarked_video_accepted(self):
-        goal = "打开抖音，搜索“端侧大模型”，点进第一条相关视频并收藏后结束"
+        goal = "打开视频应用，搜索“端侧大模型”，点进第一条相关视频并收藏后结束"
         unsaved = self._video_screen("手机部署端侧AI模型实测", "未选中，收藏10，按钮")
         saved = self._video_screen("手机部署端侧AI模型实测", "已选中，收藏11，按钮")
         self.start(unsaved)
         self.phone.effects["click"] = saved
         self.assertTrue(self.click("未选中，收藏10")["verified"])
         ok, reason = self.adapter.verify_done({"goal": goal, "result": "已收藏端侧大模型相关视频"})
+        self.assertTrue(ok, reason)
+
+    def bookmark(self, title, goal, result, extra=""):
+        unsaved, saved = (self._video_screen(title, t).replace("</hierarchy>", extra + "</hierarchy>")
+                          for t in ("未选中，收藏10，按钮", "已选中，收藏11，按钮"))
+        self.start(unsaved)
+        self.phone.effects["click"] = saved
+        self.assertTrue(self.click("未选中，收藏10")["verified"])
+        return self.adapter.verify_done({"goal": goal, "result": result})
+
+    def test_one_shared_word_is_not_the_topic(self):
+        goal, result = "打开“示例视频”，搜索“端侧大模型”，点进第一条相关视频并收藏后结束", "已收藏端侧大模型相关视频"
+        for title, want in {"汽车模型开箱": False, "三大模块讲解": False, "日常美妆穿搭教程": False,
+                            "手机部署端侧AI模型实测": True, "大模型本地部署教程": True}.items():
+            with self.subTest(title):
+                self.assertEqual(want, self.bookmark(title, goal, result)[0])
+
+    def test_query_left_in_the_search_box_is_not_evidence(self):
+        box = edit("端侧大模型", focused=False)
+        self.assertFalse(self.bookmark("日常美妆穿搭教程", "搜索“端侧大模型”并收藏", "已收藏端侧大模型相关视频", box)[0])
+
+    def test_bare_claim_needs_a_goal_without_a_topic(self):
+        self.assertEqual((True, "ok"), self.bookmark("日常美妆穿搭教程", "收藏这条视频", "已收藏"))
+        self.assertFalse(self.bookmark("日常美妆穿搭教程", "收藏端侧大模型视频", "已收藏")[0])
+        self.assertFalse(self.bookmark("日常美妆穿搭教程", "收藏这条视频", "已收藏端侧大模型")[0])
+        # Saved before this run: not confirmed.
+        self.start(self._video_screen("日常美妆穿搭教程", "已选中，收藏11，按钮"))
+        self.assertFalse(self.adapter.verify_done({"goal": "收藏这条视频", "result": "已收藏"})[0])
+
+    def test_quoted_app_name_need_not_be_on_the_last_screen(self):
+        ok, reason = pf.default_done_verifier({
+            "goal": "打开“设置”，查看 OS 版本号", "result": "OS版本 3.0.310.0", "pkg": APP, "elements": [],
+            "raw_nodes": tree(screen(node("OS版本/3.0.310.0", y=300)))})
         self.assertTrue(ok, reason)
 
     def test_quoted_english_topic_requires_screen_grounding(self):

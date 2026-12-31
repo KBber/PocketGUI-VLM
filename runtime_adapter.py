@@ -539,7 +539,10 @@ class A11yRuntimeAdapter:
             return False, problem
         pkg = foreground_package(fresh)
         goal, claim = str(ctx.get("goal") or ""), str(ctx.get("result") or "")
-        ok, reason = make_done_verifier(DonePolicy(require_saved=False))({
+        confirmed = (
+            self._bookmarked is not None and any(favorite_state(n) == "saved" for n in fresh)
+            and self._bookmarked.same_as(snapshot_content(fresh, pkg)))
+        ok, reason = make_done_verifier(DonePolicy(require_saved=False, saved_item_confirmed=confirmed))({
             "goal": goal, "result": claim, "pkg": pkg, "elements": (), "raw_nodes": fresh,
         })
         if not ok:
