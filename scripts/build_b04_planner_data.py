@@ -45,6 +45,7 @@ if str(ROOT) not in sys.path:
 
 from scripts.exp_a11y_tree_planner import (  # noqa: E402
     IndexedElement,
+    HISTORY_STEPS,
     HISTORY_VOCABS,
     PROMPT_MODES,
     build_action_grammar,
@@ -509,11 +510,12 @@ def _make_record(
     allow_empty_tree: bool = False,
     prompt_mode: str = "v2",
     history_vocab: str = "v2",
+    history_steps: int = HISTORY_STEPS,
 ) -> Optional[Dict[str, Any]]:
     """Canonical record builder ensuring 100% prompt, token-budget, and clk/edt GBNF compliance."""
     messages, kept = build_planner_messages(
         goal, pkg, history, pruned_all, max_prompt_tokens=max_prompt_tokens,
-        system_prompt=resolve_system_prompt(prompt_mode),
+        system_prompt=resolve_system_prompt(prompt_mode), history_steps=history_steps,
     )
     if not kept and not allow_empty_tree:
         return None
@@ -542,6 +544,8 @@ def _make_record(
     full_meta["goal_norm"] = norm_text(goal)
     if (prompt_mode, history_vocab) != ("v2", "v2"):  # v2 files stay byte-identical
         full_meta["prompt_mode"], full_meta["history_vocab"] = prompt_mode, history_vocab
+    if history_steps != HISTORY_STEPS:
+        full_meta["history_steps"] = history_steps
     return {
         "messages": [
             messages[0],
@@ -605,6 +609,7 @@ def _scan_ac_lightweight(parquet_path: Path, shard_tag: str) -> List[Dict[str, A
 
 def _materialize_ac_row(
     item: Dict[str, Any], *, max_prompt_tokens: int = 500, prompt_mode: str = "v2", history_vocab: str = "v2",
+    history_steps: int = HISTORY_STEPS,
 ) -> Optional[Dict[str, Any]]:
     role_map = item["role_map"]
     screen = str(role_map.get("screen_description", ""))
@@ -675,6 +680,7 @@ def _materialize_ac_row(
         max_prompt_tokens=max_prompt_tokens,
         prompt_mode=prompt_mode,
         history_vocab=history_vocab,
+        history_steps=history_steps,
     )
 
 
@@ -689,6 +695,7 @@ def extract_disjoint_android_control_splits(
     seed: int = 20261226,
     prompt_mode: str = "v2",
     history_vocab: str = "v2",
+    history_steps: int = HISTORY_STEPS,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Pool AndroidControl shards and partition strictly by raw `episode_id` + goal zero-overlap.
 
@@ -730,7 +737,8 @@ def extract_disjoint_android_control_splits(
             if len(val_buckets[act_t]) >= val_quotas.get(act_t, 0):
                 continue
             rec = _materialize_ac_row(
-                it, max_prompt_tokens=max_prompt_tokens, prompt_mode=prompt_mode, history_vocab=history_vocab)
+                it, max_prompt_tokens=max_prompt_tokens, prompt_mode=prompt_mode,
+                history_vocab=history_vocab, history_steps=history_steps)
             if rec is None:
                 continue
             p_norm = norm_text(rec["messages"][1]["content"])
@@ -791,7 +799,8 @@ def extract_disjoint_android_control_splits(
             if len(train_buckets[act_t]) >= train_quotas.get(act_t, 0):
                 continue
             rec = _materialize_ac_row(
-                it, max_prompt_tokens=max_prompt_tokens, prompt_mode=prompt_mode, history_vocab=history_vocab)
+                it, max_prompt_tokens=max_prompt_tokens, prompt_mode=prompt_mode,
+                history_vocab=history_vocab, history_steps=history_steps)
             if rec is None:
                 continue
             p_norm = norm_text(rec["messages"][1]["content"])
@@ -856,18 +865,8 @@ def _mk_node(
 def _build_node_list(specs: Sequence[Dict[str, Any]], pkg: str) -> List[Node]:
     nodes: List[Node] = []
     shared_rv: Optional[Node] = None
-    for sp in specs:
-        parent = None
-        if sp.get("in_list"):
-            if shared_rv is None:
-                shared_rv = _mk_node(
-                    cls="androidx.recyclerview.widget.RecyclerView",
-                    bounds=(0, 380, 1080, 1850),
-                    pkg=pkg,
-                    scrollable=True,
-                )
-                nodes.append(shared_rv)
-            parent = shared_rv
+
+    def add(sp: Dict[str, Any], parent: Optional[Node]) -> Node:
         nd = _mk_node(
             cls=sp.get("cls", "android.widget.TextView"),
             bounds=tuple(sp["bounds"]),
@@ -885,6 +884,26 @@ def _build_node_list(specs: Sequence[Dict[str, Any]], pkg: str) -> List[Node]:
             parent=parent,
         )
         nodes.append(nd)
+        return nd
+
+    def add_tree(sp: Dict[str, Any], parent: Optional[Node]) -> None:
+        nd = add(sp, parent)
+        for child in sp.get("children", ()):
+            add_tree(child, nd)
+
+    for sp in specs:
+        parent = None
+        if sp.get("in_list"):
+            if shared_rv is None:
+                shared_rv = _mk_node(
+                    cls="androidx.recyclerview.widget.RecyclerView",
+                    bounds=(0, 380, 1080, 1850),
+                    pkg=pkg,
+                    scrollable=True,
+                )
+                nodes.append(shared_rv)
+            parent = shared_rv
+        add_tree(sp, parent)
     for nd in nodes:
         nd._tree = nodes
     return nodes
@@ -1193,6 +1212,133 @@ def _failure_variant(rng: random.Random, hist: HistFn, round_idx: int) -> Tuple[
     return [*start, *(errors(first + i) for i in range(rng.choice([2, 3])))], action
 
 
+# (name, value maker) of the other readouts on an About page. Two of them are decoy versions.
+_ABOUT_READOUTS: Tuple[Tuple[str, Callable[[random.Random], str]], ...] = (
+    ("设备型号", lambda r: f"TestPhone {r.randint(5, 29)}"),
+    ("运行内存", lambda r: f"{r.choice([6, 8, 12, 16])}.0+{r.choice([2, 4, 6, 8])}.0 GB"),
+    ("存储空间", lambda r: f"{r.randint(20, 480)}.{r.randint(0, 9)}GB/512GB"),
+    ("电池容量", lambda r: f"{r.randint(38, 65) * 100}mAh"),
+    ("Android版本", lambda r: str(r.randint(12, 17))),
+    ("内核版本", lambda r: f"{r.choice([5, 6])}.{r.randint(1, 15)}.{r.randint(10, 199)}"),
+    ("屏幕分辨率", lambda r: r.choice(["2400 x 1080", "3200 x 1440", "2712 x 1220"])),
+)
+_RESULT_TITLES = {
+    "train": ("{t}入门讲解", "{t}实测对比", "{t}避坑指南", "三分钟看懂{t}", "{t}完整流程"),
+    "val": ("{t}经验分享", "新手必看{t}", "{t}细节拆解", "一次讲透{t}"),
+}
+_RESULT_AUTHORS = {"train": ("作者甲", "极客小站", "数码观察"), "val": ("作者乙", "生活实验室", "慢慢研究")}
+
+
+def _about_screen(
+    rng: random.Random, is_train: bool, show_version: bool,
+) -> Tuple[List[Dict[str, Any]], List[Tuple[str, str, Tuple[str, ...]]]]:
+    """An About page and its readouts as (name, value, labels that must be in the prompt).
+
+    Readouts are single rows (`OS版本/3.0.310.0`), a two-column grid of names above values, or cards
+    with the value above its name. The OS version comes first when it is shown.
+    """
+    major = rng.randint(1, 3) if is_train else rng.randint(4, 6)
+    version = f"{major}.{rng.randint(0, 9)}.{rng.randint(1, 399)}.{rng.randint(0, 9)}"
+    os_name = rng.choice(["OS版本", "系统版本"] if is_train else ["OS版本", "系统版本号"])
+    others = [(name, make(rng)) for name, make in rng.sample(_ABOUT_READOUTS, rng.randint(3, 5))]
+    readouts = ([(os_name, version)] if show_version else []) + others
+    shown = readouts[:]
+    rng.shuffle(shown)
+    layout = rng.choice(["rows", "grid", "value_above"])
+    text = "android.widget.TextView"
+    specs: List[Dict[str, Any]] = [
+        {"cls": text, "text": rng.choice(["我的设备", "关于手机"]), "bounds": (150, 120, 600, 210)},
+        {"cls": "android.widget.ImageButton", "desc": "返回", "clickable": True, "bounds": (20, 110, 130, 220)},
+    ]
+    need: Dict[str, Tuple[str, ...]] = {}
+    y = 300
+    if layout == "rows":
+        sep = rng.choice(["/", "：", " "])
+        for name, value in shown:
+            # A build suffix is cut off on screen, as on the real page.
+            tail = ".0.WMBCNXM" if name == os_name and rng.random() < 0.4 else ""
+            specs.append({"cls": "android.widget.LinearLayout", "text": f"{name}{sep}{value}{tail}",
+                          "clickable": rng.random() < 0.6, "bounds": (0, y, 1080, y + 130)})
+            need[name] = ()
+            y += 140
+    elif layout == "grid":
+        for i in range(0, len(shown), 2):
+            for part in (0, 1):
+                specs += [{"cls": text, "text": pair[part], "bounds": (40 + 540 * c, y, 520 + 540 * c, y + 60)}
+                          for c, pair in enumerate(shown[i:i + 2])]
+                y += 80
+            y += 40
+    else:
+        for i, (name, value) in enumerate(shown):
+            x, top = 40 + 540 * (i % 2), y + 220 * (i // 2)
+            specs.append({"cls": "android.widget.LinearLayout", "bounds": (x, top, x + 480, top + 180), "children": [
+                {"cls": text, "text": value, "bounds": (x + 10, top + 10, x + 470, top + 80)},
+                {"cls": text, "text": name, "bounds": (x + 10, top + 90, x + 470, top + 150)}]})
+        y += 220 * ((len(shown) + 1) // 2)
+    for label in rng.sample(["查看全部参数", "恢复出厂设置", "备份与恢复", "认证标志", "法律信息"], rng.randint(1, 3)):
+        specs.append({"cls": rng.choice(_CLICK_CLASSES), "text": label, "clickable": True, "bounds": (0, y, 1080, y + 130)})
+        y += 140
+    return specs, [(name, value, need.get(name, (name, value))) for name, value in readouts]
+
+
+def _readout_answer(name: str, value: str, labels: Tuple[str, ...]) -> Callable[[Sequence[IndexedElement]], Optional[Dict[str, Any]]]:
+    """`done` with the value, if the prompt really shows it. One-row readouts are read like real ones."""
+    def resolve(kept: Sequence[IndexedElement]) -> Optional[Dict[str, Any]]:
+        if labels:
+            seen, visible = {e.label for e in kept}, value
+            if not set(labels) <= seen:
+                return None
+        else:
+            visible = next((v for n, v, _ in _find_specs(kept) if n == name), "")
+        return {"action": "done", "result": f"{name} {visible}"} if visible else None
+    return resolve
+
+
+def _results_screen(
+    rng: random.Random, split: str, topic: str, others: Sequence[str], has_match: bool,
+) -> Tuple[List[Dict[str, Any]], str]:
+    """A search results page and the title of its one matching card ("" if there is none)."""
+    titles, authors = _RESULT_TITLES[split], _RESULT_AUTHORS[split]
+    grid = rng.random() < 0.6
+    count = rng.choice([4, 6]) if grid else rng.randint(4, 6)
+    shown = [rng.choice(titles).format(t=t) for t in rng.sample(list(others), count)]
+    match = rng.choice(titles).format(t=topic) if has_match else ""
+    if has_match:
+        shown[rng.choice([0, 0, 1, 1, 2, 3])] = match  # mostly where the prompt still has room
+    text, button = "android.widget.TextView", "android.widget.Button"
+    specs: List[Dict[str, Any]] = [
+        {"cls": "android.widget.EditText", "text": topic, "hint": "搜索", "clickable": True, "editable": True,
+         "focused": rng.random() < 0.3, "bounds": (120, 120, 860, 230)}]
+    if rng.random() < 0.6:
+        specs.append({"cls": "android.widget.ImageButton", "desc": "返回", "clickable": True, "bounds": (10, 120, 110, 230)})
+    if rng.random() < 0.6:
+        specs.append({"cls": button, "text": "搜索", "clickable": True, "bounds": (880, 120, 1070, 230)})
+    tabs = ["综合", *rng.sample(["视频", "笔记", "用户", "商品", "直播", "图文"], rng.randint(2, 5))]
+    chosen = rng.randrange(2)
+    specs += [{"cls": rng.choice([text, button]), "text": t, "clickable": True, "selected": i == chosen,
+               "bounds": (175 * i, 245, 175 * i + 165, 365)} for i, t in enumerate(tabs)]
+    if rng.random() < 0.6:
+        chips = rng.sample(["最新", "推荐", "主题词", "半年内", "未看过", "最多点赞"], rng.randint(3, 5))
+        specs.append({"cls": "androidx.recyclerview.widget.RecyclerView", "scrollable": True, "bounds": (0, 377, 1080, 509),
+                      "children": [{"cls": text, "text": t, "clickable": True, "bounds": (210 * i, 390, 210 * i + 200, 496)}
+                                   for i, t in enumerate(chips)]})
+    cards = []
+    for i, title in enumerate(shown):
+        if grid:
+            x, y, w, h = 11 + 534 * (i % 2), 520 + 620 * (i // 2), 524, 600
+        else:
+            x, y, w, h = 0, 520 + 320 * i, 1080, 305
+        inner = [{"cls": text, "text": title, "bounds": (x + 10, y + 20, x + w - 10, y + 90)},
+                 {"cls": text, "text": rng.choice(authors), "bounds": (x + 10, y + 100, x + w // 2, y + 160)}]
+        if rng.random() < 0.3:
+            inner.append({"cls": button, "text": f"{rng.randint(11, 999)}赞", "clickable": True,
+                          "bounds": (x + w // 2, y + 170, x + w - 10, y + 240)})
+        cards.append({"cls": "android.widget.LinearLayout", "clickable": True, "bounds": (x, y, x + w, y + h), "children": inner})
+    specs.append({"cls": "androidx.recyclerview.widget.RecyclerView", "scrollable": True, "bounds": (0, 509, 1080, 2400),
+                  "children": cards})
+    return specs, match
+
+
 def generate_chinese_domestic_samples(
     *,
     split: str,
@@ -1201,6 +1347,7 @@ def generate_chinese_domestic_samples(
     seed: int = 20261226,
     prompt_mode: str = "v2",
     history_vocab: str = "v2",
+    history_steps: int = HISTORY_STEPS,
 ) -> List[Dict[str, Any]]:
     """Generate shortcut-resistant, template-family-disjoint Chinese multi-step trajectories.
 
@@ -1289,6 +1436,7 @@ def generate_chinese_domestic_samples(
             allow_empty_tree=allow_empty_tree,
             prompt_mode=prompt_mode,
             history_vocab=history_vocab,
+            history_steps=history_steps,
         )
         if rec is None:
             return False
@@ -1341,6 +1489,65 @@ def generate_chinese_domestic_samples(
             it["bounds"] = box
             placed.append(it)
         return placed
+
+    # ------------------------------------------------------------------
+    # Families I and R (v3): the last steps that failed in Session C. Emitted before the others, so
+    # that full quotas cannot crowd them out.
+    # ------------------------------------------------------------------
+    if v3_data:
+        zh_total = sum(target_counts.get(a, 0) for a in ACTION_TYPES)
+        pick = "train" if is_train else "val"
+        settings_pkg = "com.android.settings" if is_train else "com.b04va.syspanel"
+        n_about = max(8, min(60, round(zh_total * 0.045)))
+        n_results = max(8, min(120, round(zh_total * 0.09)))
+
+        def _about(i: int) -> bool:
+            show = i % 4 != 3
+            specs, readouts = _about_screen(rng, is_train, show)
+            # Every third page asks for another readout, so that the goal decides which value to report.
+            other = show and i % 3 == 2
+            name, value, labels = readouts[1] if other else readouts[0]
+            history = [
+                _hist(1, {"action": "click", "id": rng.randint(1, 9)}, "changed", target_label="设置"),
+                _hist(2, {"action": "click", "id": rng.randint(1, 9)}, "changed", target_label=rng.choice(["我的设备", "关于手机"]))]
+            return _emit(
+                goal=rng.choice(_REAL_GOALS[pick]["spec" if other else "os_version"]).format(x=name),
+                pkg=settings_pkg, history=history, specs=specs,
+                action_fn=_readout_answer(name, value, labels) if show else lambda k: {"action": "swipe_up"},
+                scenario="zh_about_readout" if show else "zh_about_not_visible",
+                template_family="tf_tr_about_page" if is_train else "tf_val_about_page",
+                ep_id=f"zh_{split}_about{i:04d}", step_id=3)
+
+        def _results(i: int) -> bool:
+            has_match = i % 4 != 3
+            app_name, app_pkg = rng.choice(apps)
+            topic = rng.choice(topics)
+            specs, title = _results_screen(rng, pick, topic, [t for t in topics if t != topic], has_match)
+            opened = [_hist(1, {"action": "click", "id": rng.randint(1, 9)}, "changed", target_label=app_name)] if rng.random() < 0.4 else []
+            n = len(opened)
+            history = [
+                *opened,
+                _hist(n + 1, {"action": "click", "id": rng.randint(1, 9)}, "changed", target_label="搜索"),
+                _hist(n + 2, {"action": "type", "id": 0, "text": topic}, "changed"),
+                _hist(n + 3, {"action": "click", "id": rng.randint(1, 6)}, "changed", target_label=rng.choice(["搜索", topic]))]
+            # Without a match at most one swipe came before: endless swiping is what must not be learned.
+            history += [_hist(len(history) + 1 + j, {"action": "swipe_up"}, "changed")
+                        for j in range(rng.choice([0, 0, 1, 2]) if has_match else rng.choice([0, 0, 1]))]
+            goals = [g.format(x=topic) for g in _REAL_GOALS[pick]["open_result"]] + [
+                f"打开{app_name}，搜索“{topic}”，浏览相关内容并收藏后结束" if is_train
+                else f"启动{app_name}查找“{topic}”相关条目，点进并收藏后结束"]
+            return _emit(
+                goal=rng.choice(goals), pkg=app_pkg, history=history, specs=specs,
+                action_fn=_click_label(title) if has_match else lambda k: {"action": "swipe_up"},
+                scenario="zh_results_open_card" if has_match else "zh_results_no_match",
+                template_family="tf_tr_results_page" if is_train else "tf_val_results_page",
+                ep_id=f"zh_{split}_results{i:04d}", step_id=len(history) + 1)
+
+        for make, wanted in ((_about, n_about), (_results, n_results)):
+            for i in range(wanted):
+                for _ in range(12):  # a target that did not fit the prompt is drawn again
+                    if make(i):
+                        break
 
     max_rounds = 650
     for round_idx in range(max_rounds):
@@ -1940,6 +2147,24 @@ def _screen_kind(pkg: str, scenario: str) -> str:
     return "content"
 
 
+def _search_field_state(
+    elements: Sequence[IndexedElement], scenario: str, height: int,
+) -> Tuple[Optional[IndexedElement], bool, bool]:
+    """(the page's one search box, whether it is empty, whether a query is being typed)."""
+    fields = [
+        e for e in elements if e.editable and not e.node.flag("password") and classify_input(e.node) == "type"
+        and (e.bounds[1] < height * 0.16 or _SEARCH_FIELD.search(
+            " ".join(e.node.attr.get(k, "") for k in ("hint", "content-desc", "text", "resource-id"))))
+    ]
+    field = fields[0] if len(fields) == 1 else None
+    text = (field.node.attr.get("text") or "").strip() if field else ""
+    # Some apps report the hint as the text, so a sanitized empty box can also read "[redacted]".
+    empty = bool(field) and (not text or text == (field.node.attr.get("hint") or "").strip() or "empty" in scenario.lower())
+    typing = bool(field) and not empty and "result" not in scenario.lower() and (
+        field.node.flag("focused") or re.search(r"typed|filled|suggest", scenario, re.IGNORECASE) is not None)
+    return field, empty, typing
+
+
 def _derive_real_pairs(
     row: Dict[str, Any], xml_nodes: Callable[[], List[Node]], pkg: str, split: str,
     width: int, height: int, history_vocab: str,
@@ -2018,17 +2243,7 @@ def _derive_real_pairs(
         except RelocateError:
             return False
 
-    fields = [
-        e for e in elements if e.editable and not e.node.flag("password") and classify_input(e.node) == "type"
-        and (e.bounds[1] < height * 0.16 or _SEARCH_FIELD.search(
-            " ".join(e.node.attr.get(k, "") for k in ("hint", "content-desc", "text", "resource-id"))))
-    ]
-    field = fields[0] if len(fields) == 1 else None
-    text = (field.node.attr.get("text") or "").strip() if field else ""
-    # Some apps report the hint as the text, so a sanitized empty box can also read "[redacted]".
-    empty = bool(field) and (not text or text == (field.node.attr.get("hint") or "").strip() or "empty" in scenario.lower())
-    typing = bool(field) and not empty and "result" not in scenario.lower() and (
-        field.node.flag("focused") or re.search(r"typed|filled|suggest", scenario, re.IGNORECASE) is not None)
+    field, empty, typing = _search_field_state(elements, scenario, height)
 
     def with_field_text(value: str) -> Tuple[List[IndexedElement], Dict[int, int]]:
         """The same screen with the box showing `value`, as the planner would see it unsanitized."""
@@ -2194,11 +2409,26 @@ def _result_cards(
     The snapshot hides what was searched, so the query is taken from the card's own title. A query
     that fits two cards is not used.
     """
+    if not (searched or _looks_like_results(buttons, scenario, height)):
+        return []
+    out = []
+    for card in _content_cards(buttons, width, height):
+        runs = re.findall(r"[\u4e00-\u9fffA-Za-z0-9]+", _PLACEHOLDER_LABEL.sub(" ", card.label))
+        title = max((r for r in runs if len(re.findall(r"[\u4e00-\u9fff]", r)) >= 4), key=len, default="")
+        query = title[:10]
+        if query and sum(query in e.label for e in elements) == 1:
+            out.append((card, query))
+    return out
+
+
+def _looks_like_results(buttons: Sequence[IndexedElement], scenario: str, height: int) -> bool:
     labels = [e.label.strip() for e in buttons if e.bounds[1] < height * 0.25]
     tabs = any(_RESULT_TAB.fullmatch(v) for v in labels) and any(_RESULT_KIND_TAB.fullmatch(v) for v in labels)
-    if not (searched or tabs or re.search(r"search_?result|result_?page", scenario, re.IGNORECASE)):
-        return []
+    return tabs or re.search(r"search_?result|result_?page", scenario, re.IGNORECASE) is not None
 
+
+def _content_cards(buttons: Sequence[IndexedElement], width: int, height: int) -> List[IndexedElement]:
+    """Tall tappable items of the main vertical list."""
     def in_main_list(node: Node) -> bool:
         cur = node.parent
         while cur is not None:
@@ -2208,19 +2438,11 @@ def _result_cards(
             cur = cur.parent
         return False
 
-    cards = [
+    return [
         e for e in buttons
         if height * 0.12 <= e.bounds[3] - e.bounds[1] <= height * 0.6 and e.bounds[2] - e.bounds[0] >= width * 0.35
         and in_main_list(e.node) and classify_click(e.node) == "click"
     ]
-    out = []
-    for card in cards:
-        runs = re.findall(r"[\u4e00-\u9fffA-Za-z0-9]+", _PLACEHOLDER_LABEL.sub(" ", card.label))
-        title = max((r for r in runs if len(re.findall(r"[\u4e00-\u9fff]", r)) >= 4), key=len, default="")
-        query = title[:10]
-        if query and sum(query in e.label for e in elements) == 1:
-            out.append((card, query))
-    return out
 
 
 Spec = Tuple[str, str, Set[int]]
@@ -2285,6 +2507,7 @@ def load_real_desensitized_trees(
     max_prompt_tokens: int = 500,
     prompt_mode: str = "v2",
     history_vocab: str = "v2",
+    history_steps: int = HISTORY_STEPS,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Ingest the device collector's desensitized real-device accessibility trees (`b04_real_tree_v1`).
 
@@ -2305,7 +2528,7 @@ def load_real_desensitized_trees(
     The collector's unannotated snapshots carry a placeholder `back`, which is never used: goals
     and actions are derived from the screen instead, possibly none. See `_derive_real_pairs`.
     """
-    mode = {"prompt_mode": prompt_mode, "history_vocab": history_vocab}
+    mode = {"prompt_mode": prompt_mode, "history_vocab": history_vocab, "history_steps": history_steps}
     seen_derived: Set[str] = set()
     tr_real: List[Dict[str, Any]] = []
     va_real: List[Dict[str, Any]] = []
@@ -2685,6 +2908,7 @@ def build_datasets(
     seed: int = 20261226,
     prompt_mode: str = "v2",
     history_vocab: str = "v2",
+    history_steps: int = HISTORY_STEPS,
     real_train_repeat: int = 1,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Assemble Planner zero-leakage, template-family-disjoint train & val datasets.
@@ -2718,7 +2942,7 @@ def build_datasets(
     ac_tr_q, zh_tr_q = _split_quotas(train_size, has_ac_tr)
     ac_va_q, zh_va_q = _split_quotas(val_size, has_ac_va)
 
-    mode = {"prompt_mode": prompt_mode, "history_vocab": history_vocab}
+    mode = {"prompt_mode": prompt_mode, "history_vocab": history_vocab, "history_steps": history_steps}
     train_rows: List[Dict[str, Any]] = []
     val_rows: List[Dict[str, Any]] = []
 
@@ -2789,6 +3013,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--max-prompt-tokens", type=int, default=500, help="v3 uses 350-400")
     p.add_argument("--prompt-mode", choices=tuple(PROMPT_MODES), default="v2", help="System prompt (v3 uses compact)")
     p.add_argument("--history-vocab", choices=HISTORY_VOCABS, default="v2", help="v3 keeps whole error codes")
+    p.add_argument("--history-steps", type=int, default=HISTORY_STEPS,
+                   help="Newest history entries in each prompt; serve with the same number")
     p.add_argument("--real-train-repeat", type=int, default=1,
                    help="Use each real-device train row N times, on top of --train-size (val is never repeated)")
     p.add_argument("--seed", type=int, default=20261226)
@@ -2805,6 +3031,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         seed=args.seed,
         prompt_mode=args.prompt_mode,
         history_vocab=args.history_vocab,
+        history_steps=args.history_steps,
         real_train_repeat=args.real_train_repeat,
     )
 
@@ -2834,6 +3061,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "real_tree_schema_version": REAL_TREE_SCHEMA_VERSION,
         "prompt_mode": args.prompt_mode,
         "history_vocab": args.history_vocab,
+        "history_steps": args.history_steps,
         "system_prompt_sha256": hashlib.sha256(resolve_system_prompt(args.prompt_mode).encode("utf-8")).hexdigest(),
         "open_source_base": {
             "repo": DEFAULT_AC_REPO,

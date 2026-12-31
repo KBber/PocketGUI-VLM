@@ -41,7 +41,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from eval.eval_b04_planner import is_home_sample, parse_prompt_elements  # noqa: E402
-from scripts.exp_a11y_tree_planner import HISTORY_VOCABS, PROMPT_MODES, estimate_tokens, parse_action, resolve_system_prompt  # noqa: E402
+from scripts.exp_a11y_tree_planner import HISTORY_STEPS, HISTORY_VOCABS, PROMPT_MODES, estimate_tokens, parse_action, resolve_system_prompt  # noqa: E402
 
 os.environ.setdefault("USE_HF", "1")
 os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
@@ -403,6 +403,7 @@ def resolve_contract(args: argparse.Namespace) -> Dict[str, Any]:
         "prompt_mode": getattr(args, "prompt_mode", None) or mode,
         "history_vocab": getattr(args, "history_vocab", None) or vocab,
         "max_prompt_tokens": getattr(args, "max_prompt_tokens", None) or budget,
+        "history_steps": getattr(args, "history_steps", None) or HISTORY_STEPS,
     }
     contract["forbid_home_back"] = contract["history_vocab"] == "v3" if given is None else bool(given)
     return contract
@@ -438,6 +439,7 @@ def _check_split(name: str, path: Path, contract: Dict[str, Any], system_prompt:
             system, user, answer = (m["content"] for m in messages)
             meta = row.get("meta") or {}
             source_vocab = meta.get("history_vocab", "v2")
+            source_steps = meta.get("history_steps", HISTORY_STEPS)
         except (ValueError, KeyError, TypeError, AttributeError):
             bad("not a system/user/assistant row")
             continue
@@ -449,6 +451,8 @@ def _check_split(name: str, path: Path, contract: Dict[str, Any], system_prompt:
             bad(f"history vocab is {source_vocab!r}, not {contract['history_vocab']!r}")
         elif source_vocab == "v3" and _CUT_ERROR_CODE.search(user.split("\n控件:")[0]):
             bad("history has a shortened v2 error code")
+        if source_steps != contract["history_steps"]:
+            bad(f"history keeps {source_steps} steps, not {contract['history_steps']}")
         tokens = estimate_tokens(system + "\n" + user)
         longest = max(longest, tokens)
         longest_row = max(longest_row, tokens + estimate_tokens(answer))
@@ -487,6 +491,7 @@ def _check_manifest(path: Path, contract: Dict[str, Any], system_sha: str, split
     # Manifests from before v3 have no mode fields; they are all v2.
     expected = {"prompt_mode": (manifest.get("prompt_mode", "v2"), contract["prompt_mode"]),
                 "history_vocab": (manifest.get("history_vocab", "v2"), contract["history_vocab"]),
+                "history_steps": (manifest.get("history_steps", HISTORY_STEPS), contract["history_steps"]),
                 "max_prompt_tokens": (manifest.get("max_prompt_tokens", contract["max_prompt_tokens"]),
                                       contract["max_prompt_tokens"]),
                 "system_prompt_sha256": (manifest.get("system_prompt_sha256", system_sha), system_sha)}
@@ -506,6 +511,7 @@ def validate_training_inputs(
     prompt_mode: str = "v2",
     history_vocab: str = "v2",
     max_prompt_tokens: int = 500,
+    history_steps: int = HISTORY_STEPS,
     forbid_home_back: Optional[bool] = None,
     manifest: Optional[Path] = None,
     max_length: int = 640,
@@ -525,6 +531,7 @@ def validate_training_inputs(
     system_prompt = resolve_system_prompt(prompt_mode)
     contract = {
         "prompt_mode": prompt_mode, "history_vocab": history_vocab, "max_prompt_tokens": max_prompt_tokens,
+        "history_steps": history_steps,
         "forbid_home_back": history_vocab == "v3" if forbid_home_back is None else forbid_home_back,
     }
     system_sha = hashlib.sha256(system_prompt.encode("utf-8")).hexdigest()
@@ -639,8 +646,8 @@ def _sft_command(args: argparse.Namespace, config: Dict[str, Any], output_dir: P
 
 # Saved in each run folder, so that a checkpoint exported later keeps its real training settings.
 TRAIN_CONFIG_NAME = "planner_train_config.json"
-_MUST_MATCH = ("base_model", "prompt_mode", "history_vocab", "max_prompt_tokens", "system_prompt_sha256",
-               "train_sha256", "val_sha256")
+_MUST_MATCH = ("base_model", "prompt_mode", "history_vocab", "max_prompt_tokens", "history_steps",
+               "system_prompt_sha256", "train_sha256", "val_sha256")
 
 
 def recorded_training_config(ckpt_dir: Path, current: Dict[str, Any]) -> Tuple[Dict[str, Any], str]:
@@ -650,7 +657,7 @@ def recorded_training_config(ckpt_dir: Path, current: Dict[str, Any]) -> Tuple[D
         print(f"WARNING: no {TRAIN_CONFIG_NAME} next to {ckpt_dir}; recording the command line settings, "
               "which may not be the ones it was trained with.", file=sys.stderr)
         return current, "command_line_unverified"
-    recorded = json.loads(path.read_text(encoding="utf-8"))
+    recorded = {"history_steps": HISTORY_STEPS, **json.loads(path.read_text(encoding="utf-8"))}
     differs = [k for k in _MUST_MATCH if recorded.get(k) != current.get(k)]
     if differs:
         raise ValueError(f"{ckpt_dir} was trained with a different {', '.join(differs)} than this export was given")
@@ -737,7 +744,7 @@ def build_plan(args: argparse.Namespace) -> Dict[str, object]:
         "epochs": config["epochs"],
         "save_total_limit": config["save_total_limit"],
         "expected_checkpoints": schedule["expected_checkpoints"],
-        **{k: config[k] for k in ("prompt_mode", "history_vocab", "max_prompt_tokens", "system_prompt_sha256",
+        **{k: config[k] for k in ("prompt_mode", "history_vocab", "max_prompt_tokens", "history_steps", "system_prompt_sha256",
                                   "manifest_sha256", "seed", "lr_scheduler_type", "lora_dropout", "weight_decay")},
         "training_config": config,
         "input_check": {k: check[k] for k in ("ok", "errors", "warnings")},
@@ -779,6 +786,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                    help="System prompt the data must have (default: from --version-tag, v3 uses compact)")
     p.add_argument("--history-vocab", choices=HISTORY_VOCABS, default=None, help="Default: from --version-tag")
     p.add_argument("--max-prompt-tokens", type=int, default=None, help="Default: 400 for v3, 350 for v3.1 and later, otherwise 500")
+    p.add_argument("--history-steps", type=int, default=HISTORY_STEPS, help="History entries per prompt in the data")
     p.add_argument("--manifest", type=Path, default=None,
                    help="Builder manifest to verify (default: the one next to --train-data, if any)")
     p.add_argument("--forbid-home-back", action=argparse.BooleanOptionalAction, default=None,
@@ -923,7 +931,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "model_size": args.model_size,
         "base_model": base_model,
         "epochs": config["epochs"],
-        **{k: config.get(k) for k in ("prompt_mode", "history_vocab", "max_prompt_tokens", "system_prompt_sha256",
+        **{k: config.get(k) for k in ("prompt_mode", "history_vocab", "max_prompt_tokens", "history_steps", "system_prompt_sha256",
                                       "manifest_sha256", "seed", "lr_scheduler_type", "lora_dropout", "weight_decay")},
         "training_config": config,
         "training_config_source": provenance_source,
