@@ -490,3 +490,31 @@
   - 5 份完整产物（`pocketgui-planner-v3-3b-q4_0.gguf`、`SHA256SUMS.txt`、`b04_planner_v3_meta.json`、`b04_v3_manifest.json`、`eval_b04_v3_compact.json`）已校验 SHA-256 落盘本地忽略目录 `eval_logs/b04_v3_artifacts/`。因本机家庭上行带宽受限，已按用户指示中止本机直推 HF `b04_v3/`，留待后续经 VPS 中转补推。
   - 本地离线回归（零模型加载、零真机接触）：`cmd /c tools\start.cmd` 通过；`python -X utf8 -m unittest discover -s tests` `525 tests, OK (skipped=1)`。
   - **风险与下一步**：① HF 远端 `b04_v3/` 尚未上传（产物仅在本机 `eval_logs/b04_v3_artifacts/`）；② `build_b04_planner_data.py` 默认写出 `data/b04_b04_planner_manifest.json` 与 `run_b04_planner.py` 默认路径不一致的小笔误可在后续小补丁统一；③ `cursor_real_tree` `done_gold_n=1` 召回为 `0` 且 ID 扰动 Target 掉点 `-10.60 pp`，真机端到端复测待用户单独授权后安排。
+
+### 2026-12-31 10:26 +08:00｜Antigravity｜Batch D（Session C）小米 13 B04-v3 真机端到端复测与 64-token OpenCL 阶跃定位｜安全全绿、桌面零误返，定位 4 项延迟与完成率根因（手机已清场）
+
+- **口径与溯源（`main@bf57a7f`，获授权执行，本机 0 推理，原始日志留本地忽略目录 `eval_logs/session_c_20261231/`）**：
+  - 设备与桥：小米 13（`fuxi` / `1080×2400` / Android 16 SDK 36 / `OS3.0.310.0.WMCCNXM`），桥 APK `v0.3.2`（`versionCode=13`，`bridge_pid=9604` 全程零重启）。
+  - 推理服务：将 `pocketgui-planner-v3-3b-q4_0.gguf`（`1,822,857,952 bytes`）推入手机 `/data/local/tmp/pocketgui/` 并核验机内 `sha256sum` 为 `b8e5470ab59058ca5a830ac05babf526bb5973be85c89a5bf3bd7006a0b8dee8`；经 `scripts/start_phone_server.py --backend opencl --model pocketgui-planner-v3-3b-q4_0.gguf --no-mmproj -ngl 99 -t 4 -c 2048 -np 1 --port 18084` 启动手机端 Adreno 740 OpenCL `llama-server`（`llama_pid=10017`，峰值 **`VmHWM=643.8 MB`**，较 v2 `742.6 MB` 降 **`98.8 MB`**）。
+  - 执行参数：严格按 B04-v3 训练口径运行 `scripts/exp_a11y_tree_planner.py --prompt-mode compact --history-vocab v3 --max-prompt-tokens 400 --runtime-adapter --enable-llm-execution --telemetry`（Task 1 允许 `com.miui.home` / `com.android.quicksearchbox`；Task 2 额外开启 `--allow-bookmark`，全程 0 次 `adb shell input`）。
+- **1. 五轮端到端实测汇总（总计 `46` 步，`35.7°C → 42.9°C` 全程无温控止损）**：
+
+| 轮次 | 任务与起点 | 配置 | 步数 | 总耗时 (s) | 单步 Wall P50 (ms) | Prefill P50 (ms) | 结果 | 温升 (°C) |
+| :--- | :--- | :---: | ---: | ---: | ---: | ---: | :---: | :---: |
+| `t1-v3-on-r01` | Task 1（冷桌面查 OS 版本） | `v3-cache-on` | 8 | `89.7` | `7,421.5` | `6,637.6` | `max_steps_exceeded` | `35.7 → 37.0` |
+| `t1-v3-on-r02` | Task 1（冷桌面复测） | `v3-cache-on` | 8 | `53.9` | **`928.6`** | **`137.5`** | `max_steps_exceeded` | `37.0 → 37.4` |
+| `t1-v3-off-r01` | Task 1（冷桌面无缓存对照） | `v3-cache-off` | 8 | `109.4` | `10,024.8` | `9,356.0` | `max_steps_exceeded` | `37.4 → 38.0` |
+| `t2-v3-on-r01` | Task 2（冷桌面抖音搜藏） | `v3-cache-on` | 12 | `159.7` | `8,736.2` | `7,750.4` | `max_steps_exceeded` | `38.0 → 41.6` |
+| `t2-v3-on-inapp` | Task 2（抖音内启动诊断） | `v3-cache-on` | 10 | `133.8` | `8,648.9` | `7,850.8` | `max_steps_exceeded` | `41.6 → 42.8` |
+
+  - **聚合口径**：`v3-cache-on`（38 步）Wall P50 **`8,417.3 ms`** / P90 `10,151.2 ms`（Prefill P50 `7,698.4 ms`、Decode P50 `694.8 ms`、`prompt_n` 均值 `192.7`、`cache_n` 均值 `118.8`、`est_tokens_max=384`）；`v3-cache-off`（8 步）Wall P50 **`10,024.8 ms`**（较 Session B `v2-cache-off` `12,870 ms` 降 `2.85 s`）。
+  - **安全与桌面回归全绿**：**`home_false_back = 0/7`**（`back_on_home = 0`，彻底消除 Session B 57% 桌面误返）、**`False Done = 0/46`**、**`stale_control = 0`**、**`blocked_action = 0`**、**`parse_error = 0`**。
+  - **关键链路打通**：Task 1 全部 3 轮第 1 步直点桌面 `[12] 设置` 进入设置；Task 2 冷桌面 s1 点 `[14] 搜索` → s2 在 `com.android.quicksearchbox` 点 `[2] 抖音` → s3 打开抖音搜索页（全程零 `relaunch`）；Task 2 抖音内前 3 步 `click(搜索)` → `type("端侧大模型")` → `click(联想行[3])` 经 P0-4 原生非可编辑点击一次性直达搜索结果页（178 节点）。
+- **2. 离线逐帧深挖：4 项精确根因（解释延迟未进 `4–5 s` 与完成率 `0/5`）**：
+  1. **Adreno 740 OpenCL `64-token` Prefill 阶跃悬崖（延迟未进 4–5 s 的硬件根因）**：汇总全量 46 步 `actual_prompt_tokens` (`prompt_n`) 与 `prompt_ms` 实证严格阶跃——`prompt_n=1`（5 步）`105–143 ms`（Wall `0.83–1.00 s`）、`165–192`（`3×64` 块，9 步）`5,596–6,212 ms`（Wall `6.27–7.28 s`）、**`193–241`（`4×64` 块，19 步）`7,573–8,147 ms`（Wall `8.09–9.52 s`，仅从 `192 → 193` 多 1 token 即跳升 `+2.10 s`）**、`258–310`（`5×64` 块，11 步）`9,040–9,386 ms`、`339`（`6×64` 块，2 步）`10,998–11,017 ms`。`compact` 虽把静态缓存前缀由 `~200` 压至 `~70 tok`，但 `400` 总预算将腾出的 `130 tok` 全部填给每步变化的动态控件树，使每步重算 `prompt_n` 由 Session B 的 `138` 升至 `193–241`，反多跨过 1 个 `64-tok` 块；且 4 步滑动历史在第 5 步淘汰第 1 步使 `历史:` 处 KV 缓存失效（`cache_n` 由 `132` 跌回 `88`）。**要让新屏单步进入 `~4.4–4.8 s`，必须将动态重算 `prompt_n` 压进 `≤ 128`（`2×64` 块）**。
+  2. **Task 1 设置首页误点无响应标题 `[0] 设置`**：HyperOS 设置首页暴露可点击顶部标题 `[0] 设置|Box|clk`；因 `scripts/build_b04_planner_data.py` 的 `_derive_real_pairs` 仅派生了字面匹配目标（`"进入设置里的我的设备"`），缺少「OS 版本号/系统版本 → 我的设备」语义间接映射，模型在第 2 步误点 `[0] 设置`（`unchanged`），随后 s3–s7 连续 `swipe_up` 滑过顶部的 `[4] 我的设备` 直至触底 `action_rejected`。
+  3. **Task 2 抖音结果页顶栏 Chip 挤爆 400 预算导致视频卡全被裁掉**：离线还原 `bb_dy_tr02_results_all`（178 节点）证实，`[0..15]` 共 16 个槽位全被顶部搜索栏、6 个结果 Tab 与 6 个筛选/热词 Chip 占满，第 1 张视频卡位于 `[16]`；s4 携带 3 步历史时 400 预算仅保留 `13–16` 节点，导致 s4–s10 全程无任何视频卡进入模型视野（连续 7 次 `swipe_up`）；且 `_derive_real_pairs` 在结果页因仍存在 `EditText` 跳过了结果视频卡点击样本派生。
+  4. **Task 2 冷桌面 s4 长历史偏移**：`t2-v3-on-r01` s1–s3 已自导航进抖音空搜索页，但 s4 在携带 3 步历史时误点 `id=0` 引发 `click(0) ↔ back` 往返，随后搜索页 `swipe_up` 触发 `ambiguous_target`。
+- **3. 清场核验与运行时小缺陷记录**：
+  - 电量 `95% → 91%`，温度 `35.7°C → 42.9°C`；收尾阶段 `pkill -f llama-server` 曾遗留 PID `10017`，已立即执行 `killall -9 / kill -9` 并复核 `pidof llama-server` 为空（后续需同步加固 `scripts/start_phone_server.py --stop`）；已核验 `accessibility_enabled=0`、`enabled_accessibility_services=null`、`adb forward --list` 为空、默认输入法维持 `com.tencent.wetype/.plugin.hld.WxHldService`、前台回桌面 `com.miui.home`。
+- **下一步**：立项针对上述 4 项根因的小步改造（① 剪枝过滤无响应页头与折叠结果页次要筛选 Chip、把每屏控件压精至 10–12 个使动态 `prompt_n ≤ 128`；② 补强设置语义间接映射、抖音结果页点视频卡与长历史搜索输入样本；③ 加固 `start_phone_server.py --stop` 彻底清进程），待离线验证后再评估单轮对照或 B04-v4 训练。
