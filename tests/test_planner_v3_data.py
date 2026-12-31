@@ -3,6 +3,7 @@ import contextlib
 import hashlib
 import io
 import json
+import re
 import tempfile
 import unittest
 import unittest.mock
@@ -10,6 +11,7 @@ from pathlib import Path
 from xml.sax.saxutils import quoteattr
 
 from scripts import build_b04_planner_data as bd
+from eval import compare_prompt_budgets as cb
 import test_runtime_adapter_integration as rt
 from eval import eval_b04_planner as ev
 from scripts import exp_a11y_tree_planner as pf
@@ -384,6 +386,124 @@ class SessionCTest(TempCase):
 
     def test_manifest_name(self):
         self.assertEqual(("data", "b04_planner_manifest.json"), bd.DEFAULT_MANIFEST_OUT.parts[-2:])
+
+
+class SyntheticSessionCTest(TempCase):
+    NEW = ("zh_about_readout", "zh_about_not_visible", "zh_results_open_card", "zh_results_no_match")
+
+    @classmethod
+    def setUpClass(cls):
+        cls.builds = {}
+        for budget, steps in ((350, 3), (400, 5)):
+            mode = {**V3, "max_prompt_tokens": budget, "history_steps": steps}
+            cls.builds[budget, steps] = bd.build_datasets(
+                train_parquet=None, val_parquet=None, train_size=2000, val_size=150, **mode)
+
+    def family(self, rows, *scenarios):
+        return [r for r in rows if r["meta"]["scenario"] in scenarios]
+
+    def test_sizes_and_gates(self):
+        for (budget, steps), (train, val) in self.builds.items():
+            with self.subTest(budget):
+                self.assertEqual([], bd.verify_gates(
+                    train, val, min_train=1, expected_val=150, max_prompt_tokens=budget)["errors"])
+                for rows, about, results in ((train, 50, 100), (val, 8, 8)):
+                    self.assertGreaterEqual(len(self.family(rows, *self.NEW[:2])), about)
+                    self.assertGreaterEqual(len(self.family(rows, *self.NEW[2:])), results)
+                    self.assertTrue(all(self.family(rows, s) for s in self.NEW))
+                    for r in rows:
+                        history = prompt(r).splitlines()[2]
+                        self.assertLessEqual(len(re.findall(r"(?:^历史:|; )\d+:", history)), steps)
+
+    def test_splits_share_nothing(self):
+        for train, val in self.builds.values():
+            a, b = (self.family(rows, *self.NEW) for rows in (train, val))
+            for part in (lambda r: prompt(r).splitlines()[0], lambda r: prompt(r).splitlines()[1],
+                         lambda r: r["meta"]["template_family"], lambda r: action(r).get("result", id(r))):
+                self.assertFalse({part(r) for r in a} & {part(r) for r in b})
+            goals = [sorted({prompt(r).splitlines()[0][3:] for r in rows}) for rows in (a, b)]
+            self.assertEqual(0, bd.count_near_duplicate_goals(*goals, threshold=0.85)[0])
+
+    def test_answers_match_the_screen(self):
+        for train, val in self.builds.values():
+            for r in self.family([*train, *val], *self.NEW):
+                scenario, text, act = r["meta"]["scenario"], prompt(r), action(r)
+                controls = text.split("控件:")[1]
+                if scenario == "zh_about_readout":
+                    name, value = act["result"].split(" ", 1)
+                    self.assertEqual("done", act["action"])
+                    self.assertIn(name, controls)
+                    self.assertIn(value, controls)
+                    self.assertRegex(text.splitlines()[0], "系统版本|OS 版本|" + name)
+                elif scenario == "zh_about_not_visible":
+                    self.assertEqual("swipe_up", act["action"])
+                    self.assertNotRegex(controls, "OS版本|系统版本")
+                else:
+                    topic = re.search(r"“(.+?)”", text.splitlines()[0]).group(1)
+                    cards = [line for line in controls.splitlines() if line.endswith("|Box|clk") and topic in line]
+                    if scenario == "zh_results_open_card":
+                        self.assertEqual([target_line(r)], cards)
+                    else:
+                        self.assertEqual(("swipe_up", []), (act["action"], cards))
+
+    def test_matching_card_moves(self):
+        train = self.builds[350, 3][0]
+        ids = {action(r)["id"] for r in self.family(train, "zh_results_open_card")}
+        self.assertGreaterEqual(len(ids), 4)
+
+    def test_history_steps(self):
+        with self.assertRaises(ValueError):
+            pf.build_planner_prompt("x", VIDEO, [], [], 400, history_steps=0)
+        lines = [f"{i}:swipe_up->changed" for i in range(1, 8)]
+        default = pf.build_planner_prompt("x", VIDEO, lines, [], 400)[0]
+        self.assertIn("历史:3:", default)
+        self.assertIn("历史:5:", pf.build_planner_prompt("x", VIDEO, lines, [], 400, history_steps=3)[0])
+        (short, _), (full, _) = self.builds[350, 3], self.builds[400, 5]
+        self.assertEqual({3}, {r["meta"].get("history_steps") for r in short})
+        self.assertEqual({None}, {r["meta"].get("history_steps") for r in full})  # 5 is not written, as before
+
+
+class CompareBudgetsTest(TempCase):
+    def run_cli(self, *rows, argv=()):
+        out, report = io.StringIO(), self.tmp / "report.json"
+        with contextlib.redirect_stdout(out):
+            code = cb.main([str(self.write(rows)), "--out", str(report), *argv])
+        return code, out.getvalue(), json.loads(report.read_text(encoding="utf-8"))
+
+    def test_recommends_the_cheapest_pair_that_keeps_everything(self):
+        code, text, report = self.run_cli(
+            snapshot("search_results", VIDEO, RESULTS["train"]), snapshot("settings_home", SETTINGS, SETTINGS_HOME),
+            snapshot("feed", *SCREENS["feed"]))
+        self.assertEqual((0, 3, 9), (code, report["screens"], len(report["configs"])))
+        best = report["recommended"]
+        passing = [r for r in report["configs"] if r["ok"]]
+        self.assertEqual(min(r["after_goal_mean"] for r in passing), next(
+            r["after_goal_mean"] for r in passing if (r["budget"], r["history_steps"]) == tuple(best.values())))
+        self.assertIn(f"--max-prompt-tokens {best['budget']} --history-steps {best['history_steps']}", text)
+        self.assertTrue(all(r["tokens_max"] <= r["budget"] for r in report["configs"]))
+
+    def test_no_screen_text_in_the_output(self):
+        _, text, report = self.run_cli(snapshot("search_results", VIDEO, RESULTS["train"]), argv=["--budgets", "200", "400"])
+        for private in ("手机本地", "作者甲", VIDEO, "train_search_results"):
+            self.assertNotIn(private, text + json.dumps(report, ensure_ascii=False))
+
+    def test_a_lost_card_or_control_fails_the_pair(self):
+        _, _, report = self.run_cli(snapshot("search_results", VIDEO, RESULTS["train"]),
+                                    argv=["--budgets", "210", "400", "--history-steps", "5"])
+        self.assertEqual({400: True, 210: False}, {r["budget"]: r["ok"] for r in report["configs"]})
+
+    def test_no_results_screen_means_no_recommendation(self):
+        code, text, report = self.run_cli(snapshot("feed", *SCREENS["feed"]))
+        self.assertEqual((1, None), (code, report["recommended"]))
+        self.assertIn("no results screen", text)
+
+    def test_results_page_known_only_by_its_filled_box(self):
+        page = results(["手机本地推理入门", "量化模型实测对比"], tabs=())
+        self.assertEqual({"results": 1}, self.run_cli(snapshot("page_4", VIDEO, page))[2]["screen_kinds"])
+
+    def test_unsanitized_records_are_refused(self):
+        with self.assertRaisesRegex(ValueError, "not a sanitized"):
+            self.run_cli({**snapshot("feed", *SCREENS["feed"]), "sanitized": False})
 
 
 class FullBuildTest(TempCase):

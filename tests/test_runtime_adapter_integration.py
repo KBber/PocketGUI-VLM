@@ -576,6 +576,18 @@ class RecoveryAndHistoryTests(AdapterCase):
                 self.assertIn(first, prompt)
                 self.assertIn(second, prompt)
 
+
+    def test_history_steps_limit_the_prompt(self):
+        self.start(screen(node("首页推荐", y=300), field(hint="", rid="")))
+        for kw, first in (({}, "历史:1:"), ({"history_steps": 2}, "历史:2:")):
+            with self.subTest(kw):
+                self.start(self.phone.xml)
+                report = self.loop(*['{"action":"type","id":0,"text":"推理"}'] * 4, **kw)
+                self.assertEqual(kw.get("history_steps", 5), report["history_steps"])
+                self.assertIn(first, self.chat.call_args.kwargs["messages"][1]["content"])
+        with self.assertRaises(ValueError):
+            self.loop("{}", history_steps=0)
+
     def test_every_v2_error_is_a_trained_string(self):
         trained = {"stale_control", "ambiguous_target", "done_rejected:em…"}
         codes = [*pf.HISTORY_ERROR_V2, "wrong_app:com.x", "done_rejected:save_not_verified", "TimeoutError", ""]

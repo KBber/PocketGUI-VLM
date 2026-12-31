@@ -143,6 +143,16 @@ class InputGateTest(TempCase):
         self.manifest().write_text("[]", encoding="utf-8")
         self.refused("not a readable manifest")
 
+    def test_history_steps_must_match(self):
+        self.data([row(history_steps=4)], [row(goal="启动日历", history_steps=4)])
+        self.manifest(history_steps=4)
+        self.refused("history keeps 4 steps, not 5")
+        self.assertTrue(self.check(history_steps=4)["ok"])
+        self.data()  # rows without the field were built with 5
+        self.manifest()
+        self.assertTrue(self.check()["ok"])
+        self.refused("history keeps 5 steps, not 4", history_steps=4)
+
     def test_manifest_lookup(self):
         self.data()
         short = self.manifest("planner_manifest.json", gates=False)

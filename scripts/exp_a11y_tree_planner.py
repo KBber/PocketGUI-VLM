@@ -682,6 +682,10 @@ def select_budgeted_elements(
     return [replace(el, idx=i) for i, el in enumerate(chosen)]
 
 
+# Newest history entries shown to the planner. Every planner so far was trained with this many.
+HISTORY_STEPS = 5
+
+
 def build_planner_prompt(
     goal: str,
     pkg: str,
@@ -690,13 +694,16 @@ def build_planner_prompt(
     max_prompt_tokens: int = 500,
     *,
     system_prompt: str = PLANNER_SYSTEM_PROMPT,
+    history_steps: int = HISTORY_STEPS,
 ) -> Tuple[str, List[IndexedElement]]:
     """Build coordinate-free user prompt strictly bounded within `max_prompt_tokens`.
 
     Prefix ordering keeps `system_prompt` + `目标:...` completely static across steps
     in a session so KV-cache prefix reuse (`cache_prompt=True`) can skip re-prefilling it.
     """
-    hist_str = "; ".join(history[-5:]) if history else "无"
+    if history_steps < 1:
+        raise ValueError(f"history_steps must be at least 1, got {history_steps}")
+    hist_str = "; ".join(history[-history_steps:]) if history else "无"
     header = (
         f"目标:{goal}\n"
         f"包:{pkg or '?'}\n"
@@ -718,6 +725,7 @@ def build_planner_messages(
     max_prompt_tokens: int = 500,
     *,
     system_prompt: str = PLANNER_SYSTEM_PROMPT,
+    history_steps: int = HISTORY_STEPS,
 ) -> Tuple[List[Dict[str, str]], List[IndexedElement]]:
     """Canonical `[system, user]` message list shared identically between live inference and B04 SFT."""
     user_prompt, kept_elems = build_planner_prompt(
@@ -727,6 +735,7 @@ def build_planner_messages(
         elements,
         max_prompt_tokens=max_prompt_tokens,
         system_prompt=system_prompt,
+        history_steps=history_steps,
     )
     messages = [
         {"role": "system", "content": system_prompt},
@@ -1167,6 +1176,7 @@ def run_task_loop(
     c09_adapter: Optional[C09ExecutionAdapter] = None,
     history_vocab: str = "v2",
     prompt_mode: str = "v2",
+    history_steps: int = HISTORY_STEPS,
     run_id: str = "",
     task: str = "",
     config: str = "",
@@ -1177,7 +1187,8 @@ def run_task_loop(
 
     If `c09_adapter` (C09 / a11y_runtime native execution/verification interface maintained by anti) is supplied,
     tree dumping, action execution, and `done` readback verification delegate to it.
-    `history_vocab`, `prompt_mode` and `max_prompt_tokens` must match the planner's training data.
+    `history_vocab`, `prompt_mode`, `history_steps` and `max_prompt_tokens` must match the planner's
+    training data.
     `history_vocab` applies only with an adapter.
 
     `run_id`, `task` and `config` label every step record. `step_log_path` appends each record as
@@ -1186,6 +1197,8 @@ def run_task_loop(
     """
     if history_vocab not in HISTORY_VOCABS:
         raise ValueError(f"Invalid history vocab: {history_vocab!r}")
+    if history_steps < 1:
+        raise ValueError(f"history_steps must be at least 1, got {history_steps}")
     system_prompt = resolve_system_prompt(prompt_mode)
     prepare_step = getattr(c09_adapter, "prepare_step", None)
     note_failure = getattr(c09_adapter, "note_failure", None) or (lambda reason: None)
@@ -1196,6 +1209,7 @@ def run_task_loop(
         f"{backend},history={history_vocab},cache={'on' if cache_prompt else 'off'},"
         f"prompt={max_prompt_tokens},grammar={'on' if use_grammar else 'off'}"
         + ("" if prompt_mode == "v2" else f",mode={prompt_mode}")
+        + ("" if history_steps == HISTORY_STEPS else f",steps={history_steps}")
     )
     error_limit = None if c09_adapter is not None and history_vocab == "v3" else 16
 
@@ -1245,7 +1259,8 @@ def run_task_loop(
         pkg = foreground_package(raw_nodes) or ""
         pruned_all = prune_ui_tree(raw_nodes, width, height, max_nodes=max_nodes)
         messages, elements = build_planner_messages(
-            goal, pkg, history, pruned_all, max_prompt_tokens=max_prompt_tokens, system_prompt=system_prompt
+            goal, pkg, history, pruned_all, max_prompt_tokens=max_prompt_tokens, system_prompt=system_prompt,
+            history_steps=history_steps,
         )
         sig_before = tree_signature(pruned_all, pkg)
         full_text = messages[0]["content"] + "\n" + messages[1]["content"]
@@ -1449,6 +1464,7 @@ def run_task_loop(
         "max_prompt_tokens": max_prompt_tokens,
         "prompt_mode": prompt_mode,
         "history_vocab": history_vocab,
+        "history_steps": history_steps,
         "use_grammar": use_grammar,
         "cache_prompt": cache_prompt,
         "execution_backend": backend,
@@ -1481,6 +1497,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--history-vocab", choices=HISTORY_VOCABS, default="v2", help="Must match the planner's training data")
     p.add_argument("--prompt-mode", choices=tuple(PROMPT_MODES), default="v2",
                    help="System prompt; must match the planner's training data (v3 uses compact)")
+    p.add_argument("--history-steps", type=int, default=HISTORY_STEPS,
+                   help="Newest history entries in the prompt; must match the planner's training data")
     p.add_argument("--run-id", default="", help="Label for this run (default: generated)")
     p.add_argument("--task", default="", help="Short task label for the logs, e.g. task1 (default: the goal)")
     p.add_argument("--config", default="", help="Configuration label for the logs, e.g. v2-cache-on")
@@ -1496,7 +1514,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         pruned_all = prune_ui_tree(raw_nodes, args.width, args.height, max_nodes=args.max_nodes)
         messages, kept = build_planner_messages(
             args.goal, pkg, [], pruned_all, max_prompt_tokens=args.max_prompt_tokens,
-            system_prompt=resolve_system_prompt(args.prompt_mode),
+            system_prompt=resolve_system_prompt(args.prompt_mode), history_steps=args.history_steps,
         )
         full = messages[0]["content"] + "\n" + messages[1]["content"]
         print(
@@ -1544,6 +1562,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         c09_adapter=adapter,
         history_vocab=args.history_vocab,
         prompt_mode=args.prompt_mode,
+        history_steps=args.history_steps,
         run_id=args.run_id,
         task=args.task,
         config=args.config,
