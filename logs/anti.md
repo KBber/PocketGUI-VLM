@@ -1,5 +1,22 @@
 # anti · 无障碍桥工作日志
 
+## 2026-12-30 · Batch B 小米 13 桥 v0.3.2 实机验收与 73 屏脱敏树扩采（无 LLM）
+
+- **基线与清场（`main@e37e468`，含 PR #13 Batch A 修复，获授权执行，全程 0 次模型加载/推理，采集树与报告留本地忽略目录 `eval_logs/batch_b_20261230/`）**：
+  - 设备：小米 13（`fuxi` / `1080×2400` / Android 16 SDK 36 / `OS3.0.310.0.WMCCNXM`），抖音 `41.6.0`，小红书 `9.59.3`。
+  - 桥 APK `v0.3.2`（`versionCode=13`，`33,235 bytes`，SHA-256 `f11ef8d6989163f93ec408a4ca27de50c39893e16ba45cf04ce54689c6971cd7`），Java 主机测试 `ActionIdentityHostTest` 通过（`ok`）；真机连通 `api=36`，全程无重启（`bridge_pid=17599`）。
+  - 强制收尾核对：电量 `97% → 95%`，温度 `38.7°C → 40.4°C`；`accessibility_enabled=0`、`enabled_accessibility_services=null`、`llama-server` PID 为空、`adb forward --list` 为空、默认输入法维持原值，前台已回 `com.miui.home`。
+- **Part 1（P0-1 ~ P0-4 实机回归全通过）**：
+  - **P0-1 既有 Stage 2 树复洗**：`tools/a11y_tree_kit.py --sanitize` 复洗 Stage 2 既有 `15` 屏（`train=11`：`[account_id]=1`、`[location]=2`；`heldout=4`：`[account_id]=1`、`[location]=0`），原 10 位账号 ID 与天气区名残留均归零，`review_issues=0`，`--replay` `11/11` 与 `4/4` 全过。
+  - **P0-2 `relaunch` 等待目标包**：`com.miui.home` 在 `allowed_packages` 时触发 `runtime_adapter._recover("relaunch")`，**3/3** 严格等到 `com.android.settings`（90–95 节点）就绪返回，消除 `package_mismatch`。
+  - **P0-3 抖音主视频流翻页 + 同内容校验**：连续竖滑 **5/5** 通过（全部命中主视频 `ViewPager [0,121,1080,2221]`，未误选顶部 `121 px` `HorizontalScrollView`）；跨视频 `require_same_content` 拒绝 `content_changed` **5/5** 通过。
+  - **P0-4 抖音点击提交搜索（0 次 `adb shell input` / 0 次 `ime_enter`）**：直接点击非可编辑精确联想行（`端侧大模型`）与点击聚焦输入框经 `_suggestion_row` 路由（`端侧视觉模型`）两条路径均走 `kind="click"` 一次性直达搜索结果页（完整呈现 `综合/视频/用户/图文/直播/商品` 6 个 Tab）。*观察*：点击后 0ms 瞬时回读仍报 `verified=False`（因抖音结果页异步加载需约 0.3–1s，2s 后新树即完整就绪），不影响 `ProgressGuard` 3 连阈值，留待后续需要时微调回读缓冲。
+- **Part 2（脱敏真机树扩采、隐私审计与 P1-5 剪枝留存）**：
+  - 按 App + 会话隔离新增 `58` 屏（`train=41`, `heldout=17`），合并复洗后的 Stage 2 `15` 屏共 **`73` 屏**（`combined_real_trees_train.jsonl` `52` 屏：抖音 `22` / 小红书 `13` / 设置 `10` / 桌面 `4` / 浏览器 `2` / 全局搜索 `1`；`combined_real_trees_heldout.jsonl` `21` 屏：抖音 `9` / 小红书 `6` / 设置 `2` / 桌面 `2` / 浏览器 `1` / 全局搜索 `1`），`episode_overlap=[]`、`template_family_overlap=[]`，`--replay` `52/52` & `21/21` 全过。
+  - 隐私审计与人工抽检：主动避开设置内 WLAN / 蓝牙子页（防 SSID 与配对设备名进入样本）；全量 73 屏 `raw_pii_hits=[]`、`review_issues=[]`、`assert_failures=[]`，额外正则扫描（手机号/邮箱/7–15 位数字）0 命中；人工抽检确认账号 ID、天气区名、浏览器 URL 均已替换（记录 2 条非敏感个性化观察：`我的设备` 中自定义设备名称短字及声音页铃声文件名仅存本地忽略目录，后续可在 `a11y_sanitize.py` 补字段规则；另实测 HyperOS 在设置点击「桌面」会跨包打开 `com.miui.home` 的桌面设置页）。
+  - P1-5 剪枝留存抽检（`compact` 350 / 400 token 预算）：`home_p1` 在 350 预算（实际 332 tok）保留 `18/19` 控件（`设置`、`搜索` 均保留），`settings_home` 保留 `13/13`（`设置`、`搜索`、`我的设备` 均保留），`dy_feed_01` 保留 `18/29`（`搜索`、`收藏` 均保留），`xhs_detail` 保留 `9/9`（`收藏` 保留）。
+- **下一步**：交由 Antigravity 线推进 **Batch C**（基于 73 屏脱敏真机树与 `compact + 350/400 + history_vocab=v3` 准备 B04-v3 数据与 Colab L4 训练评测方案，待项目负责人确认后上 Colab）。
+
 ## 2026-12-29 · Session B 小米 13 桥 v0.3.1 实测、无 LLM 边界压测、首批真实树与根因深挖
 
 - **基线与清场（`main@5f2ae33`，获授权执行，原始/脱敏日志留本地忽略目录 `eval_logs/session_b_20261229/`）**：
