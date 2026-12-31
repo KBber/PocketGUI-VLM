@@ -581,6 +581,55 @@ class Pruning(unittest.TestCase):
         self.assertEqual({"团购", "经验", "同城", "关注", "暂停", "播放进度"}, {k for k, p in prio.items() if p == 2})
         self.assertEqual(1, prio[BOOKMARK])
 
+    CHIPS = ("最新", "主题词", "推荐", "半年内", "未看过")
+    CARDS = ("端侧大模型部署实录", "手机跑大模型实测", "本地推理速度对比", "量化方案选择")
+    SEARCHED = ["1:click(8:搜索)->changed", '2:type(0,"端侧大模型")->changed', "3:click(1:端侧大模型)->changed",
+                "4:swipe_up->changed", "5:swipe_up->changed"]
+
+    def results_page(self, strip="RecyclerView", chip_y=390, chip_h=106):
+        """The Session C results page: search bar, 6 tabs, a 132 px chip strip, then tall cards."""
+        tabs = "".join(button(t, y=250, h=120, x=180 * i, w=170)
+                       for i, t in enumerate(("综合", "视频", "用户", "商品", "直播", "音乐")))
+        chips = "".join(button(t, y=chip_y, h=chip_h, x=210 * i, w=200) for i, t in enumerate(self.CHIPS))
+        cards = "".join(
+            node(y=520 + 960 * (i // 2), h=952, x=11 + 534 * (i % 2), w=524, cls="LinearLayout", clickable=True, children="".join((
+                node(t, y=1200 + 960 * (i // 2), h=80, x=20 + 534 * (i % 2), w=400),
+                button(f"作者{i}主页", y=1300 + 960 * (i // 2), h=60, x=20 + 534 * (i % 2), w=200),
+                button(f"点赞{i}", y=1300 + 960 * (i // 2), h=60, x=300 + 534 * (i % 2), w=200))))
+            for i, t in enumerate(self.CARDS))
+        return screen(
+            button("返回", y=121, h=110, w=110), edit("端侧大模型", focused=False), button("搜索", y=132, h=110, x=800, w=200), tabs,
+            node(cls=strip, y=377, h=132, scrollable=True, children=chips),
+            node(cls="RecyclerView", y=509, h=1891, scrollable=True, children=cards))
+
+    def test_filter_chips_do_not_displace_result_cards(self):
+        for budget in (350, 400):
+            # Chips can also fill the strip, which puts their top just above the top bar's limit.
+            for kw in ({}, {"chip_y": 377, "chip_h": 132}, {"strip": "HorizontalScrollView"}):
+                with self.subTest(budget, **kw):
+                    elements, kept, _ = self.prompt(self.results_page(**kw), self.SEARCHED, budget, self.COMPACT)
+                    prio = {e.label: e.priority for e in elements}
+                    self.assertEqual({2}, {prio[c] for c in self.CHIPS})
+                    self.assertEqual({1}, {prio[c] for c in self.CARDS[:2]})
+                    self.assertLessEqual({"端侧大模型", "搜索", *self.CARDS[:2]}, {e.label for e in kept})
+
+    def test_buttons_inside_cards_are_not_navigation(self):
+        # The second row's author and like buttons reach the bottom bar's area.
+        elements = pf.prune_ui_tree(tree(self.results_page()), W, H)
+        self.assertEqual({2}, {e.priority for e in elements if e.label in ("作者2主页", "点赞3")})
+
+    def test_only_thin_sideways_rows_are_strips(self):
+        rows = "".join(button(f"条目{i}", y=600 + 10 * i, h=100, x=300 * i, w=280) for i in range(3))
+        for name, want, kw in (("carousel of cards", 1, {"h": 420}), ("narrow box", 1, {"h": 200, "w": 180}),
+                               ("not scrollable", 1, {"h": 132, "scrollable": False}), ("chips", 2, {"h": 132})):
+            with self.subTest(name):
+                got = self.by_label(node(cls="RecyclerView", children=rows, **{"y": 600, "scrollable": True, **kw}))
+                self.assertEqual({want}, {e.priority for label, e in got.items() if label.startswith("条目")})
+
+    def test_strip_in_the_bottom_bar_is_still_navigation(self):
+        got = self.by_label(node(cls="RecyclerView", y=2221, h=135, scrollable=True, children=button("首页", y=2221, h=135, w=216)))
+        self.assertEqual(0, got["首页"].priority)
+
     def test_distinct_nested_controls_are_kept(self):
         card = dict(y=500, h=400, cls="FrameLayout", clickable=True)
         for name, outer, inner, want in (

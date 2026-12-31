@@ -67,7 +67,7 @@ from ui_tree import Node, foreground_package, parse as parse_android_xml  # noqa
 DEFAULT_RAW_DIR = ROOT / "data" / "raw_android_control"
 DEFAULT_TRAIN_OUT = ROOT / "data" / "b04_planner_train.jsonl"
 DEFAULT_VAL_OUT = ROOT / "data" / "b04_planner_val.jsonl"
-DEFAULT_MANIFEST_OUT = ROOT / "data" / "b04_b04_planner_manifest.json"
+DEFAULT_MANIFEST_OUT = ROOT / "data" / "b04_planner_manifest.json"
 DEFAULT_AC_REPO = "ckg/AndroidControlParsed-20k"
 
 REAL_TREE_SCHEMA_VERSION = "b04_real_tree_v1"
@@ -1382,6 +1382,34 @@ def generate_chinese_domestic_samples(
             )
 
         # ------------------------------------------------------------------
+        # Family S (v3): settings home for a system version goal. The version is behind the "my device"
+        # row. The page title looks like a button but does nothing.
+        # ------------------------------------------------------------------
+        if v3_data:
+            settings_pkg = "com.android.settings" if is_train else "com.b04va.syspanel"
+            about_entry = rng.choice(["我的设备", "我的设备", "关于手机"])
+            title = {"cls": "android.widget.TextView", "text": "设置", "clickable": True, "bounds": (40, 110, 400, 220)}
+            rows = [about_entry, *rng.sample([e for _, e, _, _ in settings_bank if e != "关于手机"], rng.randint(3, 5)),
+                    *rng.sample(_DISTRACTOR_BTNS, rng.randint(1, 4))]
+            rng.shuffle(rows)
+            step = _hist(1, {"action": "click", "id": rng.randint(1, 9)}, "changed", target_label="设置")
+            tapped_title = _hist(2, {"action": "click", "id": 0}, "unchanged", target_label="设置")
+            _emit(
+                goal=rng.choice(_REAL_GOALS[split]["os_version"]),
+                pkg=settings_pkg,
+                history=[step, tapped_title] if round_idx % 3 == 0 else [step],
+                specs=[title, *(
+                    {"cls": rng.choice(_CLICK_CLASSES), "text": label, "clickable": True, "in_list": True,
+                     "bounds": (40, 260 + 150 * i, 1040, 400 + 150 * i)} for i, label in enumerate(rows))],
+                action_fn=_click_label(about_entry),
+                scenario="zh_settings_os_version",
+                template_family="tf_tr_settings_os_version" if is_train else "tf_val_settings_os_version",
+                ep_id=f"{ep_base}_osver",
+                step_id=2,
+                recovery_case=round_idx % 3 == 0,
+            )
+
+        # ------------------------------------------------------------------
         # Family A: Same-Screen Multi-Goal Counterfactuals (destroys layout->id shortcuts!)
         # Build ONE randomized screen with 3-4 distinct interactive settings entries;
         # emit DIFFERENT goals pointing to DIFFERENT randomly-placed targets on the EXACT same screen!
@@ -1839,8 +1867,15 @@ _NAVIGATION_LABELS = frozenset({
     "清除", "清空", "语音搜索", "扫一扫", "首页", "back", "close", "cancel", "more options", "navigate up",
 })
 # A readout such as "Android 版本 16" or "运行内存 12 GB": a name saying what it is, and a value.
-_SPEC_NAME = re.compile(r"[\u4e00-\u9fffA-Za-z ]{0,8}(?:版本|型号|内存|容量|处理器|分辨率)[\u4e00-\u9fff]{0,2}")
-_SPEC_VALUE = re.compile(r"(?=.*\d)[A-Za-z0-9 .+×x-]{1,16}")
+_SPEC_NAME = re.compile(
+    r"[\u4e00-\u9fffA-Za-z ]{0,8}(?:版本|型号|内存|容量|处理器|分辨率|存储空间)[\u4e00-\u9fff]{0,2}")
+_SPEC_VALUE = re.compile(r"(?=.*\d)[\u4e00-\u9fffA-Za-z0-9 .+×()（）/_-]{1,24}")
+_OS_VERSION_NAME = re.compile(r"(?:[A-Za-z ]*OS|系统) ?版本号?")
+# Where the system version is found, and the page title that leads nowhere.
+_ABOUT_PHONE = frozenset({"我的设备", "关于手机", "关于本机", "关于平板", "关于平板电脑"})
+_SETTINGS_TITLES = frozenset({"设置", "系统设置"})
+_RESULT_TAB = re.compile(r"综合|全部")
+_RESULT_KIND_TAB = re.compile(r"视频|笔记|图文|用户|直播|商品|文章|话题")
 
 # Goals for pairs derived from real screens. Train and val share neither wording nor topics.
 _REAL_GOALS: Dict[str, Dict[str, Tuple[str, ...]]] = {
@@ -1851,6 +1886,8 @@ _REAL_GOALS: Dict[str, Dict[str, Tuple[str, ...]]] = {
         "settings_search": ("用设置的搜索框查找{x}",),
         "settings_scroll": ("在设置列表里往下翻，找到{x}",),
         "spec": ("查看{x}并告诉我结果",),
+        "os_version": ("打开设置，查看手机的 OS 版本号并结束", "看看这台手机的 OS 版本是多少"),
+        "open_result": ("搜索“{x}”，点开相关内容看看", "搜索“{x}”，打开相关内容并收藏后结束"),
         "topic": ("搜索“{x}”并浏览相关内容", "找一些{x}的内容看看"),
         "bookmark": ("收藏当前这条内容", "把正在看的这条加入收藏后结束"),
         "next": ("往上滑，看下一条内容", "继续刷下一条"),
@@ -1864,6 +1901,8 @@ _REAL_GOALS: Dict[str, Dict[str, Tuple[str, ...]]] = {
         "settings_search": ("通过关键词检索定位{x}选项",),
         "settings_scroll": ("逐屏浏览系统选项直到出现{x}",),
         "spec": ("核对本机的{x}后汇报",),
+        "os_version": ("进入系统面板核对本机系统版本号后汇报", "请确认当前设备运行的系统版本号"),
+        "open_result": ("请检索“{x}”，并进入其中一个匹配的结果", "查到“{x}”的作品后，进入详情页"),
         "topic": ("查一查“{x}”有哪些视频或笔记", "想了解{x}，请检索一下"),
         "bookmark": ("将屏幕上的作品存入我的收藏", "这个作品不错，请帮忙收藏"),
         "next": ("跳过这个作品，换后面一个", "不看这个了，请切到后一个作品"),
@@ -1966,6 +2005,7 @@ def _derive_real_pairs(
             if re.fullmatch(r"[\u4e00-\u9fffA-Za-z][\u4e00-\u9fffA-Za-z0-9 ]{1,9}", e.label)
             and counts[norm_text(e.label)] == 1 and not _PLACEHOLDER_LABEL.search(e.label)
             and e.label.lower() not in _NAVIGATION_LABELS and not _SEARCH_LABEL.fullmatch(e.label)
+            and not (kind == "settings" and e.label in _SETTINGS_TITLES)
             and "checkable" not in {k for k, v in e.node.attr.items() if v == "true"}
             and classify_click(e.node) == "click"
         ]
@@ -2044,16 +2084,46 @@ def _derive_real_pairs(
             add_type("settings_search", entries[0], [came_from("设置")])
         if not typing and can_scroll() and entries:
             add("settings_scroll", {"action": "swipe_up"}, [came_from("设置")], x=entries[-1])
-        spec = _find_spec(elements)
-        if spec is not None:
+        specs = _find_specs(elements, width, height)
+        os_version = [s for s in specs if _OS_VERSION_NAME.fullmatch(s[0])]
+        about = [e for e in buttons if e.label.split("/")[0].strip() in _ABOUT_PHONE]
+        if len(about) == 1 and not os_version and not typing:
+            header = next((e for e in buttons if e.label in _SETTINGS_TITLES), None)
+            add("os_version", ("click", about[0], {}), [came_from("设置")])
+            # Session C: the title was tapped first, which changes nothing.
+            add("os_version", ("click", about[0], {}), [
+                came_from("设置"),
+                hist(2, {"action": "click", "id": header.idx if header else 0}, "unchanged", target_label="设置")],
+                recovery=True)
+        # The OS version, and one other readout so that the goal decides which value to report.
+        for spec in (*os_version[:1], *[s for s in specs if s not in os_version][:1]):
             name, value, shown = spec
-            goal, result = _REAL_GOALS[split]["spec"][0].format(x=name), f"{name} {value}"
+            goal_kind = "os_version" if spec in os_version else "spec"
+            result = f"{name} {value}"
             verified, _ = make_done_verifier()(
-                {"goal": goal, "result": result, "pkg": pkg, "elements": elements, "raw_nodes": nodes})
+                {"goal": name, "result": result, "pkg": pkg, "elements": elements, "raw_nodes": nodes})
             if verified:
-                add("spec", {"action": "done", "result": result}, [came_from("关于手机")], x=name)
+                add(goal_kind, {"action": "done", "result": result},
+                    [came_from("设置"), hist(2, {"action": "click", "id": rng.randint(1, 9)}, "changed", target_label="我的设备")]
+                    if goal_kind == "os_version" else [came_from("关于手机")], x=name)
                 out[-1]["action_fn"] = lambda kept, need=shown, res=result: (
                     {"action": "done", "result": res} if need <= {id(e.node) for e in kept} else None)
+    elif (results := _result_cards(elements, buttons, bool(field) and not empty and not typing, scenario, width, height)):
+        # Nothing else is derived here: any other goal would teach scrolling past the results.
+        for (card, query), scrolled in zip(results, (False, True)):
+            tree, target = elements, card
+            if field is not None:
+                tree, places = with_field_text(query)
+                target = retarget(tree, places, card)
+            history = [
+                came_from("搜索"),
+                hist(2, {"action": "type", "id": field.idx if field else 0, "text": query}, "changed"),
+                hist(3, {"action": "click", "id": rng.randint(1, 6)}, "changed", target_label=query),
+                *([hist(i, {"action": "swipe_up"}, "changed") for i in (4, 5)] if scrolled else []),
+            ]
+            if target is not None:
+                add("open_result", ("click", target, {}), history, x=query, tree=tree)
+        return out
     elif field is not None:
         if empty:
             add_type("topic", topics[0], [came_from("搜索")])
@@ -2115,25 +2185,98 @@ def _derive_submit(add, buttons, field, topic, hist, came_from, with_field_text,
         ], x=query, tree=tree, no_done="search_incomplete")
 
 
-def _find_spec(elements: Sequence[IndexedElement]) -> Optional[Tuple[str, str, Set[int]]]:
-    """(name, value, node ids that must be in the prompt) of the first complete readout on screen."""
-    def split_label(label: str) -> Optional[Tuple[str, str]]:
-        m = re.fullmatch(rf"({_SPEC_NAME.pattern})[/：: ]\s*({_SPEC_VALUE.pattern})", label)
-        return (m.group(1).strip(), m.group(2).strip()) if m else None
+def _result_cards(
+    elements: Sequence[IndexedElement], buttons: Sequence[IndexedElement], searched: bool, scenario: str,
+    width: int, height: int,
+) -> List[Tuple[IndexedElement, str]]:
+    """(card, query it answers) for each content card of a search results page. Empty on other pages.
 
-    for i, el in enumerate(elements):
-        both = split_label(el.label)
-        if both:
-            return (*both, {id(el.node)})
-        if not _SPEC_NAME.fullmatch(el.label):
+    The snapshot hides what was searched, so the query is taken from the card's own title. A query
+    that fits two cards is not used.
+    """
+    labels = [e.label.strip() for e in buttons if e.bounds[1] < height * 0.25]
+    tabs = any(_RESULT_TAB.fullmatch(v) for v in labels) and any(_RESULT_KIND_TAB.fullmatch(v) for v in labels)
+    if not (searched or tabs or re.search(r"search_?result|result_?page", scenario, re.IGNORECASE)):
+        return []
+
+    def in_main_list(node: Node) -> bool:
+        cur = node.parent
+        while cur is not None:
+            x1, y1, x2, y2 = cur.bounds
+            if cur.flag("scrollable") and y2 - y1 >= height * 0.4 and x2 - x1 >= width * 0.8:
+                return "HorizontalScrollView" not in cur.attr.get("class", "") and "ViewPager" not in cur.attr.get("class", "")
+            cur = cur.parent
+        return False
+
+    cards = [
+        e for e in buttons
+        if height * 0.12 <= e.bounds[3] - e.bounds[1] <= height * 0.6 and e.bounds[2] - e.bounds[0] >= width * 0.35
+        and in_main_list(e.node) and classify_click(e.node) == "click"
+    ]
+    out = []
+    for card in cards:
+        runs = re.findall(r"[\u4e00-\u9fffA-Za-z0-9]+", _PLACEHOLDER_LABEL.sub(" ", card.label))
+        title = max((r for r in runs if len(re.findall(r"[\u4e00-\u9fff]", r)) >= 4), key=len, default="")
+        query = title[:10]
+        if query and sum(query in e.label for e in elements) == 1:
+            out.append((card, query))
+    return out
+
+
+Spec = Tuple[str, str, Set[int]]
+
+
+def _find_specs(elements: Sequence[IndexedElement], width: int = 1080, height: int = 2400) -> List[Spec]:
+    """(name, value, node ids that must be in the prompt) of every readout that cannot be misread.
+
+    Name and value come from one element, e.g. `OS版本/3.0.310.0`. Two elements are paired only when
+    they are all the text of one small container and sit in the same column. Position alone is never
+    enough: grids and value-above-name pages put another readout's value next to a name.
+    """
+    def is_value(text: str) -> bool:
+        return bool(_SPEC_VALUE.fullmatch(text)) and not _SPEC_NAME.search(text)
+
+    out: List[Spec] = []
+    for el in elements:
+        # A bigger control may hold several readouts, and its label shows only the first two texts.
+        if el.node is not None and (len(el.node.labels()) > 2 or el.editable):
             continue
-        for other in elements[i + 1:]:
-            same_row = other.bounds[1] < el.bounds[3] and other.bounds[0] >= el.bounds[2]
-            below = 0 <= other.bounds[1] - el.bounds[3] <= el.bounds[3] - el.bounds[1] and other.bounds[0] < el.bounds[2]
-            if (same_row or below) and _SPEC_VALUE.fullmatch(other.label):
-                return el.label, other.label, {id(el.node), id(other.node)}
-            break
-    return None
+        m = re.fullmatch(rf"({_SPEC_NAME.pattern})(?:[/：:]\s*| +)(.+)", el.label.strip())
+        if not m:
+            continue
+        name, value = m.group(1).strip(), m.group(2).strip()
+        if value.endswith("…"):
+            # Keep whole parts only: "3.0.310.0.WM…" gives "3.0.310.0".
+            value = re.sub(r"[./ +]?[^./ +]*…$", "", value)
+        if is_value(value):
+            out.append((name, value, {id(el.node)}))
+
+    by_parent: Dict[int, List[IndexedElement]] = defaultdict(list)
+    for el in elements:
+        if el.node is not None and el.node.parent is not None and not el.interactive:
+            by_parent[id(el.node.parent)].append(el)
+    for pair in by_parent.values():
+        parent = pair[0].node.parent
+        x1, y1, x2, y2 = parent.bounds
+        if len(pair) != 2 or len(parent.children) != 2 or y2 - y1 > height * 0.25:
+            continue
+        names = [e for e in pair if _SPEC_NAME.fullmatch(e.label)]
+        values = [e for e in pair if is_value(e.label)]
+        if len(names) == 1 and len(values) == 1:
+            name_el, value_el = names[0], values[0]
+            if min(name_el.bounds[2], value_el.bounds[2]) > max(name_el.bounds[0], value_el.bounds[0]):
+                out.append((name_el.label, value_el.label, {id(name_el.node), id(value_el.node)}))
+    # One name with two values is ambiguous.
+    values_of: Dict[str, Set[str]] = defaultdict(set)
+    for name, value, _ in out:
+        values_of[name].add(value)
+    return [spec for spec in out if len(values_of[spec[0]]) == 1]
+
+
+def _find_spec(elements: Sequence[IndexedElement], width: int = 1080, height: int = 2400) -> Optional[Spec]:
+    """The OS version if it is shown, else the first safe readout."""
+    specs = _find_specs(elements, width, height)
+    return next((s for s in specs if _OS_VERSION_NAME.fullmatch(s[0])), specs[0] if specs else None)
 
 
 def load_real_desensitized_trees(

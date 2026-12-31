@@ -212,6 +212,18 @@ class PlanTest(TempCase):
         self.assertEqual(("0.1", "0.01", "7", "linear", "13", str(self.train)), tuple(flags["--" + k] for k in (
             "lora_dropout", "weight_decay", "seed", "lr_scheduler_type", "save_total_limit", "dataset")))
 
+    def test_every_v3_tag_selects_the_v3_contract(self):
+        for tag, budget in {"v3": 400, "v3.0": 400, "v3.1": 350, "V3.1": 350, "v3.1-rc1": 350, "v3.2": 350,
+                            "v3_350": 350, "v3-400": 400, "v3.1_400": 400, "v3-big": 400}.items():
+            with self.subTest(tag):
+                plan = self.plan("--version-tag", tag)
+                self.assertEqual(("compact", "v3", budget, True), (
+                    plan["prompt_mode"], plan["history_vocab"], plan["max_prompt_tokens"],
+                    plan["training_config"]["forbid_home_back"]))
+        self.assertEqual(400, self.plan("--version-tag", "v3.1", "--max-prompt-tokens", 400)["max_prompt_tokens"])
+        self.assertEqual(350, self.plan("--version-tag", "v3", "--max-prompt-tokens", 350)["max_prompt_tokens"])
+        self.assertEqual("v2", self.plan("--version-tag", "v30")["prompt_mode"])
+
     def test_dry_run_reports_bad_data(self):
         self.data()
         plan = self.plan()
