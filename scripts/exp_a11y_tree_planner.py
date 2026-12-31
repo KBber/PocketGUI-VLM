@@ -353,12 +353,33 @@ def _inside_scroll_list(n: Node) -> bool:
     return False
 
 
+def _inside_real_list(n: Node) -> bool:
+    """True when ``n`` sits inside an actual list/grid container (not merely an outer ViewPager)."""
+    cur = n.parent
+    while cur is not None:
+        cls = cur.attr.get("class", "").split(".")[-1]
+        if cls in _SCROLL_LIST_CLASSES:
+            return True
+        cur = cur.parent
+    return False
+
+
 def _inside_list_card(n: Node, width: int, height: int) -> bool:
-    """Part of a clickable list item, e.g. the author link of a result card."""
+    """Part of a clickable list item, e.g. the author link of a result card.
+
+    Navigation bar wrappers (top/bottom bar containers) and controls merely nested inside an
+    outer ViewPager are not list cards and must keep their navigation priority.
+    """
     cur = n.parent
     while cur is not None:
         if _is_clickable_node(cur) and not _is_overlay(cur.bounds, width, height):
-            return _inside_scroll_list(cur)
+            _, y1, _, y2 = cur.bounds
+            cy = (y1 + y2) / 2.0
+            is_top_bar = (y1 < height * TOP_NAV or cy < height * TOP_NAV) and y2 <= height * 0.30
+            is_bot_bar = y1 >= height * BOTTOM_AREA and y2 > height * BOTTOM_NAV
+            if is_top_bar or is_bot_bar:
+                return False
+            return _inside_real_list(cur)
         cur = cur.parent
     return False
 
@@ -891,21 +912,43 @@ def _bounds_center(bounds: Tuple[int, int, int, int]) -> Optional[Tuple[int, int
     return (x1 + x2) // 2, (y1 + y2) // 2
 
 
+_GROUNDING_STOP_CJK = frozenset({
+    "打开", "进入", "点击", "查看", "完成", "任务", "应用", "软件", "页面", "已经", "确认",
+    "收藏", "已收", "取消", "视频", "笔记", "帖子", "图文", "内容", "相关", "搜索", "结果",
+    "成功", "信息", "按钮", "推荐", "首页", "结束", "点进", "第一", "一条",
+})
+_GROUNDING_STOP_ASCII = frozenset({
+    "done", "ok", "saved", "bookmarked", "favorited", "favourited",
+    "video", "post", "note", "search", "open", "click", "view", "page", "app", "button",
+})
+_QUOTED_TERM_RE = re.compile(r'[“"「『]([^”"」』]{2,40})[”"」』]')
+
+
+def _extract_quoted_terms(text: str) -> List[str]:
+    """Extract explicit quoted topic/query phrases from a goal (e.g. ``搜索“端侧大模型”``)."""
+    terms: List[str] = []
+    for m in _QUOTED_TERM_RE.finditer(str(text or "")):
+        val = " ".join(m.group(1).split()).strip()
+        if val and val not in terms:
+            terms.append(val)
+    return terms
+
+
 def _extract_grounding_tokens(text: str) -> List[str]:
     """Extract meaningful >=2-char ASCII words and CJK bigrams for generic screen grounding."""
     raw = str(text or "").lower()
-    stop_cjk = {"打开", "进入", "点击", "查看", "完成", "任务", "应用", "软件", "页面", "已经", "确认"}
     tokens: List[str] = []
     for tok in re.findall(r"[a-z0-9_.-]{2,}", raw):
-        tokens.append(tok)
+        if tok not in _GROUNDING_STOP_ASCII:
+            tokens.append(tok)
     for run in re.findall(r"[\u4e00-\u9fff]{2,}", raw):
-        if run in stop_cjk:
+        if run in _GROUNDING_STOP_CJK:
             continue
         if len(run) <= 4:
             tokens.append(run)
         for i in range(len(run) - 1):
             bg = run[i : i + 2]
-            if bg not in stop_cjk:
+            if bg not in _GROUNDING_STOP_CJK:
                 tokens.append(bg)
     return tokens
 
@@ -990,11 +1033,18 @@ def make_done_verifier(policy: Optional[DonePolicy] = None) -> DoneVerifier:
         if pol.require_screen_grounding:
             if not screen_blob.strip():
                 return False, "missing_task_evidence:blank_screen"
+            quoted_terms = _extract_quoted_terms(goal)
+            for term in quoted_terms:
+                q_tokens = _extract_grounding_tokens(term)
+                if term.lower() not in screen_blob and (not q_tokens or not any(tok in screen_blob for tok in q_tokens)):
+                    return False, "missing_task_evidence:quoted_topic_absent"
             res_tokens = _extract_grounding_tokens(result_text)
             goal_tokens = _extract_grounding_tokens(goal)
             check_tokens = res_tokens or goal_tokens
             if check_tokens and not any(tok in screen_blob for tok in check_tokens):
                 return False, "missing_task_evidence:ungrounded_result"
+            if not res_tokens and not quoted_terms:
+                return False, "missing_task_evidence:generic_result"
 
         return True, "ok"
 
