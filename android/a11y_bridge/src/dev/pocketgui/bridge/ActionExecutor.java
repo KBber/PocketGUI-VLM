@@ -36,13 +36,16 @@ final class ActionExecutor {
     /** {@code nonEditable} leaves text fields out of the uniqueness check. */
     Outcome click(String pkg, String label, String bounds, boolean nonEditable, String actionId,
             long timeoutMs, boolean readback) throws JSONException, InterruptedException {
-        return run("click", pkg, label, null, bounds, null, null, nonEditable, actionId, timeoutMs,
-                readback);
+        return run("click", pkg, label, null, bounds, null, null, nonEditable, false, actionId,
+                timeoutMs, readback);
     }
 
-    Outcome scroll(String pkg, String label, String bounds, String direction, String actionId,
-            long timeoutMs, boolean readback) throws JSONException, InterruptedException {
-        return run("scroll", pkg, label, bounds, direction, actionId, timeoutMs, readback);
+    /** {@code innermost} picks the deepest of nested scrollables that share {@code bounds}. */
+    Outcome scroll(String pkg, String label, String bounds, String direction, boolean innermost,
+            String actionId, long timeoutMs, boolean readback)
+            throws JSONException, InterruptedException {
+        return run("scroll", pkg, label, null, bounds, direction, null, false, innermost, actionId,
+                timeoutMs, readback);
     }
 
     Outcome back(String pkg, String actionId, long timeoutMs, boolean readback)
@@ -69,22 +72,17 @@ final class ActionExecutor {
         return run("ime_enter", pkg, label, rid, bounds, null, null, actionId, timeoutMs, readback);
     }
 
-    private Outcome run(String cmd, String pkg, String label, String bounds, String direction,
-            String actionId, long timeoutMs, boolean readback)
-            throws JSONException, InterruptedException {
-        return run(cmd, pkg, label, null, bounds, direction, null, actionId, timeoutMs, readback);
-    }
-
     private Outcome run(String cmd, String pkg, String label, String rid, String bounds,
             String direction, String text, String actionId, long timeoutMs, boolean readback)
             throws JSONException, InterruptedException {
-        return run(cmd, pkg, label, rid, bounds, direction, text, false, actionId, timeoutMs,
+        return run(cmd, pkg, label, rid, bounds, direction, text, false, false, actionId, timeoutMs,
                 readback);
     }
 
     private Outcome run(String cmd, String pkg, String label, String rid, String bounds,
-            String direction, String text, boolean nonEditable, String actionId, long timeoutMs,
-            boolean readback) throws JSONException, InterruptedException {
+            String direction, String text, boolean nonEditable, boolean innermost,
+            String actionId, long timeoutMs, boolean readback)
+            throws JSONException, InterruptedException {
         final Outcome cached = replay(actionId);
         if (cached != null) {
             return cached;
@@ -177,7 +175,7 @@ final class ActionExecutor {
                 return remember(actionId, out);
             }
             final ActionIdentity.Decision decision =
-                    ActionIdentity.uniqueScroll(snap.nodes, pkg, label, bounds);
+                    ActionIdentity.uniqueScroll(snap.nodes, snap.parents, pkg, label, bounds, innermost);
             if (!decision.ok) {
                 meta.put("error", decision.error);
                 return remember(actionId, out);
@@ -262,7 +260,7 @@ final class ActionExecutor {
             return snap;
         }
         snap.pkg = str(root.getPackageName());
-        walk(root, snap);
+        walk(root, snap, -1);
         return snap;
     }
 
@@ -311,7 +309,8 @@ final class ActionExecutor {
         }
     }
 
-    private void walk(AccessibilityNodeInfo node, Snapshot snap) {
+    private void walk(AccessibilityNodeInfo node, Snapshot snap, int parent) {
+        final int index = snap.nodes.size();
         final List<String> childLabels = new ArrayList<>();
         if (node.isClickable()) {
             collectDescendantLabels(node, childLabels, 0);
@@ -336,6 +335,7 @@ final class ActionExecutor {
                 node.isFocusable(),
                 str(node.getViewIdResourceName())));
         snap.refs.add(node);
+        snap.parents.add(parent);
         final int count = node.getChildCount();
         for (int i = 0; i < count; i++) {
             final AccessibilityNodeInfo child = Build.VERSION.SDK_INT >= 33
@@ -344,7 +344,7 @@ final class ActionExecutor {
             if (child == null || !child.isVisibleToUser()) {
                 continue;
             }
-            walk(child, snap);
+            walk(child, snap, index);
         }
     }
 
@@ -368,5 +368,6 @@ final class ActionExecutor {
         int height;
         final List<ActionIdentity.Node> nodes = new ArrayList<>();
         final List<AccessibilityNodeInfo> refs = new ArrayList<>();
+        final List<Integer> parents = new ArrayList<>();
     }
 }

@@ -57,6 +57,7 @@ from scripts.exp_a11y_tree_planner import (  # noqa: E402
     normalize_history_error,
     parse_action,
     prune_ui_tree,
+    resolve_prompt_limits,
     resolve_system_prompt,
 )
 from a11y_executor import favorite_state  # noqa: E402
@@ -3010,15 +3011,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--train-size", type=int, default=4000)
     p.add_argument("--val-size", type=int, default=300)
     p.add_argument("--zh-ratio", type=float, default=0.35)
-    p.add_argument("--max-prompt-tokens", type=int, default=500, help="v3 uses 350-400")
+    p.add_argument("--max-prompt-tokens", type=int, default=None, help="Default: 400 for compact, else 500")
     p.add_argument("--prompt-mode", choices=tuple(PROMPT_MODES), default="v2", help="System prompt (v3 uses compact)")
     p.add_argument("--history-vocab", choices=HISTORY_VOCABS, default="v2", help="v3 keeps whole error codes")
-    p.add_argument("--history-steps", type=int, default=HISTORY_STEPS,
-                   help="Newest history entries in each prompt; serve with the same number")
+    p.add_argument("--history-steps", type=int, default=None,
+                   help="Newest history entries in each prompt; serve with the same number (default: 3 for compact, else 5)")
     p.add_argument("--real-train-repeat", type=int, default=1,
                    help="Use each real-device train row N times, on top of --train-size (val is never repeated)")
     p.add_argument("--seed", type=int, default=20261226)
     args = p.parse_args(argv)
+    args.max_prompt_tokens, args.history_steps = resolve_prompt_limits(
+        args.prompt_mode, args.max_prompt_tokens, args.history_steps)
 
     train_rows, val_rows = build_datasets(
         train_parquet=args.train_parquet,

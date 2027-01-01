@@ -11,6 +11,7 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional, Sequence, Tuple
+from xml.sax.saxutils import quoteattr
 
 BOUNDS_RE = re.compile(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]")
 ROOT_DIR = Path(__file__).resolve().parent
@@ -145,6 +146,15 @@ def parse(xml: str) -> List[Node]:
     for node in nodes:
         node._tree = nodes
     return nodes
+
+
+def to_xml(nodes: Sequence[Node]) -> str:
+    """Inverse of :func:`parse` for a complete tree."""
+    def render(n: Node) -> str:
+        attrs = "".join(f" {k}={quoteattr(v)}" for k, v in n.attr.items())
+        return f"<node{attrs}>{''.join(map(render, n.children))}</node>"
+
+    return "<hierarchy>" + "".join(render(n) for n in nodes if n.parent is None) + "</hierarchy>"
 
 
 def candidates(nodes: Sequence[Node], width: int, height: int) -> List[Node]:

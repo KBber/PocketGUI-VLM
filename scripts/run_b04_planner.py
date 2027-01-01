@@ -41,7 +41,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from eval.eval_b04_planner import is_home_sample, parse_prompt_elements  # noqa: E402
-from scripts.exp_a11y_tree_planner import HISTORY_STEPS, HISTORY_VOCABS, PROMPT_MODES, estimate_tokens, parse_action, resolve_system_prompt  # noqa: E402
+from scripts.exp_a11y_tree_planner import HISTORY_STEPS, HISTORY_VOCABS, PROMPT_MODES, estimate_tokens, parse_action, resolve_prompt_limits, resolve_system_prompt  # noqa: E402
 
 os.environ.setdefault("USE_HF", "1")
 os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
@@ -394,16 +394,19 @@ def resolve_contract(args: argparse.Namespace) -> Dict[str, Any]:
     tag = str(getattr(args, "version_tag", "v2")).strip().lower()
     v3 = re.match(r"v3(?!\d)(?:\.(\d+))?(?:[_-](\d{3})$)?", tag)
     if v3:
-        # v3 trained at 400 tokens, v3.1 and later at 350. A tag such as v3_350 names its own.
-        mode, vocab, budget = "compact", "v3", int(v3.group(2) or (350 if int(v3.group(1) or 0) else 400))
+        # v3 kept 5 history steps, v3.1 and later keep 3. A tag such as v3_350 names its own budget.
+        mode, vocab = "compact", "v3"
+        budget, steps = resolve_prompt_limits(mode, int(v3.group(2)) if v3.group(2) else None)
+        if not int(v3.group(1) or 0):
+            steps = HISTORY_STEPS
     else:
-        mode, vocab, budget = "v1" if tag == "v1" else "v2", "v2", 500
+        mode, vocab, budget, steps = "v1" if tag == "v1" else "v2", "v2", 500, HISTORY_STEPS
     given = getattr(args, "forbid_home_back", None)
     contract = {
         "prompt_mode": getattr(args, "prompt_mode", None) or mode,
         "history_vocab": getattr(args, "history_vocab", None) or vocab,
         "max_prompt_tokens": getattr(args, "max_prompt_tokens", None) or budget,
-        "history_steps": getattr(args, "history_steps", None) or HISTORY_STEPS,
+        "history_steps": getattr(args, "history_steps", None) or steps,
     }
     contract["forbid_home_back"] = contract["history_vocab"] == "v3" if given is None else bool(given)
     return contract
@@ -786,7 +789,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                    help="System prompt the data must have (default: from --version-tag, v3 uses compact)")
     p.add_argument("--history-vocab", choices=HISTORY_VOCABS, default=None, help="Default: from --version-tag")
     p.add_argument("--max-prompt-tokens", type=int, default=None, help="Default: 400 for v3, 350 for v3.1 and later, otherwise 500")
-    p.add_argument("--history-steps", type=int, default=HISTORY_STEPS, help="History entries per prompt in the data")
+    p.add_argument("--history-steps", type=int, default=None,
+                   help="History entries per prompt in the data (default: 3 from v3.1 on, else 5)")
     p.add_argument("--manifest", type=Path, default=None,
                    help="Builder manifest to verify (default: the one next to --train-data, if any)")
     p.add_argument("--forbid-home-back", action=argparse.BooleanOptionalAction, default=None,

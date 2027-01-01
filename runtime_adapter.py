@@ -213,6 +213,7 @@ class A11yRuntimeAdapter:
         self._proposal_open = False
         self._failures = 0
         self._used_rungs: set = set()
+        self._open_replan: Optional[Dict[str, Any]] = None
         self._uncertain: set = set()
         self._bookmark_unresolved = False
         self._bookmarked: Optional[ContentIdentity] = None
@@ -306,7 +307,13 @@ class A11yRuntimeAdapter:
         nodes = self._wait_ready(nodes)
         reason = self._problem(nodes)
         if not reason and self._failures >= self.failure_limit:
-            reason = "consecutive_failures"
+            # The app is right and the page is readable, so leaving it is the planner's decision.
+            # Only the home screen has nothing to lose: there the target app may be opened.
+            if not self._is_home(foreground_package(nodes)):
+                if not self._replan_in_place():
+                    return self._stop("consecutive_failures")
+            else:
+                reason = "consecutive_failures"
         if reason:
             nodes, stop_reason = self._recover(reason, nodes)
             if stop_reason:
@@ -315,12 +322,42 @@ class A11yRuntimeAdapter:
         self._planned_at = self._last_dump_at
         return {"stop": False, "reason": "", "nodes": nodes}
 
+    def _replan_in_place(self) -> bool:
+        """Give the planner one more streak on the same page. False if it already had one.
+
+        The event's `recovered` stays None until the planner's next real progress makes it True,
+        or another streak, recovery or stop makes it False.
+        """
+        self._close_replan(False)
+        if "replan" in self._used_rungs:
+            return False
+        self._used_rungs.add("replan")
+        self._failures = 0
+        self._open_replan = {
+            "event": "recovery", "reason": "consecutive_failures", "rung": "replan",
+            "error": None, "recovered": None,
+        }
+        self.events.append(self._open_replan)
+        return True
+
+    def _close_replan(self, recovered: bool) -> None:
+        if self._open_replan is not None:
+            self._open_replan["recovered"] = recovered
+            self._open_replan = None
+
     def _stop(self, reason: str) -> Dict[str, Any]:
+        self._close_replan(False)
         self.events.append({"event": "stop", "reason": reason})
         return {"stop": True, "reason": reason, "nodes": []}
 
     def _recover(self, reason: str, nodes: List[Node]) -> Tuple[List[Node], str]:
-        """`back` once, then relaunch once, then stop. Rungs reset only after real progress."""
+        """`back` once, then relaunch once, then stop. Rungs reset only after real progress.
+
+        Used for a wrong app, an unusable tree, or repeated failures on the home screen. An event's
+        `recovered` means the run is back in an app it may work in; the home screen is usable but
+        does not count.
+        """
+        self._close_replan(False)
         for rung in ("back", "relaunch"):
             pkg = foreground_package(nodes)
             if rung in self._used_rungs:
@@ -347,16 +384,17 @@ class A11yRuntimeAdapter:
             # The launcher may be allowed too, and it stays in front until the app has drawn.
             expected_pkg = self.target_package if rung == "relaunch" else ""
             nodes = self._wait_ready(self._read(), expected_pkg=expected_pkg)
-            recovered = not self._problem(nodes, expected_pkg) and (
+            usable = not self._problem(nodes, expected_pkg) and (
                 rung == "relaunch" and not error
                 or reason != "consecutive_failures"
                 or page_signature(nodes) != before
             )
+            landed = foreground_package(nodes)
             self.events.append({
-                "event": "recovery", "reason": reason, "rung": rung,
-                "error": error, "recovered": recovered,
+                "event": "recovery", "reason": reason, "rung": rung, "error": error,
+                "recovered": usable and not self._is_home(landed), "landed_on_home": self._is_home(landed),
             })
-            if recovered:
+            if usable:
                 self._failures = 0
                 return nodes, ""
         return nodes, reason
@@ -505,6 +543,7 @@ class A11yRuntimeAdapter:
         if performed is not False and changed or verified:
             self._failures = 0
             self._used_rungs.clear()
+            self._close_replan(True)
         elif error != "permission_revoked":  # the user spoke; the planner did nothing wrong
             self._failures += 1
         dispatched = {True: "yes", None: "maybe", False: "no"}[performed]

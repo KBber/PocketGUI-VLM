@@ -33,9 +33,9 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import a11y_bridge  # noqa: E402
-from a11y_sanitize import safe_log_record, sanitize_log  # noqa: E402
+from a11y_sanitize import safe_log_record, safe_xml, sanitize_log  # noqa: E402
 from llm_client import DEFAULT_BASE_URL, chat, health  # noqa: E402
-from ui_tree import Node, adb, foreground_package, parse  # noqa: E402
+from ui_tree import Node, adb, foreground_package, parse, to_xml  # noqa: E402
 
 
 PLANNER_SYSTEM_PROMPT_V1 = (
@@ -706,8 +706,33 @@ def select_budgeted_elements(
     return [replace(el, idx=i) for i, el in enumerate(chosen)]
 
 
-# Newest history entries shown to the planner. Every planner so far was trained with this many.
+# Newest history entries shown to the planner. v2 and v3 were trained with this many, and training
+# rows or manifests without a `history_steps` field mean this value.
 HISTORY_STEPS = 5
+
+# (prompt tokens, history steps) used when neither is given. `compact` is set by the 93-screen
+# budget matrix: 400/3 is the cheapest pair that keeps a result card on every results screen.
+PROMPT_DEFAULTS: Dict[str, Tuple[int, int]] = {"compact": (400, 3)}
+MAX_STEPS = 15
+
+
+def resolve_prompt_limits(
+    prompt_mode: str, max_prompt_tokens: Optional[int] = None, history_steps: Optional[int] = None,
+) -> Tuple[int, int]:
+    budget, steps = PROMPT_DEFAULTS.get(prompt_mode, (500, HISTORY_STEPS))
+    return (
+        budget if max_prompt_tokens is None else max_prompt_tokens,
+        steps if history_steps is None else history_steps,
+    )
+
+
+_NO_CONTROLS = "(空)"
+
+
+def render_user_prompt(goal: str, pkg: str, history: Sequence[str], elements: Sequence[IndexedElement]) -> str:
+    """The user message for exactly these history entries and controls."""
+    tree = "\n".join(format_element_line(el) for el in elements) if elements else _NO_CONTROLS
+    return f"目标:{goal}\n包:{pkg or '?'}\n历史:{'; '.join(history) or '无'}\n控件:\n{tree}\n动作:"
 
 
 def build_planner_prompt(
@@ -727,18 +752,10 @@ def build_planner_prompt(
     """
     if history_steps < 1:
         raise ValueError(f"history_steps must be at least 1, got {history_steps}")
-    hist_str = "; ".join(history[-history_steps:]) if history else "无"
-    header = (
-        f"目标:{goal}\n"
-        f"包:{pkg or '?'}\n"
-        f"历史:{hist_str}\n"
-        "控件:\n"
-    )
-    footer = "\n动作:"
-    fixed_len = len(system_prompt) + len(header) + len(footer) + 12
+    recent = history[-history_steps:]
+    fixed_len = len(system_prompt) + len(render_user_prompt(goal, pkg, recent, ())) - len(_NO_CONTROLS) + 12
     kept_elems = select_budgeted_elements(elements, fixed_len, max_prompt_tokens=max_prompt_tokens)
-    tree_str = "\n".join(format_element_line(el) for el in kept_elems) if kept_elems else "(空)"
-    return header + tree_str + footer, kept_elems
+    return render_user_prompt(goal, pkg, recent, kept_elems), kept_elems
 
 
 def build_planner_messages(
@@ -1236,13 +1253,61 @@ def _read_telemetry(telemetry_fn: Optional[Callable[[], Dict[str, Any]]]) -> Dic
         return {"error": type(exc).__name__}
 
 
+def describe_frame(
+    goal: str,
+    pkg: str,
+    history: Sequence[str],
+    pruned_all: Sequence[IndexedElement],
+    kept: Sequence[IndexedElement],
+    raw_nodes: Sequence[Node],
+    screen_size: Tuple[int, int],
+) -> Dict[str, Any]:
+    """Everything needed to show this step to another model, sanitized.
+
+    `elements` lists every candidate before the token budget. `id` is the number the planner saw,
+    or None if the budget dropped the element. A label is redacted whenever the sanitizer changed
+    its part of the tree, which includes all text typed into fields, so it never shows more than
+    `raw_xml`. If the tree cannot be cleaned, only the reasons are kept.
+    """
+    xml, issues = safe_xml(to_xml(raw_nodes))
+    clean = parse(xml or "")
+    if issues or len(clean) != len(raw_nodes):
+        return {"withheld": issues or ["tree_mismatch"]}
+    redacted = {id(n) for n, c in zip(raw_nodes, clean) if n.attr != c.attr}
+
+    def label(el: IndexedElement) -> str:
+        stack = [el.node]
+        while stack:
+            n = stack.pop()
+            if id(n) in redacted:
+                return "[redacted]"
+            stack.extend(n.children)
+        return el.label
+
+    ids = {id(el.node): el.idx for el in kept}
+    frame = safe_log_record({
+        "goal": goal,
+        "pkg": pkg,
+        "screen_size": list(screen_size),
+        "history": list(history),
+        "elements": [
+            {
+                "id": ids.get(id(el.node)), "priority": el.priority, "type": el.cls_short,
+                "label": label(el), "flags": ",".join(el.flags), "bounds": list(el.bounds),
+            }
+            for el in pruned_all
+        ],
+    })
+    return {"withheld": frame["log_withheld"]} if "log_withheld" in frame else {**frame, "raw_xml": xml}
+
+
 def run_task_loop(
     goal: str,
     *,
     base_url: str,
-    max_steps: int = 10,
+    max_steps: int = MAX_STEPS,
     max_nodes: int = 48,
-    max_prompt_tokens: int = 500,
+    max_prompt_tokens: Optional[int] = None,
     use_grammar: bool = True,
     cache_prompt: bool = False,
     width: int = 1080,
@@ -1254,12 +1319,13 @@ def run_task_loop(
     c09_adapter: Optional[C09ExecutionAdapter] = None,
     history_vocab: str = "v2",
     prompt_mode: str = "v2",
-    history_steps: int = HISTORY_STEPS,
+    history_steps: Optional[int] = None,
     run_id: str = "",
     task: str = "",
     config: str = "",
     step_log_path: Optional[Path] = None,
     telemetry_fn: Optional[Callable[[], Dict[str, Any]]] = None,
+    log_frames: bool = True,
 ) -> Dict[str, Any]:
     """Run generic A11y numbered tree planner for up to `max_steps` steps.
 
@@ -1267,12 +1333,14 @@ def run_task_loop(
     tree dumping, action execution, and `done` readback verification delegate to it.
     `history_vocab`, `prompt_mode`, `history_steps` and `max_prompt_tokens` must match the planner's
     training data.
-    `history_vocab` applies only with an adapter.
+    `history_vocab` applies only with an adapter. Unset limits come from `resolve_prompt_limits`.
 
     `run_id`, `task` and `config` label every step record. `step_log_path` appends each record as
     one JSON line as soon as the step ends. `telemetry_fn` is read once per step.
-    All logged output is sanitized; the prompt sent to the model is not.
+    `log_frames` adds the whole screen to each record (see `describe_frame`) and the last screen to
+    the report. All logged output is sanitized; the prompt sent to the model is not.
     """
+    max_prompt_tokens, history_steps = resolve_prompt_limits(prompt_mode, max_prompt_tokens, history_steps)
     if history_vocab not in HISTORY_VOCABS:
         raise ValueError(f"Invalid history vocab: {history_vocab!r}")
     if history_steps < 1:
@@ -1300,6 +1368,7 @@ def run_task_loop(
     seen_state_actions: Dict[Tuple[str, str], int] = {}
     status = "max_steps_exceeded"
     final_result = ""
+    last_nodes: List[Node] = []
 
     def _dump_xml(retries: int) -> Optional[str]:
         if c09_adapter is not None:
@@ -1341,6 +1410,7 @@ def run_task_loop(
             history_steps=history_steps,
         )
         sig_before = tree_signature(pruned_all, pkg)
+        last_nodes, after_pkg, history_before = raw_nodes, pkg, list(history)
         full_text = messages[0]["content"] + "\n" + messages[1]["content"]
         est_tok = estimate_tokens(full_text)
         grammar = build_action_grammar(elements) if use_grammar else None
@@ -1441,7 +1511,7 @@ def run_task_loop(
                 time.sleep(settle_s)
                 after_nodes = parse(_dump_xml(retries=2) or "")
                 stage_ms["settle"] = round((stage_ms["settle"] or 0.0) + _since(t_settle), 1)
-                after_pkg = foreground_package(after_nodes) or ""
+                last_nodes, after_pkg = after_nodes, foreground_package(after_nodes) or ""
                 after_elems = prune_ui_tree(after_nodes, width, height, max_nodes=max_nodes)
                 sig_after = tree_signature(after_elems, after_pkg)
                 ui_changed = sig_after != sig_before
@@ -1503,6 +1573,7 @@ def run_task_loop(
             "done_verified": done_verified,
             "state_diff": state_diff,
             "ui_changed": sig_after != sig_before,
+            "after_pkg": after_pkg,
             "root_cause": root_cause,
         }
         # Null when nothing was executed: `done`, a parse failure, or no adapter.
@@ -1512,6 +1583,9 @@ def run_task_loop(
         } if "outcome" in exec_res else None
         t_sanitize = time.perf_counter()
         step_rec = safe_log_record(step_rec)
+        if log_frames:
+            step_rec["frame"] = describe_frame(
+                goal, pkg, history_before, pruned_all, elements, raw_nodes, (width, height))
         if "stage_ms" in step_rec:
             step_rec["stage_ms"]["sanitize"] = _since(t_sanitize)
         steps_log.append(step_rec)
@@ -1547,6 +1621,10 @@ def run_task_loop(
         "cache_prompt": cache_prompt,
         "execution_backend": backend,
         "total_ms": total_ms,
+        "final_frame": describe_frame(
+            goal, foreground_package(last_nodes) or "", history,
+            prune_ui_tree(last_nodes, width, height, max_nodes=max_nodes), (), last_nodes, (width, height),
+        ) if log_frames and last_nodes else None,
         "recovery_events": list(getattr(c09_adapter, "events", ())),
         "steps": steps_log,
     }
@@ -1556,9 +1634,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--goal", required=True, help="Natural language task goal")
     p.add_argument("--base-url", default=DEFAULT_BASE_URL, help="Local llama-server URL")
-    p.add_argument("--max-steps", type=int, default=10, help="Max planning steps")
+    p.add_argument("--max-steps", type=int, default=MAX_STEPS, help="Max planning steps")
     p.add_argument("--max-nodes", type=int, default=48, help="Max pruned UI elements before token budgeting")
-    p.add_argument("--max-prompt-tokens", type=int, default=500, help="Token budget ceiling for system+user prompt")
+    p.add_argument("--max-prompt-tokens", type=int, default=None,
+                   help="Estimated token ceiling for system+user prompt (default: 400 for compact, else 500)")
     p.add_argument("--no-grammar", action="store_true", help="Disable GBNF action grammar")
     p.add_argument("--cache-prompt", action="store_true", help="Enable KV prefix caching in llama-server (default: off)")
     p.add_argument("--width", type=int, default=1080)
@@ -1575,15 +1654,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--history-vocab", choices=HISTORY_VOCABS, default="v2", help="Must match the planner's training data")
     p.add_argument("--prompt-mode", choices=tuple(PROMPT_MODES), default="v2",
                    help="System prompt; must match the planner's training data (v3 uses compact)")
-    p.add_argument("--history-steps", type=int, default=HISTORY_STEPS,
-                   help="Newest history entries in the prompt; must match the planner's training data")
+    p.add_argument("--history-steps", type=int, default=None,
+                   help="Newest history entries in the prompt (default: 3 for compact, else 5). v3 was trained with 5")
     p.add_argument("--run-id", default="", help="Label for this run (default: generated)")
     p.add_argument("--task", default="", help="Short task label for the logs, e.g. task1 (default: the goal)")
     p.add_argument("--config", default="", help="Configuration label for the logs, e.g. v2-cache-on")
     p.add_argument("--steps-jsonl", type=Path, default=None, help="Append one sanitized JSON line per step")
+    p.add_argument("--no-frames", action="store_true",
+                   help="Leave screens out of the step log. They hold all visible text, sanitized")
     p.add_argument("--telemetry", action="store_true", help="Log battery, temperature, memory and process ids per step")
     p.add_argument("--out", type=Path, default=None, help="Optional JSON output path for step log")
     args = p.parse_args(argv)
+    args.max_prompt_tokens, args.history_steps = resolve_prompt_limits(
+        args.prompt_mode, args.max_prompt_tokens, args.history_steps)
 
     if args.dump_only:
         xml = a11y_bridge.dump_xml(retries=2, windows="active", fresh=True)
@@ -1646,6 +1729,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         config=args.config,
         step_log_path=args.steps_jsonl,
         telemetry_fn=telemetry_fn,
+        log_frames=not args.no_frames,
     )
     if args.out is not None:
         args.out.parent.mkdir(parents=True, exist_ok=True)

@@ -50,6 +50,20 @@ public final class ActionIdentityHostTest {
                 n("pkg", "", "", "[0,0][100,100]", false, true, true, false),
                 n("pkg", "", "", "[0,100][100,200]", false, true, true, false)),
                 "pkg", "", "").error));
+        final ActionIdentity.Node pager = n("pkg", "", "", "[0,377][1080,2400]", false, true, true, false);
+        final ActionIdentity.Node list = n("pkg", "", "", "[0,377][1080,2400]", false, true, true, false);
+        final List<ActionIdentity.Node> twins = nodes(pager, list);
+        final List<Integer> nested = java.util.Arrays.asList(-1, 0);
+        final List<Integer> siblings = java.util.Arrays.asList(-1, -1);
+        final ActionIdentity.Decision inner = ActionIdentity.uniqueScroll(
+                twins, nested, "pkg", "", "[0,377][1080,2400]", true);
+        failed += check("innermost of a same-bounds chain", inner.ok && inner.index == 1);
+        failed += check("same bounds without innermost", "ambiguous_target".equals(
+                ActionIdentity.uniqueScroll(twins, nested, "pkg", "", "[0,377][1080,2400]", false).error));
+        failed += check("same-bounds siblings stay ambiguous", "ambiguous_target".equals(
+                ActionIdentity.uniqueScroll(twins, siblings, "pkg", "", "[0,377][1080,2400]", true).error));
+        failed += check("innermost needs bounds", "ambiguous_target".equals(
+                ActionIdentity.uniqueScroll(twins, nested, "pkg", "", "", true).error));
         failed += check("editable field", ActionIdentity.uniqueEditable(nodes(
                 editable("pkg", "搜索", "", "[100,100][800,200]")),
                 "pkg", "搜索", "[100,100][800,200]").ok);
