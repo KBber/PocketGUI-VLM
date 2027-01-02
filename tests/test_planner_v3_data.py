@@ -474,13 +474,13 @@ class CompareBudgetsTest(TempCase):
         code, text, report = self.run_cli(
             snapshot("search_results", VIDEO, RESULTS["train"]), snapshot("settings_home", SETTINGS, SETTINGS_HOME),
             snapshot("feed", *SCREENS["feed"]))
-        self.assertEqual((0, 3, 9), (code, report["screens"], len(report["configs"])))
+        self.assertEqual((0, 3, 15), (code, report["screens"], len(report["configs"])))
         best = report["recommended"]
         passing = [r for r in report["configs"] if r["ok"]]
         self.assertEqual(min(r["after_goal_mean"] for r in passing), next(
             r["after_goal_mean"] for r in passing if (r["budget"], r["history_steps"]) == tuple(best.values())))
         self.assertIn(f"--max-prompt-tokens {best['budget']} --history-steps {best['history_steps']}", text)
-        self.assertTrue(all(r["tokens_max"] <= r["budget"] for r in report["configs"]))
+        self.assertTrue(all(r["tokens_max"] <= r["budget"] or (r["over_budget"] and not r["ok"]) for r in report["configs"]))
 
     def test_no_screen_text_in_the_output(self):
         _, text, report = self.run_cli(snapshot("search_results", VIDEO, RESULTS["train"]), argv=["--budgets", "200", "400"])

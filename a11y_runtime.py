@@ -23,6 +23,7 @@ from a11y_identity import (
     content_dict,
     relocate,
     require_same_content,
+    has_same_bounds_scroll,
     resolve_main_scroll,
     snapshot_content,
     snapshot_identity,
@@ -301,6 +302,7 @@ def execute_scroll(
     receipt = a11y_bridge.scroll(
         target.attr.get("package", expected_pkg), "forward",
         label=label, bounds=target.bounds, readback=False,
+        **({"innermost": True} if has_same_bounds_scroll(before, target) else {}),
     )
     classified = classify_receipt(receipt)
     try:

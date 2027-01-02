@@ -277,6 +277,16 @@ final class ActionIdentity {
     }
 
     static Decision uniqueScroll(List<Node> nodes, String pkg, String label, String bounds) {
+        return uniqueScroll(nodes, null, pkg, label, bounds, false);
+    }
+
+    /**
+     * {@code parents} holds each node's parent index, or -1 for a root. With {@code innermost},
+     * several nested scrollables sharing the given bounds resolve to the deepest one, such as the
+     * list inside a ViewPager. Matches that are not nested in each other stay ambiguous.
+     */
+    static Decision uniqueScroll(List<Node> nodes, List<Integer> parents, String pkg, String label,
+            String bounds, boolean innermost) {
         if (pkg == null || pkg.isEmpty()) {
             return Decision.fail("missing_identity");
         }
@@ -302,9 +312,26 @@ final class ActionIdentity {
             return Decision.fail("target_missing");
         }
         if (hits.size() != 1) {
+            // Nodes are in pre-order, so the deepest node of a chain is the last match.
+            final int last = hits.get(hits.size() - 1);
+            if (innermost && parents != null && bounds != null && !bounds.isEmpty()
+                    && allAncestors(hits, last, parents)) {
+                return Decision.hit(last);
+            }
             return Decision.fail("ambiguous_target");
         }
         return Decision.hit(hits.get(0));
+    }
+
+    /** True if every other hit is an ancestor of {@code node}. */
+    private static boolean allAncestors(List<Integer> hits, int node, List<Integer> parents) {
+        int found = 0;
+        for (int cur = parents.get(node); cur >= 0; cur = parents.get(cur)) {
+            if (hits.contains(cur)) {
+                found++;
+            }
+        }
+        return found == hits.size() - 1;
     }
 
     /** Remembers completed action ids so a retried socket write cannot click twice. */

@@ -25,7 +25,7 @@ public final class TreeService extends AccessibilityService {
     private BridgeServer server;
     private final ActionIdentity.Ledger actionLedger = new ActionIdentity.Ledger();
     private static final int FG_ID = 1;
-    private static final String FG_CHANNEL = "pocketgui_bridge";
+    private static final String FG_CHANNEL = "androidgui_bridge";
 
     static boolean isConnected() {
         return connected;
@@ -45,20 +45,20 @@ public final class TreeService extends AccessibilityService {
         connected = true;
     }
 
-    /** HyperOS freezes cached accessibility processes while a third-party app is foreground. */
+    /** OEM freezes cached accessibility processes while a third-party app is foreground. */
     private void startBridgeForeground() {
         if (Build.VERSION.SDK_INT >= 26) {
             final NotificationManager nm = getSystemService(NotificationManager.class);
             if (nm != null && nm.getNotificationChannel(FG_CHANNEL) == null) {
                 nm.createNotificationChannel(new NotificationChannel(
-                        FG_CHANNEL, "PocketGUI Bridge", NotificationManager.IMPORTANCE_LOW));
+                        FG_CHANNEL, "AndroidGui Bridge", NotificationManager.IMPORTANCE_LOW));
             }
         }
         final Notification.Builder b = Build.VERSION.SDK_INT >= 26
                 ? new Notification.Builder(this, FG_CHANNEL)
                 : new Notification.Builder(this);
         final Notification notification = b
-                .setContentTitle("PocketGUI Bridge")
+                .setContentTitle("AndroidGui Bridge")
                 .setContentText("只读控件树，仅响应 USB 调试连接")
                 .setSmallIcon(android.R.drawable.ic_menu_view)
                 .setOngoing(true)
@@ -159,11 +159,11 @@ public final class TreeService extends AccessibilityService {
     }
 
     ActionExecutor.Outcome scroll(String pkg, String label, String bounds, String direction,
-            String actionId, long timeoutMs, boolean readback)
+            boolean innermost, String actionId, long timeoutMs, boolean readback)
             throws org.json.JSONException, InterruptedException {
         synchronized (dumpLock) {
             return new ActionExecutor(this, actionLedger)
-                    .scroll(pkg, label, bounds, direction, actionId, timeoutMs, readback);
+                    .scroll(pkg, label, bounds, direction, innermost, actionId, timeoutMs, readback);
         }
     }
 

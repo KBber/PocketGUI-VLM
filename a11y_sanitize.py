@@ -609,6 +609,16 @@ def safe_log_record(record: Dict) -> Dict:
     }
 
 
+def safe_xml(xml: str) -> Tuple[Optional[str], List[str]]:
+    """(sanitized tree, []) or (None, reasons) if it does not pass review."""
+    try:
+        cleaned = sanitize_xml(xml)
+        issues = review_sanitized({"raw_xml": cleaned})
+    except Exception as exc:
+        return None, [type(exc).__name__]
+    return (None, sorted({issue.split(":")[0] for issue in issues})) if issues else (cleaned, [])
+
+
 def inspect_text(text: str, field: str) -> List[str]:
     return [f"{field}:{hit}" for hit in pii_hits(text)]
 

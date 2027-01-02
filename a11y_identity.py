@@ -336,8 +336,8 @@ def _contains(outer: Node, inner: Node) -> bool:
 
 
 def _is_strip(node: Node, screen: Optional[Tuple[int, int]]) -> bool:
-    """Horizontal tab bar, carousel or other container too flat to be the main vertical scroll."""
-    if node.attr.get("class", "").endswith("HorizontalScrollView"):
+    """Horizontal tab bar, carousel, dropdown or other container that is never the main vertical scroll."""
+    if node.attr.get("class", "").endswith(("HorizontalScrollView", "Spinner")):
         return True
     left, top, right, bottom = node.bounds
     width, height = right - left, bottom - top
@@ -346,6 +346,30 @@ def _is_strip(node: Node, screen: Optional[Tuple[int, int]]) -> bool:
             return True
         width = min(width, screen[1])  # in landscape a full-screen list is wider than it is tall
     return height < width * 0.5
+
+
+def _is_ancestor(outer: Node, inner: Node) -> bool:
+    cur = inner.parent
+    while cur is not None and cur is not outer:
+        cur = cur.parent
+    return cur is not None
+
+
+def _drop_same_bounds_wrappers(pool: Sequence[Node]) -> List[Node]:
+    """Of nested containers with identical bounds (a pager around its list), keep the innermost."""
+    return [
+        n for n in pool
+        if not any(other.bounds == n.bounds and _is_ancestor(n, other) for other in pool if other is not n)
+    ]
+
+
+def has_same_bounds_scroll(nodes: Sequence[Node], target: Node) -> bool:
+    """Would package + bounds alone match more than ``target`` on the phone?"""
+    return any(
+        n is not target and n.bounds == target.bounds and n.flag("enabled") and n.flag("scrollable")
+        and n.attr.get("package") == target.attr.get("package")
+        for n in nodes
+    )
 
 
 def resolve_main_scroll(
@@ -358,10 +382,11 @@ def resolve_main_scroll(
 ) -> Node:
     """Pick the unique main scroll container, or raise RelocateError.
 
-    Nested pagers with identical bounds stay ambiguous unless ``label`` uniquely
-    identifies one. A strictly inner container may be chosen when it is unique.
-    Without ``label`` or ``bounds``, tab bars and other strips are never the main scroll,
-    even when nothing else on the screen can scroll.
+    Of nested containers with identical bounds the innermost is used, e.g. the list inside a
+    ViewPager. Containers with identical bounds that are not nested stay ambiguous.
+    A strictly inner container may be chosen when it is unique.
+    Without ``label`` or ``bounds``, tab bars, dropdowns and other strips are never the main
+    scroll, even when nothing else on the screen can scroll.
     """
     pkg = expected_pkg or foreground_package(nodes)
     scrollables = [
@@ -390,6 +415,7 @@ def resolve_main_scroll(
         pool = [n for n in pool if not _is_strip(n, screen)]
         if not pool:
             raise RelocateError("target_missing")
+    pool = _drop_same_bounds_wrappers(pool)
     if len(pool) > 1:
         inner = [n for n in pool if not any(_contains(n, other) for other in pool if other is not n)]
         if len(inner) == 1:

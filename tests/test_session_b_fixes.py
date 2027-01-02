@@ -201,6 +201,7 @@ def pager(bounds, desc="", cls="androidx.viewpager.widget.ViewPager", children="
 
 
 FULL, MAIN, TABS = (0, 0, 1080, 2356), (0, 121, 1080, 2221), (138, 121, 937, 242)
+RECYCLER = "androidx.recyclerview.widget.RecyclerView"
 TAB_BAR = pager(TABS, cls="android.widget.HorizontalScrollView")
 FEED = screen(pager(FULL, children=pager(FULL, children=TAB_BAR + pager(MAIN, desc="视频", children=node("标题", y=1900)))))
 COLD = screen(pager(FULL, children=pager(FULL, children=TAB_BAR)))
@@ -222,11 +223,62 @@ class MainScroll(AdapterCase):
         self.do({"action": "swipe_up"})
         self.assertEqual([("scroll", MAIN)], self.phone.calls)
 
-    def test_twin_outer_pagers_stay_ambiguous(self):
-        self.assertEqual("ambiguous_target", self.refused(COLD))
-        self.start(COLD.replace("</hierarchy>", node("标题") + "</hierarchy>"))
+    def swipe(self, xml):
+        self.start(xml.replace("</hierarchy>", node("标题") + "</hierarchy>"))
+        return self.do({"action": "swipe_up"})
+
+    def target(self, xml):
+        found = resolve_main_scroll(tree(xml), APP, screen=(W, H))
+        return found.attr["class"].rpartition(".")[2], found.attr["content-desc"]
+
+    def test_nested_twin_pagers_use_the_inner_one(self):
+        cold = screen(pager(FULL, desc="outer", children=pager(FULL, desc="inner", children=TAB_BAR)))
+        self.assertEqual(("ViewPager", "inner"), self.target(cold))
+        self.assertTrue(self.swipe(COLD)["ok"])
+        self.assertEqual([("scroll", FULL)], self.phone.calls)
+
+    def test_list_inside_a_same_size_pager(self):
+        """Results pages: 29 of the 34 captures that used to fail."""
+        box = (0, 377, 1080, 2400)
+        rows = pager(box, desc="list", cls=RECYCLER, children=node("标题", y=900))
+        inner = pager(box, children=rows)
+        for name, xml in {
+            "pager": screen(inner), "extra pager": screen(pager(box, children=inner)),
+            "extra ScrollView": screen(pager(box, cls="android.widget.ScrollView", children=inner)),
+            "larger outer pager": screen(pager((0, 0, 1080, 2400), children=inner)),
+            "plain view between": screen(pager(box, children=node(y=377, h=2023, children=rows))),
+        }.items():
+            with self.subTest(name):
+                self.assertEqual(("RecyclerView", "list"), self.target(xml))
+                self.assertTrue(self.swipe(xml)["ok"])
+                self.assertEqual("RecyclerView", self.phone.scrolled)
+
+    def test_older_service_refuses_instead_of_guessing(self):
+        box = (0, 377, 1080, 2400)
+        self.start(screen(pager(box, children=pager(box, cls=RECYCLER, children=node("标题", y=900)))))
+        self.phone.knows_innermost = False
         self.assertEqual("ambiguous_target", self.do({"action": "swipe_up"})["error"])
+
+    def test_dropdowns_are_never_the_main_scroll(self):
+        main = pager((0, 430, 1080, 2400), desc="list", cls=RECYCLER)
+        drops = [pager((x, 300, x + 89, 396), cls="android.widget.Spinner") for x in (100, 500)]
+        for size in ((W, H), None):
+            with self.subTest(size):
+                self.assertEqual((0, 430, 1080, 2400), self.resolve(screen(main, *drops), screen=size))
+        self.assertEqual("target_missing", self.refused(screen(*drops)))
+
+    def test_same_bounds_without_nesting_stay_ambiguous(self):
+        xml = screen(pager(MAIN), pager(MAIN, cls=RECYCLER))
+        self.assertEqual("ambiguous_target", self.refused(xml))
+        self.assertEqual("ambiguous_target", self.swipe(xml)["error"])
         self.assertEqual([], self.phone.calls)
+
+    def test_bridge_sends_innermost_only_when_needed(self):
+        with mock.patch.object(a11y_bridge, "request", return_value=({"ok": True}, b"")) as request:
+            a11y_bridge.scroll(APP, bounds=MAIN)
+            self.assertNotIn("innermost", request.call_args.kwargs)
+            a11y_bridge.scroll(APP, bounds=MAIN, innermost=True)
+            self.assertEqual(1, request.call_args.kwargs["innermost"])
 
     def test_strips_of_any_class_are_skipped(self):
         recycler = "androidx.recyclerview.widget.RecyclerView"

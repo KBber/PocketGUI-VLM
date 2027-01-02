@@ -68,6 +68,8 @@ class FakeBridge:
         self.replies = {}     # command -> list of canned receipts, used first
         self.rids = []        # rid passed to each focus / set_text
         self.before = {}      # command -> callable, run when the request arrives
+        self.knows_innermost = True
+        self.scrolled = ""    # class of the container the last scroll acted on
 
     def sent(self, *names):
         return [c for c in self.calls if not names or c[0] in names]
@@ -135,8 +137,24 @@ class FakeBridge:
     def set_text(self, package, label, bounds, text, *, rid="", **_):
         return self._field("set_text", text, package, label, bounds, rid)
 
-    def scroll(self, package, direction="forward", *, label="", bounds=None, **_):
-        return self._run("scroll", tuple(bounds) if bounds else None)
+    def scroll(self, package, direction="forward", *, label="", bounds=None, innermost=False, **_):
+        """Matching follows ActionIdentity.uniqueScroll. `knows_innermost=False` is an older service."""
+        def error():
+            hits = [n for n in ui_tree.parse(self.xml)
+                    if n.attr["package"] == package and n.flag("scrollable") and n.flag("enabled")
+                    and (not bounds or n.bounds == tuple(bounds))]
+            if not hits:
+                return "target_missing"
+            above, cur = [], hits[-1].parent
+            while cur is not None:
+                above.append(cur)
+                cur = cur.parent
+            chain = innermost and self.knows_innermost and all(any(h is a for a in above) for h in hits[:-1])
+            if len(hits) > 1 and not chain:
+                return "ambiguous_target"
+            self.scrolled = hits[-1].attr["class"].rpartition(".")[2]
+            return None
+        return self._run("scroll", tuple(bounds) if bounds else None, error=error)
 
     def back(self, *, package="", **_):
         return self._run("back")
@@ -435,6 +453,52 @@ class RecoveryAndHistoryTests(AdapterCase):
         prep = self.adapter.prepare_step(ui_tree.parse(WEB))
         self.assertEqual((True, "wrong_app"), (prep["stop"], prep["reason"]))
         self.assertEqual(([("back",)], [APP]), (self.phone.calls, self.launches))
+
+    def stuck(self, n=3):
+        """`n` steps that achieve nothing, then the next prepare_step."""
+        for _ in range(n):
+            self.adapter.note_failure("x")
+        return self.adapter.prepare_step(ui_tree.parse(self.phone.xml))
+
+    def test_failures_on_a_valid_page_never_leave_it(self):
+        self.start(RESULTS)
+        prep = self.stuck()
+        self.assertFalse(prep["stop"])
+        self.assertIn("端侧推理教程", [n.attr["text"] for n in prep["nodes"]])
+        self.assertEqual(("replan", None), (self.adapter.events[-1]["rung"], self.adapter.events[-1]["recovered"]))
+        prep = self.stuck()
+        self.assertEqual((True, "consecutive_failures"), (prep["stop"], prep["reason"]))
+        self.assertIs(False, self.adapter.events[0]["recovered"])
+        self.assertEqual(([], []), (self.phone.calls, self.launches))
+
+    def test_replan_counts_as_recovered_only_after_progress(self):
+        self.start(RESULTS)
+        self.stuck()
+        self.phone.effects["click"] = DETAIL
+        self.adapter._proposal_open = False
+        self.assertTrue(self.click("端侧推理教程")["ok"])
+        self.assertIs(True, self.adapter.events[-1]["recovered"])
+        self.assertFalse(self.stuck()["stop"])  # progress gives a later streak its own replan
+        self.assertEqual(["replan", "replan"], [e["rung"] for e in self.adapter.events])
+
+    def test_replan_is_unresolved_if_the_run_ends_first(self):
+        self.start(DETAIL)
+        report = self.loop(*['{"action":"done","result":"已收藏端侧推理教程"}'] * 4, goal="收藏端侧推理教程")
+        self.assertEqual([("replan", None)], [(e["rung"], e["recovered"]) for e in report["recovery_events"]])
+        self.assertEqual([], self.phone.calls)
+
+    def test_failures_on_home_still_open_the_target(self):
+        self.start(LAUNCHER, allowed_packages=(HOME,))
+        self.assertFalse(self.stuck()["stop"])
+        self.assertEqual(([], [APP]), (self.phone.calls, self.launches))
+        self.assertIs(True, self.adapter.events[-1]["recovered"])
+
+    def test_back_that_lands_on_home_is_not_a_recovery(self):
+        self.start(WEB, allowed_packages=(HOME,))
+        self.phone.effects["back"] = LAUNCHER
+        self.assertFalse(self.adapter.prepare_step(ui_tree.parse(WEB))["stop"])
+        event = self.adapter.events[-1]
+        self.assertEqual(("back", False, True), (event["rung"], event["recovered"], event["landed_on_home"]))
 
     def test_revocation_during_recovery_blocks_relaunch(self):
         self.start(WEB)

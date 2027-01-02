@@ -5,7 +5,8 @@ For every screen and every (budget, history steps) pair this builds the real pla
 checks which important controls are still in it: result cards, search, the "my device" row, text
 fields and bookmarks. The recommended pair is the cheapest one that
   - keeps at least one result card on every results screen, and
-  - keeps every important control that the reference (largest budget, longest history) keeps.
+  - keeps every important control that the reference (largest budget, longest history) keeps, and
+  - is not exceeded by the system prompt, goal and history alone (`over`: screens where it is).
 
 The table has counts only. --out also lists the failing screens as file:line, so that you can look
 them up locally. Neither has screen text, app names or episode ids.
@@ -115,8 +116,10 @@ def compare(screens: Sequence[Dict[str, Any]], configs: Sequence[Config], prompt
                 if role != "result_card" and ids - g["kept"][role]:
                     lost.setdefault(role, []).append(screen["where"])
         no_card = [s["where"] for s, g in zip(screens, got) if "result_card" in g["kept"] and not g["kept"]["result_card"]]
+        over = sum(g["tokens"] > config[0] for g in got)
         rows.append({
-            "budget": config[0], "history_steps": config[1], "ok": bool(cards) and not no_card and not lost,
+            "budget": config[0], "history_steps": config[1], "ok": bool(cards) and not no_card and not lost and not over,
+            "over_budget": over,
             "results_screens": len(cards), "results_screens_with_card": sum(c > 0 for c in cards), "cards_kept": cards,
             "lost_controls": {role: len(v) for role, v in lost.items()},
             "failing_screens": {**lost, **({"result_card": no_card} if no_card else {})},
@@ -140,13 +143,13 @@ def compare(screens: Sequence[Dict[str, Any]], configs: Sequence[Config], prompt
 def render(report: Dict[str, Any]) -> str:
     kinds = ", ".join(f"{k} {n}" for k, n in report["screen_kinds"].items())
     out = [f"{report['screens']} screens ({kinds}), prompt {report['prompt_mode']}", "",
-           "budget  steps  ok   results with card  cards kept     lost controls         controls  max tok  after goal"]
+           "budget  steps  ok   results with card  cards kept     lost controls         controls  max tok  over  after goal"]
     for r in report["configs"]:
         lost = ", ".join(f"{k} x{n}" for k, n in r["lost_controls"].items()) or "-"
         with_card = f"{r['results_screens_with_card']}/{r['results_screens']}"
         cards = ",".join(map(str, r["cards_kept"])) or "-"
         out.append(f"{r['budget']:>6}  {r['history_steps']:>5}  {'yes' if r['ok'] else 'no ':<3}  {with_card:<17}  {cards:<13}  "
-                   f"{lost:<20}  {r['controls_mean']:>8}  {r['tokens_max']:>7}  {r['after_goal_mean']:>10}")
+                   f"{lost:<20}  {r['controls_mean']:>8}  {r['tokens_max']:>7}  {r['over_budget']:>4}  {r['after_goal_mean']:>10}")
     best = report["recommended"]
     out.append("")
     if best:
@@ -161,7 +164,7 @@ def render(report: Dict[str, Any]) -> str:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("captures", nargs="+", type=Path, help="real_tree_v1 JSONL files")
-    p.add_argument("--budgets", nargs="+", type=int, default=[350, 375, 400])
+    p.add_argument("--budgets", nargs="+", type=int, default=[192, 320, 350, 375, 400])
     p.add_argument("--history-steps", nargs="+", type=int, default=[5, 4, 3], choices=range(1, len(HISTORY) + 1))
     p.add_argument("--prompt-mode", choices=tuple(PROMPT_MODES), default="compact")
     p.add_argument("--out", type=Path, default=None, help="Also write the report as JSON")

@@ -339,6 +339,33 @@ class TaskRuns(DryRun):
         self.assertEqual(160.0, rows[0]["stage_ms"]["dispatch"])  # focus and set_text
         self.assertTrue(report["run_id"].startswith("run-"))
 
+    def test_every_step_logs_a_replayable_screen(self):
+        rows_xml = "".join(button(f"第{i}条视频的标题", y=300 + 40 * i, h=40) for i in range(40))
+        page = with_private_row(screen(field("端侧推理"), node(y=300, h=1700, children=rows_xml)))
+        self.start(page)
+        self.device(launch_to=page)
+        self.model('{"action":"swipe_up"}', '{"action":"swipe_up"}')
+        report, rows = self.cli("查找端侧推理", APP, "--max-steps", "2", "--prompt-mode", "compact", "--history-vocab", "v3")
+        self.assertEqual((400, 3), (report["max_prompt_tokens"], report["history_steps"]))
+        frame = rows[1]["frame"]
+        self.assertEqual(1, len(frame["history"]))  # as it was before this step
+        ids = [e["id"] for e in frame["elements"] if e["id"] is not None]
+        self.assertEqual(list(range(rows[1]["pruned_node_count"])), sorted(ids))
+        self.assertGreater(len(frame["elements"]), len(ids))  # what the budget dropped is logged too
+        self.assertEqual(rows[1]["raw_node_count"], len(ui_tree.parse(frame["raw_xml"])))
+        self.assertEqual(["[redacted]"], [e["label"] for e in frame["elements"] if "edt" in e["flags"]])
+        self.assertEqual(APP, report["final_frame"]["pkg"])
+        self.steps.unlink()
+        self.model('{"action":"swipe_up"}')
+        report, rows = self.cli("查找", APP, "--max-steps", "1", "--no-frames")
+        self.assertEqual((False, None), ("frame" in rows[0], report["final_frame"]))
+
+    def test_default_step_cap(self):
+        self.start(RESULTS)
+        self.device(launch_to=RESULTS)
+        self.model(*['{"action":"back"}'] * 30)
+        self.assertEqual(15, self.cli("查找", APP)[0]["max_steps"])
+
     def test_bad_model_output_and_errors_stay_private(self):
         for output in (
             RuntimeError("password=hunter2 for user@example.com"),

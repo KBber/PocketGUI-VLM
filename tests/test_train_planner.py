@@ -179,7 +179,9 @@ class InputGateTest(TempCase):
                      "--train-size", "600", "--val-size", "100", "--train-out", str(self.train), "--val-out", str(self.val),
                      "--manifest-out", str(self.tmp / "b04_planner_manifest.json"),
                      "--train-parquet", str(self.tmp / "none"), "--val-parquet", str(self.tmp / "none")])
-        self.assertEqual(0, self.cli("--version-tag", "v3", "--validate-only"))
+        self.assertEqual(0, self.cli("--version-tag", "v3.1", "--validate-only"))
+        self.assertEqual(1, self.cli("--version-tag", "v3", "--validate-only"))
+        self.assertIn("history keeps 3 steps, not 5", self.stdout)
         self.assertEqual(1, self.cli("--validate-only"))
         self.assertIn("not 'v2'", self.stdout)
 
@@ -223,13 +225,15 @@ class PlanTest(TempCase):
             "lora_dropout", "weight_decay", "seed", "lr_scheduler_type", "save_total_limit", "dataset")))
 
     def test_every_v3_tag_selects_the_v3_contract(self):
-        for tag, budget in {"v3": 400, "v3.0": 400, "v3.1": 350, "V3.1": 350, "v3.1-rc1": 350, "v3.2": 350,
+        for tag, budget in {"v3": 400, "v3.0": 400, "v3.1": 400, "V3.1": 400, "v3.1-rc1": 400, "v3.2": 400, "v3.1_350": 350,
                             "v3_350": 350, "v3-400": 400, "v3.1_400": 400, "v3-big": 400}.items():
             with self.subTest(tag):
                 plan = self.plan("--version-tag", tag)
                 self.assertEqual(("compact", "v3", budget, True), (
                     plan["prompt_mode"], plan["history_vocab"], plan["max_prompt_tokens"],
                     plan["training_config"]["forbid_home_back"]))
+                # v3 itself was trained with 5 history steps; everything after it uses 3.
+                self.assertEqual(3 if tag.lower().startswith("v3.") and tag != "v3.0" else 5, plan["history_steps"])
         self.assertEqual(400, self.plan("--version-tag", "v3.1", "--max-prompt-tokens", 400)["max_prompt_tokens"])
         self.assertEqual(350, self.plan("--version-tag", "v3", "--max-prompt-tokens", 350)["max_prompt_tokens"])
         self.assertEqual("v2", self.plan("--version-tag", "v30")["prompt_mode"])
