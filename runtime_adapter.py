@@ -26,7 +26,9 @@ from a11y_identity import (
 )
 from a11y_verify import classify_tree, favorite_identity_key, page_signature
 from permission_guard import HARD_BLOCKED_ACTIONS, PermissionGuard
-from scripts.exp_a11y_tree_planner import _SAVE_GOAL_KEYWORDS, DonePolicy, is_home_package, make_done_verifier
+from scripts.exp_a11y_tree_planner import (
+    _SAVE_GOAL_KEYWORDS, DonePolicy, _extract_quoted_terms, is_home_package, make_done_verifier,
+)
 from ui_tree import Node, foreground_package, parse
 
 PLANNER_ACTIONS = frozenset({"click", "type", "swipe_up", "back"})
@@ -112,6 +114,28 @@ def _search_ime_enter_field(live: Node, fresh: Sequence[Node], pkg: str) -> Opti
         and classify_input(n) == "type"
     ]
     return live if len(fields) == 1 and fields[0] is live else None
+
+
+# A caption cut short on an opened page: `… 好多人在自... 展开`.
+_CUT_SHORT = re.compile(r"\s*(?:\.{3}|…)\s*(?:展开|全文|查看全文|more)?\s*$", re.IGNORECASE)
+MIN_CAPTION_MATCH = 12  # characters; shorter openings are shared by unrelated posts
+
+
+def _full_caption(card_labels: Sequence[str], nodes: Sequence[Node]) -> str:
+    """The card's own label that a shortened text on this page is the beginning of, or ""."""
+    def squeeze(text: str) -> str:
+        return re.sub(r"\s+", "", text)
+    full = [(squeeze(v), v) for v in card_labels]
+    for n in nodes:
+        if _is_editable_node(n):
+            continue
+        for text in (n.attr.get("text") or "", n.attr.get("content-desc") or ""):
+            start = squeeze(_CUT_SHORT.sub("", text))
+            if _CUT_SHORT.search(text) and len(start) >= MIN_CAPTION_MATCH:
+                found = {v for short, v in full if short.startswith(start)}
+                if len(found) == 1:
+                    return found.pop()
+    return ""
 
 
 def _suggestion_row(field: Node, fresh: Sequence[Node], pkg: str) -> Optional[Node]:
@@ -218,6 +242,8 @@ class A11yRuntimeAdapter:
         self._uncertain: set = set()
         self._bookmark_unresolved = False
         self._bookmarked: Optional[ContentIdentity] = None
+        self._query = ""  # last text this run typed and saw land
+        self._opened_card: Tuple[str, ...] = ()  # labels of the last card tapped on that query's results
 
     # ---------------------------------------------------------------- tree access
 
@@ -479,10 +505,12 @@ class A11yRuntimeAdapter:
         kind = classify_input(live)
         if kind in HARD_BLOCKED_ACTIONS:
             return self._refuse(kind, "blocked_action")
-        return self._finish("type", a11y_runtime.execute_input(
+        result = a11y_runtime.execute_input(
             live, fresh, text, width, height, expected_pkg=pkg,
             dump_fn=self._settled_dump, gate=self._gate("type"),
-        ))
+        )
+        self._query, self._opened_card = text.strip() if result["verified"] else "", ()
+        return self._finish("type", result)
 
     def _click(self, live, fresh, planned, pkg, width, height) -> Dict[str, Any]:
         kind = classify_click(live)
@@ -525,9 +553,27 @@ class A11yRuntimeAdapter:
                 self._bookmarked = snapshot_content(fresh, pkg)
             elif result["performed"] is not False:
                 self._bookmark_unresolved = True
-        elif result["performed"] is None:
-            self._uncertain.add(key)
+        else:
+            if result["performed"] is None:
+                self._uncertain.add(key)
+            # Any other tap keeps the card: it only counts on a page that shows its caption.
+            has_caption = any(len(v) >= MIN_CAPTION_MATCH for v in live.labels())
+            if result["performed"] is not False and has_caption and self._query and any(
+                self._query == (n.attr.get(k) or "").strip()
+                for n in fresh if n is not live for k in ("text", "content-desc")
+            ):
+                self._opened_card = tuple(live.labels())
         return self._finish(kind, result)
+
+    def opened_item_text(self, goal: str, nodes: Sequence[Node]) -> str:
+        """Full caption of the item on screen, as read from the result card this run opened.
+
+        Empty unless this run typed the query quoted in the goal, tapped a card while that query was
+        shown, and the page now shows the beginning of that card's caption.
+        """
+        if not self._opened_card or self._query not in _extract_quoted_terms(goal):
+            return ""
+        return _full_caption(self._opened_card, nodes)
 
     # ---------------------------------------------------------------- results
 
@@ -598,9 +644,15 @@ class A11yRuntimeAdapter:
         confirmed = (
             self._bookmarked is not None and any(favorite_state(n) == "saved" for n in fresh)
             and self._bookmarked.same_as(snapshot_content(fresh, pkg)))
-        ok, reason = make_done_verifier(DonePolicy(require_saved=False, saved_item_confirmed=confirmed))({
-            "goal": goal, "result": claim, "pkg": pkg, "elements": (), "raw_nodes": fresh,
-        })
+        verifier = make_done_verifier(DonePolicy(require_saved=False, saved_item_confirmed=confirmed))
+        evidence = {"goal": goal, "result": claim, "pkg": pkg, "elements": (), "raw_nodes": fresh}
+        ok, reason = verifier(evidence)
+        accepted = "ok"
+        if not ok and reason.endswith("quoted_topic_absent"):
+            item_text = self.opened_item_text(goal, fresh)
+            if item_text:
+                ok, reason = verifier({**evidence, "item_text": item_text})
+                accepted = "ok:opened_card"  # the log shows that the page alone was not enough
         if not ok:
             return False, reason
         # The shared verifier accepts any one matching word, so check claimed numbers separately.
@@ -613,4 +665,4 @@ class A11yRuntimeAdapter:
                 return False, "save_not_verified"
             if not self._bookmarked.same_as(snapshot_content(fresh, pkg)):
                 return False, "content_changed"
-        return True, "ok"
+        return True, accepted
