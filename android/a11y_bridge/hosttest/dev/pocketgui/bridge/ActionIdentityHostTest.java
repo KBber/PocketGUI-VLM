@@ -56,14 +56,24 @@ public final class ActionIdentityHostTest {
         final List<Integer> nested = java.util.Arrays.asList(-1, 0);
         final List<Integer> siblings = java.util.Arrays.asList(-1, -1);
         final ActionIdentity.Decision inner = ActionIdentity.uniqueScroll(
-                twins, nested, "pkg", "", "[0,377][1080,2400]", true);
+                twins, nested, "pkg", "", "[0,377][1080,2400]", ActionIdentity.INNERMOST);
         failed += check("innermost of a same-bounds chain", inner.ok && inner.index == 1);
         failed += check("same bounds without innermost", "ambiguous_target".equals(
-                ActionIdentity.uniqueScroll(twins, nested, "pkg", "", "[0,377][1080,2400]", false).error));
+                ActionIdentity.uniqueScroll(twins, nested, "pkg", "", "[0,377][1080,2400]", ActionIdentity.UNNESTED).error));
         failed += check("same-bounds siblings stay ambiguous", "ambiguous_target".equals(
-                ActionIdentity.uniqueScroll(twins, siblings, "pkg", "", "[0,377][1080,2400]", true).error));
+                ActionIdentity.uniqueScroll(twins, siblings, "pkg", "", "[0,377][1080,2400]", ActionIdentity.INNERMOST).error));
         failed += check("innermost needs bounds", "ambiguous_target".equals(
-                ActionIdentity.uniqueScroll(twins, nested, "pkg", "", "", true).error));
+                ActionIdentity.uniqueScroll(twins, nested, "pkg", "", "", ActionIdentity.INNERMOST).error));
+        final List<ActionIdentity.Node> three = nodes(pager, pager, list);
+        final ActionIdentity.Decision around = ActionIdentity.uniqueScroll(three,
+                java.util.Arrays.asList(-1, 0, 1), "pkg", "", "[0,377][1080,2400]", ActionIdentity.OUTWARD);
+        failed += check("outward is directly around the innermost", around.ok && around.index == 1);
+        failed += check("outward with siblings stays ambiguous", "ambiguous_target".equals(
+                ActionIdentity.uniqueScroll(twins, siblings, "pkg", "", "[0,377][1080,2400]",
+                        ActionIdentity.OUTWARD).error));
+        failed += check("outward needs a nested pair", "stale_control".equals(
+                ActionIdentity.uniqueScroll(nodes(list), java.util.Arrays.asList(-1), "pkg", "",
+                        "[0,377][1080,2400]", ActionIdentity.OUTWARD).error));
         failed += check("editable field", ActionIdentity.uniqueEditable(nodes(
                 editable("pkg", "搜索", "", "[100,100][800,200]")),
                 "pkg", "搜索", "[100,100][800,200]").ok);

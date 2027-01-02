@@ -207,6 +207,95 @@ FEED = screen(pager(FULL, children=pager(FULL, children=TAB_BAR + pager(MAIN, de
 COLD = screen(pager(FULL, children=pager(FULL, children=TAB_BAR)))
 
 
+def photo_post(title="水族馆", photo=1, photos_cls="androidx.viewpager.widget.ViewPager"):
+    """A feed post whose photo carousel has the same bounds as the feed around it."""
+    marks = "".join(button(f"图片{i}", x=40 * i, y=2171 - photo, w=36, h=50, selected=i == photo) for i in (1, 2, 3))
+    photos = pager(MAIN, desc="photos", cls=photos_cls, children=node(title, y=1900))
+    return screen(pager(FULL, children=TAB_BAR + pager(MAIN, desc="feed", children=photos)), button("搜索", y=121), marks)
+
+
+class PhotoPostScroll(AdapterCase):
+    """Step B: 19 of 31 feed swipes turned the photos of one post and were logged as `changed`."""
+
+    def on_post(self, last_photo=3, **kw):
+        self.start(photo_post(**kw))
+        self.photo = 1
+
+        def effect(*_):
+            if self.phone.scrolled_desc == "feed":
+                return photo_post("下一条视频")
+            self.photo = min(self.photo + 1, last_photo)
+            return photo_post(photo=self.photo, **kw)
+        self.phone.effects["scroll"] = effect
+
+    def swipe(self):
+        result = self.do({"action": "swipe_up"})
+        return self.phone.scrolled_desc, result["planner_state"], result["verified"]
+
+    def test_second_swipe_moves_the_feed(self):
+        self.on_post()
+        self.assertEqual(("photos", "unchanged", False), self.swipe())
+        self.assertEqual(1, self.adapter._failures)
+        self.assertEqual(("feed", None, True), self.swipe())
+        self.assertEqual(0, self.adapter._failures)
+        # The next page starts from the innermost container again.
+        self.assertEqual("photos", self.swipe()[0])
+
+    def test_rejected_at_the_last_photo_also_steps_outward(self):
+        self.on_post()
+        self.phone.replies["scroll"] = [{"error": "action_rejected"}]
+        self.assertEqual("action_rejected", self.do({"action": "swipe_up"})["error"])
+        self.assertEqual(("feed", None, True), self.swipe())
+
+    def test_containers_alternate_when_neither_moves(self):
+        self.on_post()
+        self.phone.effects["scroll"] = None
+        self.assertEqual(["photos", "feed", "photos"], [self.swipe()[0] for _ in range(3)])
+
+    def test_turning_photos_does_not_close_a_replan(self):
+        self.on_post()
+        self.adapter._failures = self.adapter.failure_limit
+        self.swipe()
+        self.assertIsNone(self.adapter.events[-1]["recovered"])
+        self.swipe()
+        self.assertIs(True, self.adapter.events[-1]["recovered"])
+
+    def test_progress_elsewhere_forgets_the_page(self):
+        self.on_post()
+        self.swipe()
+        self.phone.effects["click"] = RESULTS
+        self.click("搜索")
+        self.phone.xml = photo_post("另一条")
+        self.assertEqual("photos", self.swipe()[0])
+
+    def test_lost_reply_does_not_step_outward(self):
+        self.on_post()
+        self.phone.replies["scroll"] = [{"error": "timed out"}]
+        self.do({"action": "swipe_up"})
+        self.assertEqual("photos", self.swipe()[0])
+
+    def test_end_of_a_list_never_reaches_the_tab_pager(self):
+        box = (0, 377, 1080, 2400)
+        self.start(screen(pager(box, desc="tabs", children=pager(box, desc="list", cls=RECYCLER, children=node("标题", y=900)))))
+        for _ in range(3):
+            self.assertEqual(("list", "unchanged", False), self.swipe())
+
+    def test_older_service_scrolls_nothing_when_asked_outward(self):
+        self.on_post()
+        self.swipe()
+        self.phone.knows_innermost = False
+        result = self.do({"action": "swipe_up"})
+        self.assertEqual(("ambiguous_target", 2), (result["error"], self.photo))
+
+    def test_history_and_log_say_unchanged(self):
+        self.on_post()
+        report = self.loop(*['{"action":"swipe_up"}'] * 2)
+        self.assertEqual(["unchanged", "changed"], [s["state_diff"] for s in report["steps"]])
+        self.assertEqual("no_ui_change", report["steps"][0]["root_cause"])
+        self.assertTrue(report["steps"][0]["ui_changed"])  # the raw comparison is still logged
+        self.assertIn("1:swipe_up->unchanged", self.chat.call_args.kwargs["messages"][1]["content"])
+
+
 class MainScroll(AdapterCase):
     def resolve(self, xml, **kw):
         return resolve_main_scroll(tree(xml), APP, **{"screen": (W, H), **kw}).bounds
@@ -279,6 +368,13 @@ class MainScroll(AdapterCase):
             self.assertNotIn("innermost", request.call_args.kwargs)
             a11y_bridge.scroll(APP, bounds=MAIN, innermost=True)
             self.assertEqual(1, request.call_args.kwargs["innermost"])
+
+    def test_bridge_sends_outward_alone(self):
+        """An older service ignores it and refuses, where `innermost` would turn the photo again."""
+        with mock.patch.object(a11y_bridge, "request", return_value=({"ok": True}, b"")) as request:
+            a11y_bridge.scroll(APP, bounds=MAIN, innermost=True, outward=True)
+            self.assertEqual(1, request.call_args.kwargs["outward"])
+            self.assertNotIn("innermost", request.call_args.kwargs)
 
     def test_strips_of_any_class_are_skipped(self):
         recycler = "androidx.recyclerview.widget.RecyclerView"

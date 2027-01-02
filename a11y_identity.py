@@ -372,6 +372,19 @@ def has_same_bounds_scroll(nodes: Sequence[Node], target: Node) -> bool:
     )
 
 
+def can_scroll_outward(nodes: Sequence[Node], target: Node) -> bool:
+    """Is ``target`` a pager nested in another scrollable with the same bounds?
+
+    A pager may turn sideways, like the photos of a post inside the feed, so the container around it
+    is worth a try. A list is never left: the pager around it would switch tabs at the list's end.
+    """
+    return "Pager" in target.attr.get("class", "").rpartition(".")[2] and any(
+        n.bounds == target.bounds and n.flag("enabled") and n.flag("scrollable")
+        and n.attr.get("package") == target.attr.get("package") and _is_ancestor(n, target)
+        for n in nodes
+    )
+
+
 def resolve_main_scroll(
     nodes: Sequence[Node],
     expected_pkg: str = "",

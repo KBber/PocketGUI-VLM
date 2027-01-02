@@ -70,6 +70,7 @@ class FakeBridge:
         self.before = {}      # command -> callable, run when the request arrives
         self.knows_innermost = True
         self.scrolled = ""    # class of the container the last scroll acted on
+        self.scrolled_desc = ""
 
     def sent(self, *names):
         return [c for c in self.calls if not names or c[0] in names]
@@ -137,7 +138,7 @@ class FakeBridge:
     def set_text(self, package, label, bounds, text, *, rid="", **_):
         return self._field("set_text", text, package, label, bounds, rid)
 
-    def scroll(self, package, direction="forward", *, label="", bounds=None, innermost=False, **_):
+    def scroll(self, package, direction="forward", *, label="", bounds=None, innermost=False, outward=False, **_):
         """Matching follows ActionIdentity.uniqueScroll. `knows_innermost=False` is an older service."""
         def error():
             hits = [n for n in ui_tree.parse(self.xml)
@@ -149,10 +150,15 @@ class FakeBridge:
             while cur is not None:
                 above.append(cur)
                 cur = cur.parent
-            chain = innermost and self.knows_innermost and all(any(h is a for a in above) for h in hits[:-1])
+            if outward and self.knows_innermost and len(hits) == 1:
+                return "stale_control"
+            chain = (innermost or outward) and self.knows_innermost and all(
+                any(h is a for a in above) for h in hits[:-1])
             if len(hits) > 1 and not chain:
                 return "ambiguous_target"
-            self.scrolled = hits[-1].attr["class"].rpartition(".")[2]
+            hit = hits[-2 if outward and self.knows_innermost else -1]
+            self.scrolled = hit.attr["class"].rpartition(".")[2]
+            self.scrolled_desc = hit.attr["content-desc"]
             return None
         return self._run("scroll", tuple(bounds) if bounds else None, error=error)
 

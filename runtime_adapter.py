@@ -214,6 +214,7 @@ class A11yRuntimeAdapter:
         self._failures = 0
         self._used_rungs: set = set()
         self._open_replan: Optional[Dict[str, Any]] = None
+        self._scroll_outward = False  # the last swipe moved nothing, so try the container around it
         self._uncertain: set = set()
         self._bookmark_unresolved = False
         self._bookmarked: Optional[ContentIdentity] = None
@@ -358,6 +359,7 @@ class A11yRuntimeAdapter:
         does not count.
         """
         self._close_replan(False)
+        self._scroll_outward = False
         for rung in ("back", "relaunch"):
             pkg = foreground_package(nodes)
             if rung in self._used_rungs:
@@ -446,10 +448,18 @@ class A11yRuntimeAdapter:
                 fresh, expected_pkg=pkg, dump_fn=self._settled_dump, gate=self._gate("back"),
             ))
         if act == "swipe_up":
-            return self._finish(act, a11y_runtime.execute_scroll(
+            outward = self._scroll_outward
+            scrolled = a11y_runtime.execute_scroll(
                 fresh, width, height, expected_pkg=pkg,
-                dump_fn=self._settled_dump, gate=self._gate("scroll"),
-            ))
+                dump_fn=self._settled_dump, gate=self._gate("scroll"), outward=outward,
+            )
+            result = self._finish(act, scrolled)
+            # Progress has already cleared the flag. A lost reply or a refusal says nothing about
+            # the container, so only a swipe that reached one and moved nothing sets it.
+            if not scrolled["verified"]:
+                self._scroll_outward = not outward and (
+                    scrolled["performed"] is True or scrolled["error"] == "action_rejected")
+            return result
 
         planned = elements[action["id"]].node
         if planned is None:
@@ -529,7 +539,13 @@ class A11yRuntimeAdapter:
     def _finish(self, kind: str, result: Dict[str, Any]) -> Dict[str, Any]:
         """Translate an a11y_runtime result. `performed=None` never becomes success or failure."""
         performed, verified = result["performed"], bool(result["verified"])
-        changed = bool(PROGRESS_KINDS & set((result["state_diff"] or {}).get("kinds") or ()))
+        diff = result["state_diff"] or {}
+        # A swipe that left the same content showing. Its side effects, such as the next photo of the
+        # same post, are not progress. Another app or an unreadable page is not "the same content".
+        unmoved = (
+            kind == "swipe_up" and performed is True and not verified and diff.get("after_kind") == "ready"
+            and diff.get("package_before") == diff.get("package_after"))
+        changed = not unmoved and bool(PROGRESS_KINDS & set(diff.get("kinds") or ()))
         must_verify = kind in ("favorite", "type")
         if verified or (performed is True and not must_verify):
             outcome, error = "ok", ""
@@ -544,6 +560,7 @@ class A11yRuntimeAdapter:
             self._failures = 0
             self._used_rungs.clear()
             self._close_replan(True)
+            self._scroll_outward = False
         elif error != "permission_revoked":  # the user spoke; the planner did nothing wrong
             self._failures += 1
         dispatched = {True: "yes", None: "maybe", False: "no"}[performed]
@@ -559,7 +576,7 @@ class A11yRuntimeAdapter:
             "elapsed_ms": result["elapsed_ms"],
             "stop": error in STOP_ERRORS and not self._can_replan(kind, error),
             # A lost reply with a visible change is reported to the planner as a change.
-            "planner_state": "changed" if performed is None and changed else None,
+            "planner_state": "unchanged" if unmoved else "changed" if performed is None and changed else None,
             # No labels or typed text here: this string goes to logs.
             "detail": f"{kind}:{outcome},dispatched={dispatched},verified={verified},err={error},cause={cause}",
         }

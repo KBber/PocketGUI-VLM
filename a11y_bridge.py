@@ -303,13 +303,16 @@ def click(package: str, label: str, bounds: Union[str, Sequence[int]], *,
 
 def scroll(package: str, direction: str = "forward", *, label: str = "",
            bounds: Optional[Union[str, Sequence[int]]] = None, innermost: bool = False,
-           action_id: Optional[str] = None, timeout: float = 2.0, readback: bool = True,
+           outward: bool = False, action_id: Optional[str] = None, timeout: float = 2.0, readback: bool = True,
            retries: int = 2) -> Dict:
     """Scroll the unique scrollable node. ``direction`` is ``forward`` or ``backward``.
 
     ``innermost`` picks the deepest of several nested scrollables that share ``bounds``, such as
     the list inside a ViewPager. A service without support ignores it and answers
     ``ambiguous_target``, so nothing is scrolled by mistake.
+
+    ``outward`` picks the container directly around the innermost one, such as the feed around the
+    photos of a post. It needs bridge v0.3.4 and is sent alone, so an older service refuses it too.
     """
     args = dict(
         pkg=package, dir=direction, label=label,
@@ -318,7 +321,9 @@ def scroll(package: str, direction: str = "forward", *, label: str = "",
     )
     if bounds is not None:
         args["bounds"] = _bounds_text(bounds)
-    if innermost:
+    if outward:
+        args["outward"] = 1
+    elif innermost:
         args["innermost"] = 1
     return _action("scroll", timeout=timeout + (4.0 if readback else 1.0), retries=retries, **args)
 
