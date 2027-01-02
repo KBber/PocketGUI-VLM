@@ -29,7 +29,7 @@ import java.util.concurrent.TimeUnit;
 
 /**
  * Serves the bridge protocol on an abstract Unix socket, reached from the computer with
- * `adb forward tcp:PORT localabstract:androidgui_a11y`.
+ * `adb forward tcp:PORT localabstract:pocketgui_a11y`.
  *
  * Abstract sockets have no file permissions, so any app on the phone can connect. Peers are therefore
  * authenticated by kernel-reported UID: only adbd (shell) and root are served, which keeps the trust
@@ -43,7 +43,7 @@ import java.util.concurrent.TimeUnit;
  * write cannot queue every later ping behind a shared worker. Dump still takes {@code dumpLock}.
  */
 final class BridgeServer implements Runnable {
-    static final String SOCKET_NAME = "androidgui_a11y";
+    static final String SOCKET_NAME = "pocketgui_a11y";
     static final int PROTOCOL = 1;
 
     private static final String TAG = "PocketGuiBridge";
@@ -68,13 +68,13 @@ final class BridgeServer implements Runnable {
     private final ExecutorService connections = new ThreadPoolExecutor(
             0, MAX_CONNECTIONS, 30, TimeUnit.SECONDS, new SynchronousQueue<Runnable>(),
             Executors.defaultThreadFactory(), new ThreadPoolExecutor.AbortPolicy());
-    private final Thread acceptor = new Thread(this, "bridge-accept");
+    private final Thread acceptor = new Thread(this, "pocketgui-accept");
     private final Thread watchdog = new Thread(new Runnable() {
         @Override
         public void run() {
             watch();
         }
-    }, "bridge-watch");
+    }, "pocketgui-watch");
     private final Object liveLock = new Object();
     private final LinkedHashMap<LocalSocket, Session> live = new LinkedHashMap<>();
     private volatile boolean running = true;
