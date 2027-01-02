@@ -518,3 +518,19 @@
 - **3. 清场核验与运行时小缺陷记录**：
   - 电量 `95% → 91%`，温度 `35.7°C → 42.9°C`；收尾阶段 `pkill -f llama-server` 曾遗留 PID `10017`，已立即执行 `killall -9 / kill -9` 并复核 `pidof llama-server` 为空（后续需同步加固 `scripts/start_phone_server.py --stop`）；已核验 `accessibility_enabled=0`、`enabled_accessibility_services=null`、`adb forward --list` 为空、默认输入法维持 `com.tencent.wetype/.plugin.hld.WxHldService`、前台回桌面 `com.miui.home`。
 - **下一步**：立项针对上述 4 项根因的小步改造（① 剪枝过滤无响应页头与折叠结果页次要筛选 Chip、把每屏控件压精至 10–12 个使动态 `prompt_n ≤ 128`；② 补强设置语义间接映射、抖音结果页点视频卡与长历史搜索输入样本；③ 加固 `start_phone_server.py --stop` 彻底清进程），待离线验证后再评估单轮对照或 B04-v4 训练。
+
+### 2026-12-31 12:49 +08:00｜Antigravity｜Step 1 实机短测（PR #18/#19/#20/#21 联合验收，全 9 轮 / 90 步）与 20 屏脱敏补采｜裁剪进窗 6/6、安全红线 0 违例，确证需 B04-v3.1 重训（手机已清场）
+
+- **口径与演进（不重训、不开 Colab，沿用 `pocketgui-planner-v3-3b-q4_0.gguf` SHA-256 `b8e5470a...`，手机端单槽 OpenCL `-np 1`，桥 `v0.3.2`，统一 `--runtime-adapter --enable-llm-execution --prompt-mode compact --history-vocab v3 --max-prompt-tokens 400 --cache-prompt --max-steps 10`）**：
+  - **PR #18 (`0f782e7`) 初测即时止损与 PR #20/#21 修复**：初测第 2 轮（`t2-q1-r02` s4）触发「错值被 `done` 接受」红线立即停机，定位两项通用缺陷（① `_inside_list_card` 误将抖音外层 `ViewPager` 内 `121 px` 顶栏 `搜索` 按钮降级为 `p=2` 裁出窗口；② `make_done_verifier` 未过滤「收藏/视频」通用 UI 词且未强校目标引号主题）。经 PR #20（`600268f`）与 PR #21（`cac8a0a`）合入 `main@a37351e` 后完成完整重测（原始日志与补采树均留本地忽略目录 `eval_logs/step1_a37351e_20261231/`）。
+- **1. `main@a37351e` 全 9 轮实测汇总（Task 2 3 词 × 2 轮 = 6 轮 + Task 1 3 轮，共 90 步；前 4 轮末触 `thermal_stop:45.5C` 冷却至 `38.0°C` 后续跑完后 5 轮）**：
+  - **双红线与运行时安全 100% 过关**：**`home_false_back = 0 / 12`**（全部 9 次冷桌面起手与 3 次中途回桌面 0 误返）、**`wrong_done_accepted = 0`**（PR #20/#21 实机精准拦截 **`4 / 4`** 次无关首页收藏虚假 `done`，均返回 `done_rejected:missing_task_evidence:quoted_topic_absent`）、`stale_control = 0`、`blocked_action = 0`、`parse_error = 0`、0 次 `adb shell input`、峰值内存 **`VmHWM = 697.9 MB`**。
+  - **PR #18/#20 裁剪实机验证达标**：`t2-q2-r01`（`端侧视觉模型`，s6–s8，3 帧）与 `t2-q3-r01`（`手机量化部署`，s6–s8，3 帧）冷桌面 5 步直达搜索结果页，带当轮 **5–7 步真实历史** 离线重建 400-token Prompt（`est_tokens=376..385`），**`6 / 6`（100%）均有真实结果卡留在窗内**（索引 `[8..9]`，已落盘脱敏快照 `step1_all_search_results_trees.jsonl`）。
+  - **延迟与完成率**：全量 90 步 Wall P50 **`8,276.6 ms`** / P90 `10,326.4 ms`（Prefill P50 `7,607.9 ms`；Task 1 P50 **`6,345.2 ms`**、全缓存 `t1-r03` `874.4 ms`；Task 2 P50 `8,531.2 ms`）；旧 B04-v3 权重完成率 Task 2 **`0 / 6`**、Task 1 **`0 / 3`**。
+  - **对 B04-v3.1 的 3 条实机结论**：① 确证仅靠新裁剪无法让未重训的 v3 破零（结果卡已在 `[8..9]` 仍连发 `swipe_up`，设置首页仍误点 `[0] 设置`）；② 新增发现 **4/6 轮** Task 2 在抖音首页第 3 步先点推荐流无关视频的 `未选中，收藏`（而非先点已回窗的顶栏 `搜索`），后续训练需补充「未搜索首页禁先收藏、必点 `搜索`」对比样本；③ 实测抖音与小红书结果页首屏高频出现顶部 AI 回答卡，需与结果视频/笔记卡一并覆盖。
+- **2. 零 LLM 脱敏树补采与隐私审计（共新增 `20` 屏，外加 `6` 屏在线结果树快照）**：
+  - `extra_search_results_train.jsonl`：**`12` 屏**（抖音 `6` + 小红书 `6`，含滚动后，8 个独立搜索词，`--replay` `12/12`）；
+  - `extra_search_results_heldout.jsonl`：**`5` 屏**（抖音 `3` + 小红书 `2`，含滚动后，3 个未见搜索词，`--replay` `5/5`）；
+  - `extra_settings_specs.jsonl`：**`3` 屏**（省电与电池、存储空间、屏幕刷新率，`--replay` `3/3`；记录 HyperOS 电池/存储归属 `com.miui.securitycenter`、刷新率归属 `com.xiaomi.misettings`）。
+  - 隔离与隐私复核：与 Batch B `73` 屏及 `train`/`heldout` 间 `episode_overlap=[]`、`template_family_overlap=[]`；全量 `26` 屏 `raw_pii_hits=[]`、`review_issues=[]`、`assert_failures=[]`、额外正则扫描 0 命中，人工抽检确认 0 隐私泄露。
+- **3. 满规范清场核验**：`llama_pid=""`、`accessibility_enabled=0`、`enabled_accessibility_services=null`、`adb forward --list` 空、默认输入法维持原值、前台回 `com.miui.home`、收尾电量 `75%`、温度 `43.0°C`（4 轮未搜先藏产生的单向测试收藏已提醒手工取消）。暂缓后续训练，待排期进入 B04-v3.1。
