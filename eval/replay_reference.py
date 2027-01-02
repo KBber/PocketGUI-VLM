@@ -27,7 +27,7 @@ A gold line lists every acceptable answer, by label because ids differ between v
     {"run_id": "t2-q2-r01", "step": 6, "accept": [{"action": "click", "label": "2027年端侧视觉模型"}]}
 Optional keys: `label_exact` instead of `label`; `text` for the text of a `type`; and `"view": "kept"`
 for an answer that is only right when the better control is not shown. Lines with an empty `accept`
-are not scored.
+are not scored. Add "config" when two groups of runs reuse the same run ids.
 """
 
 import argparse
@@ -70,7 +70,8 @@ def _from_step(step: Dict[str, Any], mode: str, history_steps: int) -> Optional[
     rows = frame["elements"]
     seen = sorted((r for r in rows if r["id"] is not None), key=lambda r: r["id"])
     return {
-        "run_id": step["run_id"], "step": step["step"], "goal": frame["goal"], "pkg": frame["pkg"],
+        "config": step.get("config") or "", "run_id": step["run_id"], "step": step["step"],
+        "goal": frame["goal"], "pkg": frame["pkg"],
         "mode": mode, "history": frame["history"][-history_steps:], "planner": step.get("parsed_action"),
         "redacted": sum(r["label"] == "[redacted]" for r in rows),
         "views": {
@@ -86,7 +87,7 @@ def _from_saved_prompt(row: Dict[str, Any]) -> Dict[str, Any]:
     lines = [_OLD_LINE.fullmatch(ln).groups() for ln in row["all_pruned_lines"]]
     kept = [m.groups() for m in map(_PROMPT_LINE.fullmatch, prompt.splitlines()) if m]
     return {
-        "run_id": row["run_id"], "step": row["step"], "goal": field["目标"], "pkg": field["包"],
+        "config": "", "run_id": row["run_id"], "step": row["step"], "goal": field["目标"], "pkg": field["包"],
         "mode": "compact", "history": [] if field["历史"] == "无" else field["历史"].split("; "),
         "planner": None, "redacted": sum(ln[1] == "[redacted]" for ln in lines),
         "views": {
@@ -120,9 +121,9 @@ def load_frames(paths: Sequence[Path], prompt_mode: str = "compact", history_ste
     return frames, skipped
 
 
-def messages_for(frame: Dict[str, Any], view: str) -> List[Dict[str, str]]:
+def messages_for(frame: Dict[str, Any], view: str, system: Optional[str] = None) -> List[Dict[str, str]]:
     return [
-        {"role": "system", "content": resolve_system_prompt(frame["mode"])},
+        {"role": "system", "content": system or resolve_system_prompt(frame["mode"])},
         {"role": "user", "content": render_user_prompt(
             frame["goal"], frame["pkg"], frame["history"], frame["views"][view])},
     ]
@@ -187,11 +188,19 @@ def ask(base_url: str, model: str, messages: List[Dict[str, str]], *, grammar: O
     raise AssertionError("unreachable")
 
 
-def load_gold(path: Optional[Path]) -> Dict[Tuple[str, int], List[Dict[str, Any]]]:
-    if path is None:
-        return {}
-    rows = [json.loads(ln) for ln in path.read_text(encoding="utf-8-sig").splitlines() if ln.strip()]
-    return {(r["run_id"], r["step"]): r["accept"] for r in rows if r["accept"]}
+def match_gold(path: Optional[Path], frames: Sequence[Dict[str, Any]]) -> List[Optional[List[Dict[str, Any]]]]:
+    """The accepted answers of each frame, or None. Refuses a line that fits frames of two groups."""
+    rows = [] if path is None else [
+        json.loads(ln) for ln in path.read_text(encoding="utf-8-sig").splitlines() if ln.strip()]
+    found: List[Optional[List[Dict[str, Any]]]] = [None] * len(frames)
+    for row in rows:
+        hits = [i for i, f in enumerate(frames) if (f["run_id"], f["step"]) == (row["run_id"], row["step"])
+                and row.get("config", f["config"]) == f["config"]]
+        if len(hits) > 1:
+            raise ValueError(f"{row['run_id']} step {row['step']} is in {len(hits)} groups; add \"config\" to the line")
+        if hits and row["accept"]:
+            found[hits[0]] = row["accept"]
+    return found
 
 
 def _write(path: Path, rows: Sequence[Dict[str, Any]]) -> None:
@@ -205,8 +214,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--prompt-mode", choices=tuple(PROMPT_MODES), default="compact", help="For --steps-jsonl input only")
     p.add_argument("--history-steps", type=int, default=3, help="For --steps-jsonl input only")
     p.add_argument("--gold", type=Path, help="Accepted answers, one JSON object per line")
+    p.add_argument("--only-gold", action="store_true", help="Use only the steps that have accepted answers")
     p.add_argument("--gold-template", type=Path, help="Write an answer sheet to fill in (must not exist)")
     p.add_argument("--prompts-out", type=Path, help="Write the exact prompts as JSONL")
+    p.add_argument("--system", help="Try this system prompt instead of the one the run used")
     p.add_argument("--base-url", help="OpenAI-compatible server. Without it no model is called")
     p.add_argument("--model", default="")
     p.add_argument("--grammar", action="store_true", help="Send the action grammar (llama-server only)")
@@ -216,41 +227,45 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = p.parse_args(argv)
 
     frames, skipped = load_frames(args.inputs, args.prompt_mode, args.history_steps)
-    gold = load_gold(args.gold)
+    try:
+        gold = match_gold(args.gold, frames)
+    except ValueError as exc:
+        p.error(str(exc))
     print(f"{len(frames)} frames, {skipped} steps without a logged screen, "
-          f"{sum((f['run_id'], f['step']) in gold for f in frames)} with accepted answers")
+          f"{sum(g is not None for g in gold)} with accepted answers")
+    if args.only_gold:
+        frames, gold = [f for f, g in zip(frames, gold) if g], [g for g in gold if g]
     if not frames:
         return 1
     if args.gold_template:
         if args.gold_template.exists():
             p.error(f"{args.gold_template} exists; it may hold your labels")
         _write(args.gold_template, [
-            {"run_id": f["run_id"], "step": f["step"], "goal": f["goal"],
+            {"config": f["config"], "run_id": f["run_id"], "step": f["step"], "goal": f["goal"],
              "shown": [e.label for e in f["views"]["kept"]],
              "dropped": [e.label for e in f["views"]["all"] if e.label not in {k.label for k in f["views"]["kept"]}],
              "planner": describe(f["planner"], f["views"]["kept"]), "accept": []} for f in frames])
     if args.prompts_out:
         _write(args.prompts_out, [
-            {"run_id": f["run_id"], "step": f["step"], "view": v, "redacted": f["redacted"],
-             "messages": messages_for(f, v)} for f in frames for v in args.views])
+            {"config": f["config"], "run_id": f["run_id"], "step": f["step"], "view": v, "redacted": f["redacted"],
+             "messages": messages_for(f, v, args.system)} for f in frames for v in args.views])
     if not args.base_url:
         return 0
 
     answers, tally = [], collections.Counter()
-    for f in frames:
-        accept = gold.get((f["run_id"], f["step"]))
+    for f, accept in zip(frames, gold):
         ok: Dict[str, Optional[bool]] = {}
         for view in args.views:
             elements = f["views"][view]
-            raw = ask(args.base_url, args.model, messages_for(f, view), max_tokens=args.max_tokens,
+            raw = ask(args.base_url, args.model, messages_for(f, view, args.system), max_tokens=args.max_tokens,
                       grammar=build_action_grammar(elements) if args.grammar else None,
                       temperature=None if args.no_temperature else 0.0)
             parsed = parse_action(raw, elements)
             got = describe(parsed["action"] if parsed["ok"] else None, elements)
             ok[view] = None if accept is None else is_accepted(got, accept, view)
-            answers.append({"run_id": f["run_id"], "step": f["step"], "view": view, "answer": got,
+            answers.append({"config": f["config"], "run_id": f["run_id"], "step": f["step"], "view": view, "answer": got,
                             "accepted": ok[view], "error": parsed["error"] if not parsed["ok"] else "", "raw": raw})
-            print(f"{f['run_id']} s{f['step']:02d} {view:<4} {json.dumps(got, ensure_ascii=False)} accepted={ok[view]}")
+            print(f"{f['config']} {f['run_id']} s{f['step']:02d} {view:<4} {json.dumps(got, ensure_ascii=False)} accepted={ok[view]}")
             if ok[view] is not None:
                 tally[view, ok[view]] += 1
         if set(args.views) == set(VIEWS):

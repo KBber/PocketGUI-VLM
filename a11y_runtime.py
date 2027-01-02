@@ -23,6 +23,7 @@ from a11y_identity import (
     content_dict,
     relocate,
     require_same_content,
+    can_scroll_outward,
     has_same_bounds_scroll,
     resolve_main_scroll,
     snapshot_content,
@@ -279,7 +280,9 @@ def execute_scroll(
     label: str = "",
     bounds=None,
     gate: Optional[GateFn] = None,
+    outward: bool = False,
 ) -> Dict:
+    """Scroll the main container forward. ``outward`` tries the container around a nested pager."""
     t0 = time.perf_counter()
     dump_fn = dump_fn or (lambda: a11y_bridge.dump_xml(retries=1))
     before = list(nodes)
@@ -299,10 +302,13 @@ def execute_scroll(
     denied = _denied(gate, t0)
     if denied is not None:
         return denied
+    nested = {"innermost": True} if has_same_bounds_scroll(before, target) else {}
+    if outward and can_scroll_outward(before, target):
+        nested = {"outward": True}
     receipt = a11y_bridge.scroll(
         target.attr.get("package", expected_pkg), "forward",
         label=label, bounds=target.bounds, readback=False,
-        **({"innermost": True} if has_same_bounds_scroll(before, target) else {}),
+        **nested,
     )
     classified = classify_receipt(receipt)
     try:

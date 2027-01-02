@@ -276,17 +276,24 @@ final class ActionIdentity {
         return Decision.hit(hits.get(0));
     }
 
+    /** Which of several nested scrollables with the same bounds to use. */
+    static final int UNNESTED = -1;
+    static final int INNERMOST = 0;
+    static final int OUTWARD = 1;
+
     static Decision uniqueScroll(List<Node> nodes, String pkg, String label, String bounds) {
-        return uniqueScroll(nodes, null, pkg, label, bounds, false);
+        return uniqueScroll(nodes, null, pkg, label, bounds, UNNESTED);
     }
 
     /**
-     * {@code parents} holds each node's parent index, or -1 for a root. With {@code innermost},
-     * several nested scrollables sharing the given bounds resolve to the deepest one, such as the
-     * list inside a ViewPager. Matches that are not nested in each other stay ambiguous.
+     * {@code parents} holds each node's parent index, or -1 for a root. Several nested
+     * scrollables sharing the given bounds resolve by {@code level}: {@link #INNERMOST} is the
+     * deepest, such as the list inside a ViewPager, and {@link #OUTWARD} the one directly around
+     * it, such as the feed around the photos of a post. With {@link #UNNESTED}, and for matches
+     * that are not nested in each other, the result is ambiguous.
      */
     static Decision uniqueScroll(List<Node> nodes, List<Integer> parents, String pkg, String label,
-            String bounds, boolean innermost) {
+            String bounds, int level) {
         if (pkg == null || pkg.isEmpty()) {
             return Decision.fail("missing_identity");
         }
@@ -311,12 +318,16 @@ final class ActionIdentity {
         if (hits.isEmpty()) {
             return Decision.fail("target_missing");
         }
+        if (level == OUTWARD && hits.size() == 1) {
+            // The caller saw a nested pair. It is gone, so it must look again.
+            return Decision.fail("stale_control");
+        }
         if (hits.size() != 1) {
-            // Nodes are in pre-order, so the deepest node of a chain is the last match.
+            // Nodes are in pre-order, so a chain is listed from the outermost to the deepest.
             final int last = hits.get(hits.size() - 1);
-            if (innermost && parents != null && bounds != null && !bounds.isEmpty()
+            if (level != UNNESTED && parents != null && bounds != null && !bounds.isEmpty()
                     && allAncestors(hits, last, parents)) {
-                return Decision.hit(last);
+                return Decision.hit(hits.get(hits.size() - 1 - level));
             }
             return Decision.fail("ambiguous_target");
         }

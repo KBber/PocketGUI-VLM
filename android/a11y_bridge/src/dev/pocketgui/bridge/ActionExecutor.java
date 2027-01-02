@@ -36,15 +36,15 @@ final class ActionExecutor {
     /** {@code nonEditable} leaves text fields out of the uniqueness check. */
     Outcome click(String pkg, String label, String bounds, boolean nonEditable, String actionId,
             long timeoutMs, boolean readback) throws JSONException, InterruptedException {
-        return run("click", pkg, label, null, bounds, null, null, nonEditable, false, actionId,
+        return run("click", pkg, label, null, bounds, null, null, nonEditable, ActionIdentity.UNNESTED, actionId,
                 timeoutMs, readback);
     }
 
-    /** {@code innermost} picks the deepest of nested scrollables that share {@code bounds}. */
-    Outcome scroll(String pkg, String label, String bounds, String direction, boolean innermost,
+    /** {@code level} picks one of nested scrollables that share {@code bounds}, see ActionIdentity. */
+    Outcome scroll(String pkg, String label, String bounds, String direction, int level,
             String actionId, long timeoutMs, boolean readback)
             throws JSONException, InterruptedException {
-        return run("scroll", pkg, label, null, bounds, direction, null, false, innermost, actionId,
+        return run("scroll", pkg, label, null, bounds, direction, null, false, level, actionId,
                 timeoutMs, readback);
     }
 
@@ -75,12 +75,12 @@ final class ActionExecutor {
     private Outcome run(String cmd, String pkg, String label, String rid, String bounds,
             String direction, String text, String actionId, long timeoutMs, boolean readback)
             throws JSONException, InterruptedException {
-        return run(cmd, pkg, label, rid, bounds, direction, text, false, false, actionId, timeoutMs,
+        return run(cmd, pkg, label, rid, bounds, direction, text, false, ActionIdentity.UNNESTED, actionId, timeoutMs,
                 readback);
     }
 
     private Outcome run(String cmd, String pkg, String label, String rid, String bounds,
-            String direction, String text, boolean nonEditable, boolean innermost,
+            String direction, String text, boolean nonEditable, int level,
             String actionId, long timeoutMs, boolean readback)
             throws JSONException, InterruptedException {
         final Outcome cached = replay(actionId);
@@ -175,7 +175,7 @@ final class ActionExecutor {
                 return remember(actionId, out);
             }
             final ActionIdentity.Decision decision =
-                    ActionIdentity.uniqueScroll(snap.nodes, snap.parents, pkg, label, bounds, innermost);
+                    ActionIdentity.uniqueScroll(snap.nodes, snap.parents, pkg, label, bounds, level);
             if (!decision.ok) {
                 meta.put("error", decision.error);
                 return remember(actionId, out);

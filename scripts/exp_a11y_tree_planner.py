@@ -1526,6 +1526,8 @@ def run_task_loop(
                     state_diff = "unchanged"
                     root_cause = "loop_repeated_action" if repeat_cnt >= 2 else "no_ui_change"
                 state_diff = exec_res.get("planner_state") or state_diff
+                if state_diff == "unchanged" and root_cause == "ok":
+                    root_cause = "no_ui_change"
 
                 history.append(
                     format_history_entry(

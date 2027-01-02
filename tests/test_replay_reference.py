@@ -89,6 +89,24 @@ class ReplayTest(AdapterCase):
         self.assertIn("budget_removed_it 1", text)
         self.assertEqual(10, len(out.read_text(encoding="utf-8").splitlines()))
 
+    def test_same_run_id_in_two_groups_needs_the_group(self):
+        _, _, report = self.live_run()
+        paths = []
+        for name in ("a", "b"):
+            paths.append(self.tmp / f"{name}.json")
+            steps = [{**s, "config": name} for s in report["steps"]]
+            paths[-1].write_text(json.dumps({**report, "steps": steps}, ensure_ascii=False), encoding="utf-8")
+        row = {"run_id": report["steps"][0]["run_id"], "step": 2, "accept": [{"action": "swipe_up"}]}
+        gold, prompts = self.tmp / "gold.jsonl", self.tmp / "prompts.jsonl"
+        gold.write_text(json.dumps(row), encoding="utf-8")
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            self.run_main(*paths, "--gold", gold)
+        gold.write_text(json.dumps({**row, "config": "b"}), encoding="utf-8")
+        _, text = self.run_main(*paths, "--gold", gold, "--only-gold", "--prompts-out", prompts, "--system", "试")
+        self.assertIn("10 frames, 0 steps without a logged screen, 1 with accepted answers", text)
+        rows = [json.loads(ln) for ln in prompts.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([("b", 2, "试")] * 2, [(r["config"], r["step"], r["messages"][0]["content"]) for r in rows])
+
     def test_template_never_overwrites_labels(self):
         path, _, _ = self.live_run()
         sheet = self.tmp / "gold.jsonl"
