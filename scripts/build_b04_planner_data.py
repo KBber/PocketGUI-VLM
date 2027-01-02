@@ -1668,7 +1668,7 @@ def generate_chinese_domestic_samples(
             topic = rng.choice(topics)
             other = rng.choice(_FEED_TITLES[pick])
             opened, save = _tap(1, app_name), "未选中，收藏"
-            case = i % 10
+            case = (0, 8, 2, 9, 6, 3, 1, 5, 4, 7)[i % 10]  # a short quota still gets the opposite cases
             if case == 8:  # the searched item is open: now saving is right
                 title = rng.choice(_RESULT_TITLES[pick] + _RELATED_TITLES[pick]).format(t=topic, a=topic[:2], b=topic[-2:])
                 return _corrective(

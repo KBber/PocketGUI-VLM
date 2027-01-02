@@ -555,6 +555,14 @@ class StepBCorrectiveTest(TempCase):
         self.assertIn("has room for", note.getvalue())
         self.assertLessEqual(set(bd.NO_PREMATURE_DONE_KINDS), {r["meta"]["no_done_kind"] for r in rows})
 
+    def test_short_quota_still_has_the_opposite_feed_cases(self):
+        """Rebuild of Section 5b: 7 feed rows fitted in val, and all of them said `搜索`."""
+        with contextlib.redirect_stderr(io.StringIO()):
+            rows = bd.generate_chinese_domestic_samples(
+                split="val", target_counts=dict(zip(bd.ACTION_TYPES, (25, 15, 16, 18, 8))), history_steps=3, **V3)
+        found = {r["meta"]["scenario"] for r in rows}
+        self.assertLessEqual({"zh_feed_search_first", "zh_feed_save_searched", "zh_feed_next"}, found)
+
 
 class CompareBudgetsTest(TempCase):
     def run_cli(self, *rows, argv=()):

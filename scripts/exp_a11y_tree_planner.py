@@ -963,6 +963,17 @@ def _topic_on_screen(term: str, screen_blob: str) -> bool:
     return bool(pieces) and 2 * sum(p in screen_blob for p in pieces) >= len(pieces)
 
 
+def _is_query_echo(text: str, terms: Sequence[str]) -> bool:
+    """A search bar or chip that only repeats the query, e.g. `端侧大模型` or `搜索：端侧大模型`.
+
+    It shows what was searched, not what the item is about. `#端侧大模型` is a tag and does count.
+    """
+    gap = r"[\s:：,，、/\"'“”]*"
+    return any(re.fullmatch(
+        rf"(?:相关)?(?:搜索|搜一搜|搜|search)?{gap}{re.escape(t)}{gap}(?:搜索|search)?{gap}(?:按钮)?", text.strip(), re.IGNORECASE)
+        for t in terms)
+
+
 def _extract_quoted_terms(text: str) -> List[str]:
     """Extract explicit quoted topic/query phrases from a goal (e.g. ``搜索“端侧大模型”``)."""
     terms: List[str] = []
@@ -1074,16 +1085,24 @@ def make_done_verifier(policy: Optional[DonePolicy] = None) -> DoneVerifier:
                 return False, "missing_task_evidence:blank_screen"
             quoted_terms = _extract_quoted_terms(goal)
             save_goal = any(k in goal.lower() for k in _SAVE_GOAL_KEYWORDS)
-            # The item that was saved must show the topic. The query left in a search box proves nothing.
-            topic_blob = _collect_screen_text(
-                [e for e in elements if not e.editable],
-                [n for n in raw_nodes if not n.flag("editable") and not n.attr.get("class", "").endswith("EditText")],
-            ) if save_goal else screen_blob
-            if not all(_topic_on_screen(term, topic_blob) for term in quoted_terms):
+            # The item that was saved must show the topic. The query left in a search box or repeated
+            # in a search bar proves nothing. A caption cut short on the page may be read in full from
+            # the result card that opened it: `item_text`, see C09ExecutionAdapter.opened_item_text.
+            topic_blob = " ".join(
+                t for t in (
+                    *(v for e in elements if not e.editable for v in (e.label, e.primary_label)),
+                    *(n.attr.get(k) or "" for n in raw_nodes for k in ("text", "content-desc")
+                      if not n.flag("editable") and not n.attr.get("class", "").endswith("EditText")),
+                ) if t and not _is_query_echo(t, quoted_terms)
+            ).lower() if save_goal else screen_blob
+            item_text = str(ctx.get("item_text") or "").lower() if save_goal else ""
+            if not all(_topic_on_screen(term, topic_blob) or _topic_on_screen(term, item_text) for term in quoted_terms):
                 return False, "missing_task_evidence:quoted_topic_absent"
             if pol.saved_item_confirmed and save_goal and _names_no_topic(goal) and _names_no_topic(result_text):
                 return True, "ok"
-            res_tokens = _extract_grounding_tokens(result_text)
+            # `已收藏` names nothing to look up. The topic was checked above, so the goal stands in for it.
+            bare = save_goal and bool(quoted_terms) and _names_no_topic(result_text)
+            res_tokens = [] if bare else _extract_grounding_tokens(result_text)
             goal_tokens = _extract_grounding_tokens(goal)
             check_tokens = res_tokens or goal_tokens
             if check_tokens and not any(tok in screen_blob for tok in check_tokens):
@@ -1470,6 +1489,9 @@ def run_task_loop(
                     "history": list(history),
                     "step": step,
                 }
+                opened_item_text = getattr(c09_adapter, "opened_item_text", None)
+                if opened_item_text is not None:
+                    done_ctx["item_text"] = opened_item_text(goal, raw_nodes)
                 if done_verifier is not None:
                     verified_ok, verify_reason = done_verifier(done_ctx)
                 else:

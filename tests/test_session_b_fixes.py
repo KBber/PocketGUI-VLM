@@ -853,6 +853,9 @@ class Pruning(unittest.TestCase):
         self.assertEqual({0}, {e.priority for e in self.by_label(*plain).values()})  # not a scroll strip
 
 
+SEARCH_PAGE = screen(field(), button("扫一扫", y=300))
+
+
 class DoneGroundingGuard(AdapterCase):
     def _video_screen(self, title, fav_desc):
         return screen(pager(
@@ -941,6 +944,117 @@ class DoneGroundingGuard(AdapterCase):
             "elements": [], "raw_nodes": tree(matching),
         })
         self.assertTrue(ok2, r2)
+
+    def test_query_repeated_in_a_search_bar_is_not_evidence(self):
+        """Section 5b, q1: the opened video's page shows the query in a bar that is not a text field."""
+        goal, result = "打开示例视频，搜索“端侧大模型”，点进第一条相关视频并收藏后结束", "已收藏端侧大模型相关视频"
+        for bar in ("端侧大模型", "搜索：端侧大模型", "搜索 端侧大模型", "端侧大模型/搜索", "“端侧大模型”，按钮"):
+            with self.subTest(bar):
+                extra = button(bar, y=138)
+                self.assertEqual((False, "missing_task_evidence:quoted_topic_absent"),
+                                 self.bookmark("番茄炒蛋这样做才好吃", goal, result, extra))
+                self.assertTrue(self.bookmark("不联网的千问｜端侧大模型实测", goal, result, extra)[0])
+        self.assertTrue(self.bookmark("不联网的千问", goal, result, node("#端侧大模型", y=1900))[0])
+
+
+class OpenedCardEvidence(AdapterCase):
+    """Section 5b, q3: the page cuts the caption short, and the words that name the topic are cut off."""
+    QUERY = "手机量化部署"
+    GOAL = f"打开示例视频，搜索“{QUERY}”，点进第一条相关视频并收藏后结束"
+    FULL = ("手机能跑 AI 大模型，靠什么？｜量化 DeepSeek 爆火那阵，好多人在自己电脑上搞本地部署，跑的大多是量化版。"
+            "你在自己电脑上跑过大模型吗？ #量化  #DeepSeek本地部署  #大模型")
+    CUT = "手机能跑 AI 大模型，靠什么？｜量化 DeepSeek 爆火那阵，好多人在自... 展开"
+    OTHER = "手机拍夜景，靠什么？｜三脚架 DeepSeek 爆火那阵，好多人在自... 展开"
+
+    def results(self, query=QUERY, title=FULL):
+        card = node(y=500, h=900, cls="LinearLayout", clickable=True, children=node("00:59", y=600) + node(title, y=1200))
+        return screen(field(query), button("综合", y=300), card)
+
+    def video(self, caption=CUT, saved=False, bar="搜你想看的"):
+        return screen(button(bar, y=138), node(caption, y=2054),
+                      button("", desc="已选中，收藏6，按钮" if saved else "未选中，收藏5，按钮", y=1682, x=909, w=168, h=185))
+
+    def finish(self, *, typed=QUERY, results=None, opened=None, caption=CUT, bar="搜你想看的", claim="已收藏", tap=True):
+        """Type, open the card, bookmark, then claim `done`."""
+        self.start(SEARCH_PAGE)
+        self.phone.effects["set_text"] = lambda text: screen(field(text))
+        if typed:
+            self.assertTrue(self.do({"action": "type", "text": typed}, label="搜索内容")["verified"])
+        self.phone.xml = results or self.results()
+        if tap:
+            self.phone.effects["click"] = opened or self.video(caption, bar=bar)
+            self.assertTrue(self.click("00:59")["ok"])
+        else:
+            self.phone.xml = self.video(caption, bar=bar)
+        self.phone.effects["click"] = self.video(caption, saved=True, bar=bar)
+        self.assertTrue(self.click("未选中，收藏")["verified"])
+        return self.adapter.verify_done({"goal": self.GOAL, "result": claim})
+
+    def test_full_caption_of_the_opened_card_counts(self):
+        for claim in ("已收藏", "已收藏手机量化部署相关视频"):
+            with self.subTest(claim):
+                self.assertEqual((True, "ok:opened_card"), self.finish(claim=claim))
+
+    def test_every_condition_is_needed(self):
+        absent = (False, "missing_task_evidence:quoted_topic_absent")
+        for name, kw in {
+            "query not typed in this run": {"typed": ""},
+            "another query was typed": {"typed": "夜景摄影"},
+            "card was not tapped": {"tap": False},
+            "results of another query": {"results": self.results(query="夜景摄影")},
+            "another video is open": {"caption": self.OTHER},
+            "another video, query in the top bar": {"caption": self.OTHER, "bar": self.QUERY},
+            "card itself is off topic": {
+                "results": self.results(title="手机拍夜景，靠什么？｜三脚架 DeepSeek 爆火那阵，好多人在自己家楼顶拍星星"),
+                "caption": self.OTHER},
+            "too little caption to tell videos apart": {"caption": "手机能跑 AI... 展开"},
+        }.items():
+            with self.subTest(name):
+                self.assertEqual(absent, self.finish(**kw))
+
+    def test_bookmark_is_still_required(self):
+        self.finish()
+        self.phone.xml = self.video()
+        self.assertEqual((False, "save_not_verified"), self.adapter.verify_done({"goal": self.GOAL, "result": "已收藏"}))
+        self.adapter._bookmarked = None
+        self.phone.xml = self.video(saved=True)
+        self.assertEqual((False, "save_not_verified"), self.adapter.verify_done({"goal": self.GOAL, "result": "已收藏"}))
+
+    def test_next_video_after_the_right_one(self):
+        self.finish()
+        self.phone.xml = self.video(self.OTHER, saved=True)
+        self.assertFalse(self.adapter.verify_done({"goal": self.GOAL, "result": "已收藏"})[0])
+
+    def test_other_taps_on_the_page_keep_the_card(self):
+        self.finish(bar=self.QUERY)
+        self.phone.xml = self.video(saved=True, bar=self.QUERY).replace("</hierarchy>", button("暂停视频", y=900) + "</hierarchy>")
+        self.phone.effects["click"] = self.phone.xml
+        self.click("暂停视频")
+        self.assertEqual((True, "ok:opened_card"), self.adapter.verify_done({"goal": self.GOAL, "result": "已收藏"}))
+
+    def test_whole_task_through_the_loop(self):
+        """The loop has its own `done` check before the adapter's; both must see the card."""
+        self.start(SEARCH_PAGE)
+        pages = [self.results(), self.video()]
+
+        def act(xml, label, name="click", **extra):
+            _, elements = pf.build_planner_messages(
+                self.GOAL, APP, [], pf.prune_ui_tree(tree(xml), W, H), max_prompt_tokens=400)
+            idx = next(e.idx for e in elements if label in e.label)
+            return json.dumps({"action": name, "id": idx, **extra}, ensure_ascii=False)
+
+        def show_results():
+            self.phone.effects["click"] = pages[1]
+
+        def show_video():
+            self.phone.effects["click"] = self.video(saved=True)
+        self.phone.effects["set_text"] = pages[0]
+        report = self.loop(
+            act(SEARCH_PAGE, "搜索内容", "type", text=self.QUERY),
+            (show_results, act(pages[0], "手机能跑")), (show_video, act(pages[1], "未选中，收藏")),
+            '{"action":"done","result":"已收藏"}', goal=self.GOAL, max_prompt_tokens=400)
+        self.assertEqual("done", report["status"], [s["exec_detail"] for s in report["steps"]])
+        self.assertIn("verified=ok:opened_card", report["steps"][-1]["exec_detail"])
 
 
 if __name__ == "__main__":
