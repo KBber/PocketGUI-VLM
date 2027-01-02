@@ -389,7 +389,7 @@ class SessionCTest(TempCase):
 
 
 class SyntheticSessionCTest(TempCase):
-    NEW = ("zh_about_readout", "zh_about_not_visible", "zh_results_open_card", "zh_results_no_match")
+    NEW = ("zh_about_readout", "zh_about_not_visible", "zh_results_open_card", "zh_results_open_related", "zh_results_no_match")
 
     @classmethod
     def setUpClass(cls):
@@ -438,6 +438,8 @@ class SyntheticSessionCTest(TempCase):
                 elif scenario == "zh_about_not_visible":
                     self.assertEqual("swipe_up", act["action"])
                     self.assertNotRegex(controls, "OS版本|系统版本")
+                elif scenario == "zh_results_open_related":
+                    self.check_first_related(r)
                 else:
                     topic = re.search(r"“(.+?)”", text.splitlines()[0]).group(1)
                     cards = [line for line in controls.splitlines() if line.endswith("|Box|clk") and topic in line]
@@ -445,6 +447,19 @@ class SyntheticSessionCTest(TempCase):
                         self.assertEqual([target_line(r)], cards)
                     else:
                         self.assertEqual(("swipe_up", []), (act["action"], cards))
+
+    def check_first_related(self, r):
+        topic = re.search(r"“(.+?)”", prompt(r).splitlines()[0]).group(1)
+        cards = [ln for ln in prompt(r).split("控件:")[1].splitlines()
+                 if ln.endswith("|Box|clk") and bd._shares_words(topic, ln)]
+        self.assertEqual(cards[0], target_line(r))
+
+    def test_cards_without_a_match_share_no_word_with_the_query(self):
+        """Otherwise the swipe rows would teach v3.1 to pass relevant cards, as v3 did live."""
+        for train, val in self.builds.values():
+            for r in self.family([*train, *val], "zh_results_no_match"):
+                topic = re.search(r"“(.+?)”", prompt(r).splitlines()[0]).group(1)
+                self.assertFalse([ln for ln in prompt(r).splitlines() if ln.endswith("|Box|clk") and bd._shares_words(topic, ln)])
 
     def test_matching_card_moves(self):
         train = self.builds[350, 3][0]
@@ -461,6 +476,84 @@ class SyntheticSessionCTest(TempCase):
         (short, _), (full, _) = self.builds[350, 3], self.builds[400, 5]
         self.assertEqual({3}, {r["meta"].get("history_steps") for r in short})
         self.assertEqual({None}, {r["meta"].get("history_steps") for r in full})  # 5 is not written, as before
+
+
+class StepBCorrectiveTest(TempCase):
+    """Family S: rows for what v3 got wrong in the Step B runs, at the budget and history of v3.1."""
+    FAMILIES = {"feed": (80, 16), "late_results": (30, 6), "list_end": (40, 8), "searched_page": (30, 6)}
+
+    @classmethod
+    def setUpClass(cls):
+        quotas = {"train": dict(zip(bd.ACTION_TYPES, (476, 224, 252, 308, 140))),
+                  "val": dict(zip(bd.ACTION_TYPES, (40, 17, 19, 23, 10)))}
+        cls.rows = {k: bd.generate_chinese_domestic_samples(split=k, target_counts=q, history_steps=3, **V3)
+                    for k, q in quotas.items()}
+
+    def named(self, *scenarios):
+        found = [r for rows in self.rows.values() for r in rows if r["meta"]["scenario"] in scenarios]
+        self.assertTrue(found)
+        return found
+
+    def test_sizes(self):
+        for split, tag in (("train", "tr"), ("val", "val")):
+            got = {name: sum(r["meta"]["template_family"] == f"tf_{tag}_{name}" for r in self.rows[split])
+                   for name in self.FAMILIES}
+            self.assertEqual({name: n[split == "val"] for name, n in self.FAMILIES.items()}, got)
+
+    def test_feed_searches_before_it_saves(self):
+        rows = self.named("zh_feed_search_first")
+        for r in rows:
+            self.assertRegex(target_line(r), r"] 搜索\|")
+        text = "\n".join(prompt(r).splitlines()[2] for r in rows)
+        for entry in ("未选中，收藏)->changed", "未选中，收藏)->error(content_changed)", "error(done_rejected:missing_task_evidence)",
+                      "swipe_up->unchanged", "swipe_up->error(action_rejected)", "back->changed"):
+            self.assertIn(entry, text)
+
+    def test_saving_and_swiping_stay_right_on_the_same_kind_of_screen(self):
+        for r in self.named("zh_feed_save_searched"):
+            self.assertIn("未选中，收藏", target_line(r))
+            self.assertIn("] 搜索|", prompt(r))
+        for r in self.named("zh_feed_next"):
+            self.assertEqual("swipe_up", action(r)["action"])
+
+    def test_list_end_depends_only_on_the_last_swipe(self):
+        for r in self.named("zh_list_end", "zh_list_more"):
+            rejected = prompt(r).splitlines()[2].endswith("swipe_up->error(action_rejected)")
+            self.assertEqual("back" if rejected else "swipe_up", action(r)["action"])
+            self.assertNotRegex(prompt(r), r"] (我的设备|关于手机)\|")
+
+    def test_query_listed_as_text_is_still_typed(self):
+        for r in self.named("zh_search_listed_query"):
+            topic = re.search(r"“(.+?)”", prompt(r).splitlines()[0]).group(1)
+            self.assertEqual(("type", topic), (action(r)["action"], action(r)["text"]))
+            self.assertIn(f"] {topic}|Text|txt", prompt(r))
+
+    def test_late_results_open_a_card_without_the_query_in_history(self):
+        rows = self.named("zh_results_late")
+        for r in rows:
+            self.assertTrue(target_line(r).endswith("|Box|clk"))
+            self.assertTrue(bd._shares_words(re.search(r"“(.+?)”", prompt(r)).group(1), target_line(r)))
+        gone = [r for r in rows if re.fullmatch(r"历史:(\d+:swipe_up->changed(; )?){3}", prompt(r).splitlines()[2])]
+        self.assertGreaterEqual(len(gone), 12)
+        self.assertTrue(any("->unchanged" in prompt(r).splitlines()[2] for r in rows))
+
+    def test_no_row_swipes_past_a_visible_search_that_the_goal_still_needs(self):
+        """`_failure_variant` used to answer a `done` refused for missing evidence with a swipe."""
+        clicked = 0
+        for r in (r for rows in self.rows.values() for r in rows if "搜索“" in prompt(r).splitlines()[0]):
+            goal, _, history = prompt(r).splitlines()[:3]
+            visible = re.search(r"] (搜索|查找)\|[^|]*\|clk", prompt(r))
+            if visible and r["meta"]["scenario"] in ("zh_no_done_consecutive_failures", "zh_scroll_discover"):
+                self.assertNotEqual("swipe_up", action(r)["action"], history)
+                clicked += action(r)["action"] == "click"
+        self.assertGreater(clicked, 0)
+
+    def test_short_quota_leaves_places_for_the_other_families(self):
+        with contextlib.redirect_stderr(io.StringIO()) as note:
+            rows = bd.generate_chinese_domestic_samples(
+                split="val", target_counts=dict(zip(bd.ACTION_TYPES, (20, 9, 10, 12, 5))), history_steps=3, **V3)
+        self.assertIn("has room for", note.getvalue())
+        self.assertLessEqual(set(bd.NO_PREMATURE_DONE_KINDS), {r["meta"]["no_done_kind"] for r in rows})
 
 
 class CompareBudgetsTest(TempCase):

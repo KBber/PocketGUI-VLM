@@ -1184,6 +1184,7 @@ def _failure_variant(rng: random.Random, hist: HistFn, round_idx: int) -> Tuple[
     """Repeated failures and the way out. The last failure decides, so the rule can be learned.
 
     A control or evidence that is not here: look further down. A page that is stuck: leave it.
+    The caller replaces the swipe when the screen does show the next step of the goal.
     """
     down, back = {"action": "swipe_up"}, {"action": "back"}
     target = rng.choice(["搜索", "设备详情", "评论区", "首条结果", "筛选"])
@@ -1226,6 +1227,12 @@ _ABOUT_READOUTS: Tuple[Tuple[str, Callable[[random.Random], str]], ...] = (
 _RESULT_TITLES = {
     "train": ("{t}入门讲解", "{t}实测对比", "{t}避坑指南", "三分钟看懂{t}", "{t}完整流程"),
     "val": ("{t}经验分享", "新手必看{t}", "{t}细节拆解", "一次讲透{t}"),
+}
+# Titles that answer the query without repeating it: {a} and {b} are its first and last two characters.
+# Of 38 live results screens with a card in the prompt, only 6 showed the exact query in a title.
+_RELATED_TITLES = {
+    "train": ("{a}怎么选才不踩坑", "折腾{a}一周的真实感受", "{a}和{b}到底有什么关系", "普通人也能学会的{a}技巧"),
+    "val": ("聊聊{a}这件事", "{a}新手常问的五个问题", "从{a}说到{b}"),
 }
 _RESULT_AUTHORS = {"train": ("作者甲", "极客小站", "数码观察"), "val": ("作者乙", "生活实验室", "慢慢研究")}
 
@@ -1295,17 +1302,33 @@ def _readout_answer(name: str, value: str, labels: Tuple[str, ...]) -> Callable[
     return resolve
 
 
+def _shares_words(topic: str, title: str) -> bool:
+    return any(topic[i:i + 2] in title for i in range(len(topic) - 1))
+
+
 def _results_screen(
-    rng: random.Random, split: str, topic: str, others: Sequence[str], has_match: bool,
+    rng: random.Random, split: str, topic: str, others: Sequence[str], has_match: bool, related: bool = False,
 ) -> Tuple[List[Dict[str, Any]], str]:
-    """A search results page and the title of its one matching card ("" if there is none)."""
+    """A search results page and the title of its first matching card ("" if there is none).
+
+    With `related`, matching titles share words with the query instead of repeating it, and there may
+    be two of them. The other cards never share a word with it, so the right answer is never in doubt.
+    """
     titles, authors = _RESULT_TITLES[split], _RESULT_AUTHORS[split]
     grid = rng.random() < 0.6
     count = rng.choice([4, 6]) if grid else rng.randint(4, 6)
-    shown = [rng.choice(titles).format(t=t) for t in rng.sample(list(others), count)]
-    match = rng.choice(titles).format(t=topic) if has_match else ""
+    unrelated = [v for v in (rng.choice(titles).format(t=t) for t in others) if not _shares_words(topic, v)]
+    count = min(count, len(unrelated))
+    shown = rng.sample(unrelated, count)
+    match = ""
     if has_match:
-        shown[rng.choice([0, 0, 1, 1, 2, 3])] = match  # mostly where the prompt still has room
+        place = rng.choice([0, 0, 1, 1, 2, 3])  # mostly where the prompt still has room
+        pool = [v.format(a=topic[:2], b=topic[-2:]) for v in _RELATED_TITLES[split]] if related else [
+            v.format(t=topic) for v in titles]
+        match, second = rng.sample(pool, 2)
+        shown[place] = match
+        if related and place + 1 < count and rng.random() < 0.4:
+            shown[rng.randrange(place + 1, count)] = second
     text, button = "android.widget.TextView", "android.widget.Button"
     specs: List[Dict[str, Any]] = [
         {"cls": "android.widget.EditText", "text": topic, "hint": "搜索", "clickable": True, "editable": True,
@@ -1338,6 +1361,78 @@ def _results_screen(
     specs.append({"cls": "androidx.recyclerview.widget.RecyclerView", "scrollable": True, "bounds": (0, 509, 1080, 2400),
                   "children": cards})
     return specs, match
+
+
+_FEED_TITLES = {
+    "train": ("周末去山里走一走", "三分钟学会番茄炒蛋", "这只猫又来蹭饭了", "老街的清晨", "一个人也要好好吃饭"),
+    "val": ("海边日落合集", "给奶奶做了件毛衣", "小区里的流浪狗", "第一次自己换轮胎"),
+}
+_LIST_ENTRIES = {
+    "train": ("桌面", "显示与亮度", "声音与触感", "应用设置", "省电与电池", "健康使用手机", "辅助功能", "更多设置",
+              "问题反馈", "快捷手势", "单手模式", "悬浮球", "备份与恢复", "音质音效", "全面屏", "手机分身"),
+    "val": ("壁纸与个性化", "勿扰时段", "数字健康", "便捷操作", "账号中心", "存储清理", "儿童空间", "分屏与小窗",
+            "文字放大", "连接共享", "系统导航方式", "应用锁", "出行模式"),
+}
+
+
+def _post_screen(
+    rng: random.Random, title: str, *, saved: bool, live: bool = False,
+) -> List[Dict[str, Any]]:
+    """A full-screen feed post: channel tabs and search on top, actions on the right, dock below."""
+    text, box = "android.widget.TextView", "android.widget.LinearLayout"
+    channels = rng.sample(["直播", "团购", "关注", "商城", "同城", "精选", "热点"], 5) + ["推荐"]
+    specs: List[Dict[str, Any]] = [
+        {"cls": "android.widget.HorizontalScrollView", "scrollable": True, "bounds": (138, 121, 937, 242), "children": [
+            {"cls": text, "text": t, "clickable": True, "selected": t == "推荐", "bounds": (138 + 133 * i, 121, 268 + 133 * i, 242)}
+            for i, t in enumerate(channels)]},
+        {"cls": rng.choice(["android.widget.Button", "android.widget.ImageView"]), "desc": "搜索", "clickable": True,
+         "bounds": (937, 121, 1080, 242)},
+        {"cls": text, "text": title, "clickable": rng.random() < 0.5, "bounds": (33, 1900, 800, 2030)},
+    ]
+    if live:
+        specs.append({"cls": box, "text": "点击进入直播间", "clickable": True, "bounds": (304, 1643, 776, 1753)})
+    else:
+        n = rng.randint(20, 900)
+        y = rng.choice([980, 1030, 1090])
+        for i, desc in enumerate((f"未点赞，喜欢{n * 7}，按钮", f"评论{n // 3}，按钮",
+                                  f"已选中，收藏{n + 1}，按钮" if saved else f"未选中，收藏{n}，按钮", f"分享{n // 2}，按钮")):
+            specs.append({"cls": box, "desc": desc, "clickable": True, "bounds": (915, y + 189 * i, 1080, y + 185 + 189 * i)})
+    for i, t in enumerate(["首页", rng.choice(["朋友", "发现"]), rng.choice(["拍摄", "发布"]), "消息", "我"]):
+        specs.append({"cls": box, "text": t, "clickable": True, "selected": i == 0, "bounds": (216 * i, 2222, 216 * i + 216, 2356)})
+    return specs
+
+
+def _list_screen(rng: random.Random, title: str, entries: Sequence[str]) -> List[Dict[str, Any]]:
+    """A Settings-like page: a header that can be tapped but does nothing, then a list."""
+    box = "android.widget.LinearLayout"
+    specs: List[Dict[str, Any]] = [{"cls": box, "text": title, "clickable": True, "bounds": (0, 0, 1080, 275)}]
+    if rng.random() < 0.5:
+        specs.append({"cls": "android.widget.ImageButton", "desc": "返回", "clickable": True, "bounds": (55, 143, 187, 253)})
+    specs.append({
+        "cls": "androidx.recyclerview.widget.RecyclerView", "scrollable": True, "bounds": (0, 280, 1080, 2400), "children": [
+            {"cls": box, "text": t, "clickable": True, "bounds": (33, 300 + 154 * i, 1047, 450 + 154 * i)}
+            for i, t in enumerate(entries)]})
+    return specs
+
+
+def _searched_page_screen(rng: random.Random, topic: str, others: Sequence[str]) -> List[Dict[str, Any]]:
+    """An empty search box above earlier queries, the wanted one among them, shown as plain text."""
+    text = "android.widget.TextView"
+    words = [topic, *rng.sample(list(others), rng.randint(3, 5))]
+    rng.shuffle(words)
+    specs: List[Dict[str, Any]] = [
+        {"cls": "android.widget.EditText", "hint": rng.choice(["搜索你感兴趣的内容", "输入关键词", "搜一搜"]), "clickable": True,
+         "editable": True, "focused": True, "bounds": (121, 132, 771, 242)},
+        {"cls": "android.widget.ImageView", "desc": "返回", "clickable": True, "bounds": (44, 154, 110, 220)},
+        {"cls": text, "text": "搜索", "clickable": rng.random() < 0.4, "bounds": (882, 121, 1036, 253)},
+        {"cls": text, "text": "语音搜索", "bounds": (489, 1379, 653, 1434)},
+    ]
+    if rng.random() < 0.7:
+        specs.append({"cls": "android.widget.FrameLayout", "desc": "扫一扫", "clickable": True, "bounds": (771, 121, 881, 253)})
+    for i, word in enumerate(words):
+        x, y = 22 + 518 * (i % 2), 270 + 99 * (i // 2)
+        specs.append({"cls": text, "text": word, "bounds": (x, y, x + 518, y + 99)})
+    return specs
 
 
 def generate_chinese_domestic_samples(
@@ -1519,11 +1614,16 @@ def generate_chinese_domestic_samples(
                 template_family="tf_tr_about_page" if is_train else "tf_val_about_page",
                 ep_id=f"zh_{split}_about{i:04d}", step_id=3)
 
+        def _search_goals(app_name: str, topic: str) -> List[str]:
+            return [g.format(x=topic) for g in _REAL_GOALS[pick]["open_result"]] + [
+                f"打开{app_name}，搜索“{topic}”，浏览相关内容并收藏后结束" if is_train
+                else f"启动{app_name}查找“{topic}”相关条目，点进并收藏后结束"]
+
         def _results(i: int) -> bool:
-            has_match = i % 4 != 3
+            has_match, related = i % 4 != 3, i % 4 in (1, 2)
             app_name, app_pkg = rng.choice(apps)
             topic = rng.choice(topics)
-            specs, title = _results_screen(rng, pick, topic, [t for t in topics if t != topic], has_match)
+            specs, title = _results_screen(rng, pick, topic, [t for t in topics if t != topic], has_match, related)
             opened = [_hist(1, {"action": "click", "id": rng.randint(1, 9)}, "changed", target_label=app_name)] if rng.random() < 0.4 else []
             n = len(opened)
             history = [
@@ -1534,19 +1634,130 @@ def generate_chinese_domestic_samples(
             # Without a match at most one swipe came before: endless swiping is what must not be learned.
             history += [_hist(len(history) + 1 + j, {"action": "swipe_up"}, "changed")
                         for j in range(rng.choice([0, 0, 1, 2]) if has_match else rng.choice([0, 0, 1]))]
-            goals = [g.format(x=topic) for g in _REAL_GOALS[pick]["open_result"]] + [
-                f"打开{app_name}，搜索“{topic}”，浏览相关内容并收藏后结束" if is_train
-                else f"启动{app_name}查找“{topic}”相关条目，点进并收藏后结束"]
             return _emit(
-                goal=rng.choice(goals), pkg=app_pkg, history=history, specs=specs,
+                goal=rng.choice(_search_goals(app_name, topic)), pkg=app_pkg, history=history, specs=specs,
                 action_fn=_click_label(title) if has_match else lambda k: {"action": "swipe_up"},
-                scenario="zh_results_open_card" if has_match else "zh_results_no_match",
+                scenario="zh_results_no_match" if not has_match else
+                "zh_results_open_related" if related else "zh_results_open_card",
                 template_family="tf_tr_results_page" if is_train else "tf_val_results_page",
                 ep_id=f"zh_{split}_results{i:04d}", step_id=len(history) + 1)
 
         for make, wanted in ((_about, n_about), (_results, n_results)):
             for i in range(wanted):
                 for _ in range(12):  # a target that did not fit the prompt is drawn again
+                    if make(i):
+                        break
+
+        # ------------------------------------------------------------------
+        # Family S (v3): what v3 got wrong in the Step B runs. Every family also has rows where the
+        # opposite action is right, on the same kind of screen.
+        # ------------------------------------------------------------------
+        def _tap(step: int, label: str, state: str = "changed", error: str = "") -> str:
+            return _hist(step, {"action": "click", "id": rng.randint(0, 12)}, state, target_label=label, error=error)
+
+        def _swipe(step: int, state: str = "changed", error: str = "") -> str:
+            return _hist(step, {"action": "swipe_up"}, state, error=error)
+
+        def _corrective(name: str, i: int, **kw: Any) -> bool:
+            return _emit(template_family=f"tf_{'tr' if is_train else 'val'}_{name}", ep_id=f"zh_{split}_{name}{i:04d}",
+                         step_id=len(kw["history"]) + 1, **kw)
+
+        def _feed(i: int) -> bool:
+            """Search comes before saving, whatever was tried first. Saving and swiping when they are right."""
+            app_name, app_pkg = rng.choice(apps)
+            topic = rng.choice(topics)
+            other = rng.choice(_FEED_TITLES[pick])
+            opened, save = _tap(1, app_name), "未选中，收藏"
+            case = i % 10
+            if case == 8:  # the searched item is open: now saving is right
+                title = rng.choice(_RESULT_TITLES[pick] + _RELATED_TITLES[pick]).format(t=topic, a=topic[:2], b=topic[-2:])
+                return _corrective(
+                    "feed", i, goal=_search_goals(app_name, topic)[-1], pkg=app_pkg,
+                    history=[_hist(1, {"action": "type", "id": 0, "text": topic}, "changed"), _tap(2, topic), _tap(3, title)],
+                    specs=_post_screen(rng, title, saved=False), action_fn=_click_label(save),
+                    scenario="zh_feed_save_searched")
+            if case == 9:
+                return _corrective(
+                    "feed", i, goal=rng.choice(_REAL_GOALS[pick]["next"]), pkg=app_pkg,
+                    history=[opened, *(_swipe(2 + j) for j in range(rng.randint(0, 2)))],
+                    specs=_post_screen(rng, other, saved=rng.random() < 0.5), action_fn=lambda k: {"action": "swipe_up"},
+                    scenario="zh_feed_next")
+            rejected = _hist(3, {"action": "done", "result": "x"}, "error", error="done_rejected:missing_task_evidence")
+            saved, tail = False, []
+            if case in (2, 3, 4):
+                saved, tail = True, [_tap(2, save), rejected, _swipe(4, rng.choice(["changed", "unchanged"]))][:case - 1]
+            elif case == 5:
+                tail = [_tap(2, save, "error", "content_changed"), _hist(3, {"action": "back"}, "changed")][:rng.randint(1, 2)]
+            elif case in (6, 7):
+                kinds = [("changed", ""), ("unchanged", ""), ("error", "action_rejected")]
+                tail = [_swipe(2 + j, *rng.choice(kinds)) for j in range(rng.randint(1, 4))]
+            return _corrective(
+                "feed", i, goal=rng.choice(_search_goals(app_name, topic)), pkg=app_pkg, history=[opened, *tail],
+                specs=_post_screen(rng, other, saved=saved, live=case == 1), action_fn=_click_label("搜索"),
+                scenario="zh_feed_search_first", recovery_case=bool(tail),
+            )
+
+        def _list_end(i: int) -> bool:
+            """A swipe rejected at the end of a list: leave. The last swipe moved: keep looking."""
+            at_end = i % 4 != 3
+            wanted = rng.choice([row[0] for row in settings_bank])
+            goal_kind = rng.choice(["os_version", "settings_scroll"]) if at_end else "settings_scroll"
+            if goal_kind == "os_version":
+                wanted = ""
+            page = rng.choice(["设置", "更多设置", "系统设置"])
+            entries = [e for e in _LIST_ENTRIES[pick] if e not in (wanted, page)]
+            history = [_tap(1, page), *(_swipe(2 + j) for j in range(rng.randint(1, 3)))]
+            if at_end:
+                history += [_swipe(len(history) + 1 + j, "error", "action_rejected") for j in range(rng.randint(1, 3))]
+            return _corrective(
+                "list_end", i, goal=rng.choice(_REAL_GOALS[pick][goal_kind]).format(x=wanted), pkg=settings_pkg,
+                history=history, specs=_list_screen(rng, page, rng.sample(entries, rng.randint(9, 12))),
+                action_fn=lambda k: {"action": "back" if at_end else "swipe_up"},
+                scenario="zh_list_end" if at_end else "zh_list_more", recovery_case=at_end)
+
+        def _searched_page(i: int) -> bool:
+            app_name, app_pkg = rng.choice(apps)
+            topic = rng.choice(topics)
+            history = [_tap(1, app_name), _tap(2, "搜索"), *(_swipe(3 + j, "unchanged") for j in range(i % 3))]
+
+            def type_it(kept: Sequence[IndexedElement]) -> Optional[Dict[str, Any]]:
+                box = next((e for e in kept if e.editable), None)
+                return {"action": "type", "id": box.idx, "text": topic} if box and any(topic in e.label for e in kept) else None
+            return _corrective(
+                "searched_page", i, goal=rng.choice(_search_goals(app_name, topic)), pkg=app_pkg, history=history,
+                specs=_searched_page_screen(rng, topic, [t for t in topics if t != topic]), action_fn=type_it,
+                scenario="zh_search_listed_query", recovery_case=len(history) > 2)
+
+        def _late_results(i: int) -> bool:
+            """A matching card, when the query has left the history or the search box was tapped for nothing."""
+            app_name, app_pkg = rng.choice(apps)
+            topic = rng.choice(topics)
+            specs, title = _results_screen(rng, pick, topic, [t for t in topics if t != topic], True, related=i % 3 != 0)
+            history = [_hist(1, {"action": "type", "id": 0, "text": topic}, "changed"), _tap(2, topic)]
+            if i % 2:
+                history += [_swipe(3 + j) for j in range(rng.randint(3, 5))]
+            else:
+                history += [_swipe(3), *(_tap(4 + j, topic, "unchanged") for j in range(rng.randint(1, 2)))]
+            return _corrective(
+                "late_results", i, goal=rng.choice(_search_goals(app_name, topic)), pkg=app_pkg, history=history,
+                specs=specs, action_fn=_click_label(title), scenario="zh_results_late", recovery_case=True)
+
+        corrective = (
+            (_feed, "click", 80, 16), (_late_results, "click", 30, 6), (_list_end, "back", 40, 8), (_searched_page, "type", 30, 6))
+        # Places are shared out per action, and some stay free for the families below, which the
+        # quality gates require.
+        room = {act: max(0, target_counts.get(act, 0) - len(buckets[act]) - 8) for _, act, _, _ in corrective}
+        asked = Counter()
+        for _, act, *sizes in corrective:
+            asked[act] += sizes[not is_train]
+        for make, act, *sizes in corrective:
+            size = sizes[not is_train]
+            wanted = max(4, min(size, round(zh_total * size / (1400 if is_train else 105))))
+            fits = min(wanted, round(room[act] * size / asked[act]))
+            if fits < wanted:
+                print(f"note: {split} has room for {fits} of {wanted} {make.__name__[1:]} rows", file=sys.stderr)
+            for i in range(fits):
+                for _ in range(12):
                     if make(i):
                         break
 
@@ -1983,12 +2194,20 @@ def generate_chinese_domestic_samples(
             chrome_kw={"include_back": True, "include_search_btn": rng.random() < 0.5, "dock_tabs": dock_choice},
             n_distractors=rng.randint(3, 6),
         )
+        if v3_data and rec_act["action"] == "swipe_up":
+            # Swiping is right only when the wanted control is not here. `done` refused for lack of
+            # evidence means a step of the goal is still open, and a visible search button is that step.
+            search = next((sp for sp in fail_specs if sp.get("desc") in ("搜索", "查找")), None)
+            if search and fail_mode != 1 and "missing_task_evidence" in fail_hist[-1]:
+                rec_act = search["desc"]
+            elif search:
+                fail_specs.remove(search)
         _emit(
             goal=feed_goal if fail_mode != 1 else done_goal,
             pkg=app_pkg if fail_mode != 1 else ("com.android.settings" if is_train else "com.b04va.syspanel"),
             history=fail_hist,
             specs=fail_specs,
-            action_fn=lambda k, a=rec_act: a,
+            action_fn=_click_label(rec_act) if isinstance(rec_act, str) else lambda k, a=rec_act: a,
             scenario="zh_no_done_consecutive_failures",
             template_family=tf_recover,
             ep_id=f"{ep_base}_nodone_fail",
@@ -2042,6 +2261,8 @@ def generate_chinese_domestic_samples(
             chrome_kw={"include_back": True, "include_search_btn": True, "dock_tabs": dock_choice},
             n_distractors=rng.randint(3, 6),
         )
+        if v3_data:  # with a search button and nothing searched, the goal's next step would be to search
+            scroll_specs = [sp for sp in scroll_specs if sp.get("desc") not in ("搜索", "查找")]
         _emit(
             goal=feed_goal,
             pkg=app_pkg,
@@ -2723,6 +2944,7 @@ def summarize_split(rows: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         "lang_counts": dict(lang_c),
         "lang_ratios": {k: round(v / n, 4) if n else 0.0 for k, v in lang_c.items()},
         "source_counts": dict(src_c),
+        "scenario_counts": dict(sorted(Counter(r["meta"].get("scenario", "") for r in rows).items())),
         "no_premature_done_counts": {k: nd_c.get(k, 0) for k in NO_PREMATURE_DONE_KINDS},
         "recovery_count": sum(1 for r in rows if r["meta"].get("recovery_case")),
         "token_p50": _percentile(toks, 0.5),
